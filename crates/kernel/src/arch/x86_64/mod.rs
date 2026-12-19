@@ -19,42 +19,13 @@ mod smp;
 mod stack;
 mod trampoline;
 
+pub use ::interrupts::{disable_interrupts, wait_for_interrupt};
 pub use boot::Clock;
 pub use cpu::CpuId;
 pub use int::{WakeTarget, wake};
 
 /// The kernel log's serial port: COM1, through port I/O.
 pub type Console = Uart16550Tty<PioBackend>;
-
-/// Whether this processor's interrupts are enabled.
-pub fn interrupts_enabled() -> bool {
-    interrupts::are_enabled()
-}
-
-/// Enables this processor's interrupts.
-pub fn enable_interrupts() {
-    interrupts::enable();
-}
-
-/// Disables this processor's interrupts.
-pub fn disable_interrupts() {
-    interrupts::disable();
-}
-
-/// Halts until the next interrupt, unless `ready()` returns true.
-///
-/// `ready` runs with interrupts disabled, and `enable_and_hlt` re-enables
-/// them atomically with the halt, so an interrupt that would make it true
-/// can't slip in between the check and the halt. Interrupts are enabled when
-/// this returns.
-pub fn wait_for_interrupt(ready: impl FnOnce() -> bool) {
-    interrupts::disable();
-    if ready() {
-        interrupts::enable();
-    } else {
-        interrupts::enable_and_hlt();
-    }
-}
 
 #[entry]
 fn main() -> Status {

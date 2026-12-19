@@ -8,29 +8,27 @@
 use alloc::{boxed::Box, collections::BTreeMap};
 use core::{
     convert::Infallible,
-    future::{self, Future},
+    future::Future,
     pin::{Pin, pin},
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 
-use futures_util::{
-    future::{Either, select},
-    task::AtomicWaker,
-};
+use futures_util::future::{Either, select};
+use interrupts::{IrqContext, IrqSignal};
 
 use crate::{arch::Clock, sync::IrqMutex};
 
 /// Timer ticks since the timer was started.
 static TICKS: AtomicU64 = AtomicU64::new(0);
 /// The task serving the timer, waiting for the next tick.
-static WAKER: AtomicWaker = AtomicWaker::new();
+static SIGNAL: IrqSignal = IrqSignal::new();
 
 /// Records a timer tick. Called from the timer interrupt handler, so the
-/// waker it wakes must be safe to call from interrupt context.
-pub fn tick() {
+/// signal it raises must be safe to call from interrupt context.
+pub fn tick(ctx: &IrqContext<'_>) {
     TICKS.fetch_add(1, Ordering::Release);
-    WAKER.wake();
+    SIGNAL.raise(ctx);
 }
 
 /// Timer ticks since the timer was started.
@@ -189,15 +187,12 @@ struct Ticks {
 
 impl Ticks {
     async fn next(&mut self) -> u64 {
-        future::poll_fn(|cx| {
+        loop {
             if let Some(now) = self.advance() {
-                return Poll::Ready(now);
+                return now;
             }
-            WAKER.register(cx.waker());
-            // A tick may have landed between the first check and registering.
-            self.advance().map_or(Poll::Pending, Poll::Ready)
-        })
-        .await
+            SIGNAL.wait().await;
+        }
     }
 
     fn advance(&mut self) -> Option<u64> {
@@ -211,6 +206,6 @@ impl Ticks {
 
 impl Drop for Ticks {
     fn drop(&mut self) {
-        WAKER.take();
+        SIGNAL.clear_waker();
     }
 }

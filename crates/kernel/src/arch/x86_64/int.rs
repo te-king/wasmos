@@ -3,6 +3,7 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
+use interrupts::{InterruptController, IrqContext, PendingEoi};
 use spin::LazyLock;
 use x2apic::lapic::{LocalApic, LocalApicBuilder, xapic_base};
 use x86_64::{
@@ -17,7 +18,7 @@ use super::{
 use crate::logln;
 
 /// The local APIC's interrupts, by vector.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 enum InterruptIndex {
     Timer = 32,
@@ -213,35 +214,49 @@ pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|
     idt
 });
 
+/// Local APIC controller implementation for [`interrupts::PendingEoi`].
+struct LapicController;
+
+impl InterruptController for LapicController {
+    type Line = InterruptIndex;
+    type Destination = IpiDestination;
+
+    unsafe fn end_of_interrupt(&self, _line: Self::Line) {
+        // SAFETY: Handlers only run once the interrupt table is loaded, which
+        // `init_cpu` does after `cpu::init`.
+        let local = unsafe { Local::assume() };
+        // SAFETY: Caller guarantees `line` is an in-service, non-spurious
+        // interrupt delivered by the local APIC.
+        local.with_lapic(|lapic| unsafe { lapic.end_of_interrupt() });
+    }
+}
+
 extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
-    crate::timer::tick();
-    end_of_interrupt();
+    // SAFETY: Executing inside the timer interrupt handler.
+    let ctx = unsafe { IrqContext::enter() };
+    // SAFETY: Timer is a non-spurious LAPIC interrupt in service.
+    let eoi = unsafe { PendingEoi::<LapicController>::new(InterruptIndex::Timer) };
+    crate::timer::tick(&ctx);
+    eoi.complete(&LapicController);
 }
 
 extern "x86-interrupt" fn error_handler(stack_frame: InterruptStackFrame) {
+    // SAFETY: Error is a non-spurious LAPIC interrupt in service.
+    let eoi = unsafe { PendingEoi::<LapicController>::new(InterruptIndex::Error) };
     logln!("ERROR:\n{stack_frame:#?}");
-    end_of_interrupt();
+    eoi.complete(&LapicController);
 }
 
 extern "x86-interrupt" fn wake_handler(_stack_frame: InterruptStackFrame) {
+    // SAFETY: Wake is a non-spurious LAPIC IPI in service.
+    let eoi = unsafe { PendingEoi::<LapicController>::new(InterruptIndex::Wake) };
     // Nothing else to do: returning from the interrupt ends the halt, and
     // the executor then checks what woke it.
-    end_of_interrupt();
+    eoi.complete(&LapicController);
 }
 
 extern "x86-interrupt" fn spurious_handler(stack_frame: InterruptStackFrame) {
     // No end-of-interrupt: a spurious interrupt isn't marked in service, so
     // an EOI here would retire some other interrupt instead.
     logln!("SPURIOUS:\n{stack_frame:#?}");
-}
-
-/// Tells the current processor's local APIC that the interrupt being handled
-/// is finished, so it can deliver the next one.
-fn end_of_interrupt() {
-    // SAFETY: Handlers only run once the interrupt table is loaded, which
-    // `init_cpu` does after `cpu::init`.
-    let local = unsafe { Local::assume() };
-    // SAFETY: Only called at the end of handlers for interrupts that the
-    // local APIC delivered (never for spurious interrupts; see above).
-    local.with_lapic(|lapic| unsafe { lapic.end_of_interrupt() });
 }

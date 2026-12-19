@@ -24,7 +24,4 @@ mod imp;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
-pub use imp::{
-    Clock, Console, CpuId, WakeTarget, disable_interrupts, enable_interrupts, interrupts_enabled,
-    wait_for_interrupt, wake,
-};
+pub use imp::{Clock, Console, CpuId, WakeTarget, disable_interrupts, wait_for_interrupt, wake};
