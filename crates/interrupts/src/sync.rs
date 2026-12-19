@@ -68,7 +68,8 @@ unsafe impl RawMutex for RawIrqMutex {
         if locked {
             self.enable_on_unlock.store(enabled, Ordering::Relaxed);
         } else if enabled {
-            arch::enable_interrupts();
+            // SAFETY: No lock was acquired and the saved state was enabled.
+            unsafe { arch::enable_interrupts() };
         }
         locked
     }
@@ -77,7 +78,8 @@ unsafe impl RawMutex for RawIrqMutex {
         let enable = self.enable_on_unlock.load(Ordering::Relaxed);
         self.locked.store(false, Ordering::Release);
         if enable {
-            arch::enable_interrupts();
+            // SAFETY: The guard released the lock and restores its saved state.
+            unsafe { arch::enable_interrupts() };
         }
     }
 

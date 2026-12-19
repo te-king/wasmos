@@ -39,6 +39,9 @@ impl IrqSignal {
     }
 
     /// Waits until the signal is raised, clearing the pending flag.
+    ///
+    /// Only one task may wait on a signal at a time; the signal has a single
+    /// waker slot, so a later waiter would replace the earlier waiter's waker.
     pub fn wait(&self) -> Wait<'_> {
         Wait { signal: self }
     }

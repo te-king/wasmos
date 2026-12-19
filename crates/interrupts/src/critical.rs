@@ -40,7 +40,9 @@ pub fn without_interrupts<R>(f: impl FnOnce(CriticalSection<'_>) -> R) -> R {
         #[inline]
         fn drop(&mut self) {
             if self.0 {
-                arch::enable_interrupts();
+                // SAFETY: The callback has returned, so its critical-section
+                // token is no longer live.
+                unsafe { arch::enable_interrupts() };
             }
         }
     }

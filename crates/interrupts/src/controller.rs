@@ -2,6 +2,8 @@
 
 use core::{fmt::Debug, marker::PhantomData};
 
+use crate::IrqContext;
+
 /// Hardware interrupt controller abstraction (e.g. x86_64 LAPIC, AArch64 GIC,
 /// RISC-V PLIC/CLINT).
 pub trait InterruptController {
@@ -28,6 +30,7 @@ pub trait InterruptController {
 #[must_use = "an acknowledged interrupt must be completed with PendingEoi::complete"]
 pub struct PendingEoi<'irq, C: InterruptController> {
     line: C::Line,
+    controller: &'irq C,
     _local: PhantomData<(&'irq (), *mut ())>,
 }
 
@@ -36,12 +39,19 @@ impl<'irq, C: InterruptController> PendingEoi<'irq, C> {
     /// just delivered.
     ///
     /// # Safety
-    /// The caller must be inside the handler for `line`, and `line` must
-    /// require an EOI (i.e. not be a spurious interrupt).
+    /// There must be exactly one token for this interrupt, `controller` must
+    /// be the controller that delivered it, and `_context` and the token must
+    /// not outlive the active handler. `line` must require an EOI (i.e. not be
+    /// a spurious interrupt).
     #[inline]
-    pub const unsafe fn new(line: C::Line) -> Self {
+    pub const unsafe fn new(
+        _context: &'irq IrqContext<'irq>,
+        controller: &'irq C,
+        line: C::Line,
+    ) -> Self {
         Self {
             line,
+            controller,
             _local: PhantomData,
         }
     }
@@ -52,12 +62,12 @@ impl<'irq, C: InterruptController> PendingEoi<'irq, C> {
         self.line
     }
 
-    /// Consumes the token and issues EOI to `controller`.
+    /// Consumes the token and issues EOI to the delivering controller.
     #[inline]
-    pub fn complete(self, controller: &C) {
+    pub fn complete(self) {
         // SAFETY: `PendingEoi` is only constructed for an in-service,
         // non-spurious interrupt on this processor, and consuming `self`
-        // ensures EOI is issued at most once.
-        unsafe { controller.end_of_interrupt(self.line) };
+        // ensures EOI is issued at most once to its delivering controller.
+        unsafe { self.controller.end_of_interrupt(self.line) };
     }
 }

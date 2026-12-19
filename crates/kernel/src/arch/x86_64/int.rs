@@ -235,24 +235,33 @@ extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
     // SAFETY: Executing inside the timer interrupt handler.
     let ctx = unsafe { IrqContext::enter() };
     // SAFETY: Timer is a non-spurious LAPIC interrupt in service.
-    let eoi = unsafe { PendingEoi::<LapicController>::new(InterruptIndex::Timer) };
+    let eoi = unsafe {
+        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Timer)
+    };
     crate::timer::tick(&ctx);
-    eoi.complete(&LapicController);
+    eoi.complete();
 }
 
 extern "x86-interrupt" fn error_handler(stack_frame: InterruptStackFrame) {
+    // SAFETY: Executing inside the error interrupt handler.
+    let ctx = unsafe { IrqContext::enter() };
     // SAFETY: Error is a non-spurious LAPIC interrupt in service.
-    let eoi = unsafe { PendingEoi::<LapicController>::new(InterruptIndex::Error) };
+    let eoi = unsafe {
+        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Error)
+    };
     logln!("ERROR:\n{stack_frame:#?}");
-    eoi.complete(&LapicController);
+    eoi.complete();
 }
 
 extern "x86-interrupt" fn wake_handler(_stack_frame: InterruptStackFrame) {
+    // SAFETY: Executing inside the wake interrupt handler.
+    let ctx = unsafe { IrqContext::enter() };
     // SAFETY: Wake is a non-spurious LAPIC IPI in service.
-    let eoi = unsafe { PendingEoi::<LapicController>::new(InterruptIndex::Wake) };
+    let eoi =
+        unsafe { PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Wake) };
     // Nothing else to do: returning from the interrupt ends the halt, and
     // the executor then checks what woke it.
-    eoi.complete(&LapicController);
+    eoi.complete();
 }
 
 extern "x86-interrupt" fn spurious_handler(stack_frame: InterruptStackFrame) {
