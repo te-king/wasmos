@@ -17,7 +17,7 @@ spin = "0.12.3"
 lock_api = "0.4.14"
 thiserror = { version = "2.0.21", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
-interrupts = { path = "../interrupts" }
+kernel-interrupts = { path = "../kernel-interrupts" }
 wasmos-abi = { path = "../abi" }
 uart_16550 = "0.8.1"
 

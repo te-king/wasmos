@@ -13,7 +13,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
-use interrupts::TaskContext;
+use kernel_interrupts::TaskContext;
 
 use crate::arch::{self, WakeTarget};
 

@@ -246,15 +246,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "interrupts"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "lock_api",
- "x86_64",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -265,7 +256,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "interrupts",
+ "kernel-interrupts",
  "lock_api",
  "spin 0.12.3",
  "talc",
@@ -276,6 +267,15 @@ dependencies = [
  "wasmos-abi",
  "wshell",
  "x2apic",
+ "x86_64",
+]
+
+[[package]]
+name = "kernel-interrupts"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "lock_api",
  "x86_64",
 ]
 
