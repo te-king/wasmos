@@ -18,6 +18,6 @@ mod imp;
     target_arch = "riscv64",
     target_arch = "riscv32"
 )))]
-compile_error!("interrupts only supports x86_64, aarch64, and riscv32/riscv64");
+compile_error!("kernel-interrupts only supports x86_64, aarch64, and riscv32/riscv64");
 
 pub use imp::{disable_interrupts, enable_interrupts, interrupts_enabled, wait_for_interrupt};

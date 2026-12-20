@@ -15,7 +15,7 @@ use core::{
 };
 
 use futures_util::future::{Either, select};
-use interrupts::{IrqContext, IrqSignal};
+use kernel_interrupts::{IrqContext, IrqSignal};
 
 use crate::{arch::Clock, sync::IrqMutex};
 

@@ -3,7 +3,7 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
-use interrupts::{InterruptController, IrqContext, PendingEoi};
+use kernel_interrupts::{InterruptController, IrqContext, PendingEoi};
 use spin::LazyLock;
 use x2apic::lapic::{LocalApic, LocalApicBuilder, xapic_base};
 use x86_64::{
@@ -214,7 +214,7 @@ pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|
     idt
 });
 
-/// Local APIC controller implementation for [`interrupts::PendingEoi`].
+/// Local APIC controller implementation for [`kernel_interrupts::PendingEoi`].
 struct LapicController;
 
 impl InterruptController for LapicController {
