@@ -16,8 +16,8 @@ pub trait Context: sealed::Sealed {}
 /// Zero-sized proof that code is currently executing inside an interrupt
 /// handler on this processor.
 ///
-/// APIs that must not block or sleep (e.g. `wait_for_interrupt`) cannot be
-/// called with an [`IrqContext`].
+/// This marker identifies interrupt context but does not currently restrict
+/// blocking APIs, which do not require a [`TaskContext`].
 #[derive(Clone, Copy)]
 pub struct IrqContext<'irq> {
     _local: PhantomData<(&'irq (), *mut ())>,
