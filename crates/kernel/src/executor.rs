@@ -13,6 +13,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
+use interrupts::TaskContext;
 
 use crate::arch::{self, WakeTarget};
 
@@ -50,7 +51,7 @@ impl Executor {
     /// It borrows the executor mutably, so `future` can't call it again on
     /// the same executor: the inner call would share the flag and could
     /// swallow a wake-up meant for the outer one.
-    pub fn block_on<F: Future>(&mut self, future: F) -> F::Output {
+    pub fn block_on<F: Future>(&mut self, context: &TaskContext, future: F) -> F::Output {
         let mut future = pin!(future);
         let waker = waker(self.wake);
         let mut cx = Context::from_waker(&waker);
@@ -62,7 +63,11 @@ impl Executor {
             // The flag is checked with interrupts off, so a wake-up from an
             // interrupt handler can't be missed between the check and the
             // halt.
-            arch::wait_for_interrupt(|| self.wake.woken.load(Ordering::Acquire));
+            // SAFETY: `block_on` is only called by the kernel on a task
+            // processor, and it holds no critical-section token while idle.
+            unsafe {
+                arch::wait_for_interrupt(context, || self.wake.woken.load(Ordering::Acquire))
+            };
         }
     }
 }

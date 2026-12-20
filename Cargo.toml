@@ -5,7 +5,13 @@ edition = "2024"
 
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/kernel", "crates/wlib", "crates/wshell"]
+members = [
+    "crates/abi",
+    "crates/interrupts",
+    "crates/kernel",
+    "crates/wlib",
+    "crates/wshell",
+]
 
 [dependencies]
 ovmf-prebuilt = "0.2.9"

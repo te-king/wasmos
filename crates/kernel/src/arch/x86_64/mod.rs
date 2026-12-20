@@ -1,5 +1,6 @@
 use core::fmt::Display;
 
+use ::interrupts::TaskContext;
 use thiserror::Error;
 use uart_16550::{Uart16550Tty, backend::PioBackend};
 use uefi::{Status, entry, runtime::ResetType};
@@ -19,42 +20,13 @@ mod smp;
 mod stack;
 mod trampoline;
 
+pub use ::interrupts::{disable_interrupts, wait_for_interrupt};
 pub use boot::Clock;
 pub use cpu::CpuId;
 pub use int::{WakeTarget, wake};
 
 /// The kernel log's serial port: COM1, through port I/O.
 pub type Console = Uart16550Tty<PioBackend>;
-
-/// Whether this processor's interrupts are enabled.
-pub fn interrupts_enabled() -> bool {
-    interrupts::are_enabled()
-}
-
-/// Enables this processor's interrupts.
-pub fn enable_interrupts() {
-    interrupts::enable();
-}
-
-/// Disables this processor's interrupts.
-pub fn disable_interrupts() {
-    interrupts::disable();
-}
-
-/// Halts until the next interrupt, unless `ready()` returns true.
-///
-/// `ready` runs with interrupts disabled, and `enable_and_hlt` re-enables
-/// them atomically with the halt, so an interrupt that would make it true
-/// can't slip in between the check and the halt. Interrupts are enabled when
-/// this returns.
-pub fn wait_for_interrupt(ready: impl FnOnce() -> bool) {
-    interrupts::disable();
-    if ready() {
-        interrupts::enable();
-    } else {
-        interrupts::enable_and_hlt();
-    }
-}
 
 #[entry]
 fn main() -> Status {
@@ -69,21 +41,22 @@ fn main() -> Status {
 fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::PrepareError>) -> ! {
     let mut clock = heap.init_cpu().start_clock();
     let local = clock.local();
+    // SAFETY: The bootstrap processor has left firmware startup and is
+    // running in normal kernel task context.
+    let task_context = unsafe { TaskContext::new() };
 
     if let Ok(startup) = &startup {
         log!("{}", startup.processors);
     }
 
-    finish(
-        Executor::new(WakeTarget::current(local)).block_on(timer::serve(
-            &mut clock,
-            async |timer| {
-                startup?.start(local, timer, ap_main).await?;
-                kernel_main(timer).await?;
-                Ok::<_, KernelError>(())
-            },
-        )),
-    )
+    finish(Executor::new(WakeTarget::current(local)).block_on(
+        &task_context,
+        timer::serve(&mut clock, async |timer| {
+            startup?.start(local, timer, ap_main).await?;
+            kernel_main(timer).await?;
+            Ok::<_, KernelError>(())
+        }),
+    ))
 }
 
 /// Why the kernel failed.
@@ -101,8 +74,11 @@ enum KernelError {
 /// Where each application processor goes once it has entered the kernel.
 fn ap_main(heap: boot::Heap<boot::Ap>) -> ! {
     let local = heap.init_cpu().local();
+    // SAFETY: The application processor has completed its startup trampoline
+    // and is running in normal kernel task context.
+    let task_context = unsafe { TaskContext::new() };
     // Its timer is stopped, so it sleeps until a job comes, with a wake-up.
-    match Executor::new(WakeTarget::current(local)).block_on(work::serve(local.id())) {}
+    match Executor::new(WakeTarget::current(local)).block_on(&task_context, work::serve(local.id())) {}
 }
 
 /// Ends the kernel with its result. This is the only place that decides
