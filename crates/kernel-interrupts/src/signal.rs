@@ -4,7 +4,7 @@ use core::{
     future::Future,
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
-    task::{Context as TaskPollContext, Poll},
+    task::{Context as TaskPollContext, Poll, Waker},
 };
 
 use futures_util::task::AtomicWaker;
@@ -36,6 +36,11 @@ impl IrqSignal {
     pub fn raise(&self, _ctx: &impl Context) {
         self.pending.store(true, Ordering::Release);
         self.waker.wake();
+    }
+
+    pub(crate) fn record(&self) -> Option<Waker> {
+        self.pending.store(true, Ordering::Release);
+        self.waker.take()
     }
 
     /// Waits until the signal is raised, clearing the pending flag.

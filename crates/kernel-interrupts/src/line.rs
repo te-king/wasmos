@@ -37,9 +37,17 @@ pub unsafe trait IrqSource<L>: Send + Sync {
     /// Masks the source and completes any required hardware synchronization.
     fn mask(&self);
     /// Routes the masked source to `line`, without enabling delivery.
-    fn bind(&self, line: L);
+    ///
+    /// # Safety
+    /// The caller must exclusively own the line and its installed handler.
+    /// The source must be masked with no deliveries pending from an old route.
+    unsafe fn bind(&self, line: L);
     /// Unmasks the source.
-    fn unmask(&self);
+    ///
+    /// # Safety
+    /// The source must be bound to an owned line and its device ready to
+    /// handle interrupts. A level source's condition must be cleared first.
+    unsafe fn unmask(&self);
     /// Attempts to prove that all earlier deliveries have completed.
     fn try_drain(&self) -> bool;
 }
@@ -76,17 +84,25 @@ impl<L: Copy + Eq + Debug + Send + 'static> IrqSlot<L> {
         self.dispatch(ctx, || eoi.complete());
     }
 
-    fn dispatch(&self, ctx: &impl Context, complete: impl FnOnce()) {
+    fn dispatch(&self, _ctx: &impl Context, complete: impl FnOnce()) {
         let binding = self.binding.lock();
-        if let Some(binding) = binding.as_ref() {
+        let waker = if let Some(binding) = binding.as_ref() {
             if binding.closing || binding.source.trigger() == Trigger::Level {
                 binding.source.mask();
             }
             if !binding.closing {
-                self.signal.raise(ctx);
+                self.signal.record()
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         complete();
+        drop(binding);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -116,8 +132,9 @@ impl<L: Copy + Eq + Debug + Send + 'static> IrqLine<L> {
     /// # Safety
     /// The caller must exclusively own `line` and `slot`, whose handler must
     /// call `slot.handle` for this line. No other source or IPI may deliver to
-    /// the line until `release` makes it available again. `release` must make
-    /// it reusable only when its second argument is `true`.
+    /// the line until `release` makes it available again. The source must be
+    /// masked, with no pending deliveries from an earlier route. `release`
+    /// must make the line reusable only when its second argument is `true`.
     pub unsafe fn new(
         line: L,
         source: Box<dyn IrqSource<L>>,
@@ -135,7 +152,8 @@ impl<L: Copy + Eq + Debug + Send + 'static> IrqLine<L> {
                 source: Arc::clone(&source),
                 closing: false,
             });
-            source.bind(line);
+            // SAFETY: The caller guarantees ownership and a drained source.
+            unsafe { source.bind(line) };
         }
         Self {
             line,
@@ -162,7 +180,9 @@ impl<L: Copy + Eq + Debug + Send + 'static> IrqLine<L> {
                 .as_ref()
                 .is_some_and(|b| b.line == self.line && !b.closing)
         );
-        self.source.unmask();
+        // SAFETY: This handle owns the binding; the caller guarantees that
+        // the device is ready and any level condition has been cleared.
+        unsafe { self.source.unmask() };
     }
 
     /// Waits for this line, with at most one waiter.
@@ -201,6 +221,7 @@ mod tests {
     };
     use std::{
         sync::{Mutex, mpsc},
+        task::Wake,
         thread,
         vec::Vec,
     };
@@ -222,11 +243,11 @@ mod tests {
             self.events.lock().unwrap().push("mask");
         }
 
-        fn bind(&self, _: u8) {
+        unsafe fn bind(&self, _: u8) {
             self.events.lock().unwrap().push("bind");
         }
 
-        fn unmask(&self) {
+        unsafe fn unmask(&self) {
             self.events.lock().unwrap().push("unmask");
         }
 
@@ -309,6 +330,61 @@ mod tests {
         assert_eq!(
             &*events.lock().unwrap(),
             &["mask", "bind", "eoi", "mask", "drain", "mask", "late eoi"]
+        );
+    }
+
+    #[test]
+    fn wake_can_drop_and_rebind_without_signalling_new_owner() {
+        struct Rebind {
+            line: Mutex<Option<IrqLine<u8>>>,
+            slot: &'static IrqSlot<u8>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Wake for Rebind {
+            fn wake(self: Arc<Self>) {
+                drop(self.line.lock().unwrap().take());
+                assert_eq!(self.events.lock().unwrap().last(), Some(&"drain"));
+                let source = Box::new(Source {
+                    events: Arc::clone(&self.events),
+                    trigger: Trigger::Edge,
+                    drained: true,
+                });
+                // SAFETY: The previous source is drained and its slot released.
+                let line = unsafe { IrqLine::new(48, source, self.slot, reusable) };
+                assert!(!pending(self.slot));
+                *self.line.lock().unwrap() = Some(line);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let slot = Box::leak(Box::new(IrqSlot::new()));
+        let source = Box::new(Source {
+            events: Arc::clone(&events),
+            trigger: Trigger::Edge,
+            drained: true,
+        });
+        // SAFETY: This test exclusively owns the slot and emulates its route.
+        let line = unsafe { IrqLine::new(48, source, slot, reusable) };
+        let state = Arc::new(Rebind {
+            line: Mutex::new(Some(line)),
+            slot,
+            events: Arc::clone(&events),
+        });
+        let waker = Waker::from(Arc::clone(&state));
+        {
+            let mut line = state.line.lock().unwrap();
+            let mut wait = line.as_mut().unwrap().wait();
+            let mut cx = PollContext::from_waker(&waker);
+            assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+        }
+        // SAFETY: This test runs in task context.
+        let ctx = unsafe { TaskContext::new() };
+        slot.dispatch(&ctx, || events.lock().unwrap().push("eoi"));
+        assert!(state.line.lock().unwrap().is_some());
+        assert_eq!(
+            &*events.lock().unwrap(),
+            &["mask", "bind", "eoi", "mask", "drain", "mask", "bind"]
         );
     }
 

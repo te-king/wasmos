@@ -19,7 +19,7 @@ use kernel_devices::{
     Configured, Delay, Device, DmaAllocator, DmaError, IrqSource, MmioError, MmioRegion, Ready,
     Reset, Trigger,
 };
-use kernel_interrupts::{IrqLine, IrqSlot};
+use kernel_interrupts::IrqLine;
 use thiserror::Error;
 
 mod arch;
@@ -85,8 +85,6 @@ struct SmokeIrq {
     masked: AtomicBool,
 }
 
-static SMOKE_IRQ_SLOT: IrqSlot<u8> = IrqSlot::new();
-
 // SAFETY: This software-only source never generates interrupts, so masking,
 // routing and draining cannot race with a hardware delivery.
 unsafe impl IrqSource<u8> for SmokeIrq {
@@ -98,11 +96,11 @@ unsafe impl IrqSource<u8> for SmokeIrq {
         self.masked.store(true, Ordering::SeqCst);
     }
 
-    fn bind(&self, _: u8) {
+    unsafe fn bind(&self, _: u8) {
         assert!(self.masked.load(Ordering::SeqCst));
     }
 
-    fn unmask(&self) {
+    unsafe fn unmask(&self) {
         self.masked.store(false, Ordering::SeqCst);
     }
 
@@ -117,12 +115,10 @@ fn smoke_irq() -> Box<SmokeIrq> {
     })
 }
 
-fn release_smoke_irq(_: u8, _: bool) {}
-
 fn smoke_irq_line() -> IrqLine<u8> {
-    // SAFETY: This software-only source never generates interrupts, and the
-    // smoke test exclusively uses this synthetic line and static slot.
-    unsafe { IrqLine::new(0, smoke_irq(), &SMOKE_IRQ_SLOT, release_smoke_irq) }
+    // SAFETY: This software-only source starts masked and never generates
+    // interrupts, so it has no pending deliveries.
+    unsafe { arch::allocate_irq(smoke_irq()) }.expect("irq allocate")
 }
 
 async fn device_smoke_test(delay: &(impl Delay + Sync)) {
@@ -190,5 +186,5 @@ async fn device_smoke_test(delay: &(impl Delay + Sync)) {
     }
     let done = AtomicBool::new(true);
     assert!(delay.within(2, || done.swap(false, Ordering::SeqCst)).await);
-    logln!("devices: dma={:#x} irq=isolated ok", dma_addr.as_u64());
+    logln!("devices: dma={:#x} irq={vec} ok", dma_addr.as_u64());
 }
