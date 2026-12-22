@@ -90,10 +90,15 @@ impl Timer {
     /// false if it still hasn't after at least `periods` full timer periods.
     pub async fn within(&self, periods: u64, done: impl Fn() -> bool) -> bool {
         let deadline = now() + periods + 1;
-        while !done() && now() < deadline {
+        loop {
+            if done() {
+                return true;
+            }
+            if now() >= deadline {
+                return false;
+            }
             self.next_tick().await;
         }
-        done()
     }
 
     fn until(&self, deadline: u64) -> Sleep<'_> {

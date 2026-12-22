@@ -23,19 +23,5 @@ pub trait Delay {
         done: impl Fn() -> bool + Send,
     ) -> impl Future<Output = bool> + Send
     where
-        Self: Sync,
-    {
-        async move {
-            if done() {
-                return true;
-            }
-            for _ in 0..ticks {
-                self.sleep(1).await;
-                if done() {
-                    return true;
-                }
-            }
-            done()
-        }
-    }
+        Self: Sync;
 }

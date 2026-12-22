@@ -100,6 +100,9 @@ impl DmaBuf {
     ///   for the full `layout.size()` bytes.
     /// - The mapping must be cache-coherent for both CPU and device accesses;
     ///   the ownership fences do not perform cache maintenance.
+    /// - The device mapping and address reservation must remain valid until
+    ///   normal deallocation, and until the device is quiescent if an
+    ///   in-flight buffer is quarantined after cancellation.
     /// - `dealloc(ptr, layout)` must be safe to call once when the buffer is
     ///   dropped and no DMA transfer is active.
     #[inline]
@@ -154,11 +157,16 @@ impl DmaBuf {
     /// Transfers ownership of this buffer to hardware for an in-flight DMA
     /// operation.
     ///
-    /// Issues a release fence so prior CPU writes are ordered before the
-    /// subsequent descriptor/doorbell write, and returns an [`InFlightDma`]
-    /// that prevents CPU slice access until reclaimed.
+    /// Issues a release fence and returns an [`InFlightDma`] that prevents CPU
+    /// slice access until reclaimed. The fence does not order DMA or MMIO
+    /// accesses; the driver must establish the platform's required device
+    /// ordering before notifying the device.
+    ///
+    /// # Safety
+    /// Before notifying the device, the caller must establish platform-
+    /// appropriate DMA ordering that makes prior CPU writes visible to it.
     #[inline]
-    pub fn into_in_flight(self) -> InFlightDma {
+    pub unsafe fn into_in_flight(self) -> InFlightDma {
         fence(Ordering::Release);
         InFlightDma {
             buf: ManuallyDrop::new(self),
@@ -207,13 +215,15 @@ impl InFlightDma {
 
     /// Reclaims CPU ownership of the buffer once hardware has finished DMA.
     ///
-    /// Issues an acquire fence so device writes are visible to subsequent CPU
-    /// reads.
+    /// Issues an acquire fence. It does not order DMA or MMIO accesses; the
+    /// caller must establish the platform's required device-to-CPU ordering
+    /// before reading the reclaimed buffer.
     ///
     /// # Safety
     /// The caller must guarantee that the device will no longer read from or
     /// write to this buffer (e.g. completion was observed or the device was
-    /// reset).
+    /// reset), and must establish platform-appropriate device-to-CPU ordering
+    /// between observing completion and accessing the buffer.
     #[inline]
     pub unsafe fn reclaim(mut self) -> DmaBuf {
         fence(Ordering::Acquire);

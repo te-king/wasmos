@@ -27,7 +27,8 @@ mod imp;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
+#[expect(unused_imports, reason = "used when device drivers are added")]
+pub use imp::allocate_irq;
 pub use imp::{
-    Clock, Console, CpuId, Dma, WakeTarget, allocate_irq, disable_interrupts, wait_for_interrupt,
-    wake,
+    Clock, Console, CpuId, Dma, WakeTarget, disable_interrupts, wait_for_interrupt, wake,
 };

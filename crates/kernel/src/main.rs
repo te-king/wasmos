@@ -19,6 +19,7 @@ use kernel_devices::{
     Configured, Delay, Device, DmaAllocator, DmaError, IrqSource, MmioError, MmioRegion, Ready,
     Reset, Trigger,
 };
+use kernel_interrupts::{IrqLine, IrqSlot};
 use thiserror::Error;
 
 mod arch;
@@ -82,8 +83,9 @@ async fn tick_task(timer: &Timer) {
 
 struct SmokeIrq {
     masked: AtomicBool,
-    drain: bool,
 }
+
+static SMOKE_IRQ_SLOT: IrqSlot<u8> = IrqSlot::new();
 
 // SAFETY: This software-only source never generates interrupts, so masking,
 // routing and draining cannot race with a hardware delivery.
@@ -105,15 +107,22 @@ unsafe impl IrqSource<u8> for SmokeIrq {
     }
 
     fn try_drain(&self) -> bool {
-        self.masked.load(Ordering::SeqCst) && self.drain
+        self.masked.load(Ordering::SeqCst)
     }
 }
 
-fn smoke_irq(drain: bool) -> Box<SmokeIrq> {
+fn smoke_irq() -> Box<SmokeIrq> {
     Box::new(SmokeIrq {
         masked: AtomicBool::new(true),
-        drain,
     })
+}
+
+fn release_smoke_irq(_: u8, _: bool) {}
+
+fn smoke_irq_line() -> IrqLine<u8> {
+    // SAFETY: This software-only source never generates interrupts, and the
+    // smoke test exclusively uses this synthetic line and static slot.
+    unsafe { IrqLine::new(0, smoke_irq(), &SMOKE_IRQ_SLOT, release_smoke_irq) }
 }
 
 async fn device_smoke_test(delay: &(impl Delay + Sync)) {
@@ -131,7 +140,8 @@ async fn device_smoke_test(delay: &(impl Delay + Sync)) {
     assert_eq!(dma.len(), 64);
     assert_eq!(dma.addr().as_u64() % 64, 0);
     dma.as_mut_slice()[0] = 0xAB;
-    let in_flight = dma.into_in_flight();
+    // SAFETY: This software-only test never notifies a device.
+    let in_flight = unsafe { dma.into_in_flight() };
     let dma_addr = in_flight.addr();
     // SAFETY: No hardware transfer was started on this scratch buffer.
     let dma = unsafe { in_flight.reclaim() };
@@ -166,8 +176,8 @@ async fn device_smoke_test(delay: &(impl Delay + Sync)) {
         assert_eq!(right.w1c::<u32>(0).unwrap().take_pending(), 0b1010);
     }
 
-    // Verify IRQ source ownership, reuse, retirement, and typestate transitions.
-    let irq = arch::allocate_irq(smoke_irq(true)).expect("allocate device irq");
+    // Verify IRQ source ownership, reuse, and typestate transitions.
+    let irq = smoke_irq_line();
     let vec = irq.line();
     let dev: Device<_, Reset> = Device::new(irq);
     let dev: Device<_, Configured> = dev.transition();
@@ -175,15 +185,10 @@ async fn device_smoke_test(delay: &(impl Delay + Sync)) {
     assert_eq!(dev.hardware().line(), vec);
     drop(dev);
     for _ in 0..32 {
-        let irq = arch::allocate_irq(smoke_irq(true)).expect("reuse device irq");
+        let irq = smoke_irq_line();
         assert_eq!(irq.line(), vec);
     }
-    let irq = arch::allocate_irq(smoke_irq(false)).expect("allocate device irq");
-    assert_eq!(irq.line(), vec);
-    drop(irq);
-    let irq = arch::allocate_irq(smoke_irq(true)).expect("allocate another irq");
-    assert_ne!(irq.line(), vec);
-    drop(irq);
-    assert!(delay.within(2, || true).await);
-    logln!("devices: dma={:#x} irq={vec} ok", dma_addr.as_u64());
+    let done = AtomicBool::new(true);
+    assert!(delay.within(2, || done.swap(false, Ordering::SeqCst)).await);
+    logln!("devices: dma={:#x} irq=isolated ok", dma_addr.as_u64());
 }

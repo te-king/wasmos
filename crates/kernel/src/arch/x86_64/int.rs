@@ -213,6 +213,7 @@ static DEVICE_SLOTS: [IrqSlot<u8>; DEVICE_VECTOR_COUNT] =
 
 /// Bitmap of allocated or retired device vectors (bit `i` corresponds to
 /// `DEVICE_VECTOR_BASE + i`).
+#[expect(dead_code, reason = "used by device drivers through allocate_irq")]
 static DEVICE_VECTORS: IrqMutex<u16> = IrqMutex::new(0);
 
 /// Binds a masked device source to an exclusive interrupt vector.
@@ -220,6 +221,7 @@ static DEVICE_VECTORS: IrqMutex<u16> = IrqMutex::new(0);
 /// The vector is retired on drop if the source cannot prove that all
 /// deliveries have drained. A level source must support handler-context
 /// masking; unsupported sources cannot implement the required contract.
+#[expect(dead_code, reason = "used when device drivers are added")]
 pub fn allocate_irq(source: Box<dyn IrqSource<u8>>) -> Option<IrqLine<u8>> {
     let mut mask = DEVICE_VECTORS.lock();
     let free = (!*mask).trailing_zeros() as usize;
@@ -234,6 +236,7 @@ pub fn allocate_irq(source: Box<dyn IrqSource<u8>>) -> Option<IrqLine<u8>> {
     Some(unsafe { IrqLine::new(vector, source, &DEVICE_SLOTS[free], release_irq) })
 }
 
+#[expect(dead_code, reason = "used by allocate_irq")]
 fn release_irq(vector: u8, drained: bool) {
     if drained {
         let index = usize::from(vector - DEVICE_VECTOR_BASE);
