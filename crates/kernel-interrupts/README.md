@@ -2,7 +2,7 @@
 
 Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 
-`kernel-interrupts` encodes interrupt safety in Rust's type system so that critical sections, interrupt-context-only operations, end-of-interrupt (EOI) completion, and lock-free async wakeups are checked at compile time.
+`kernel-interrupts` uses Rust's type system to represent critical sections, interrupt-context-only operations, end-of-interrupt (EOI) completion, and lock-free async wakeups.
 
 ## Supported Architectures
 
@@ -16,7 +16,7 @@ Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 - `sync` — `IrqMutex` and `RawIrqMutex` (`lock_api`-based spin locks that disable local interrupts while held).
 - `signal` — `IrqSignal`, a zero-allocation, lock-free bridge from interrupt handlers to `async`/`.await` tasks.
 - `context` — Execution context markers (`Context`, `IrqContext`, `TaskContext`) for compile-time context tracking.
-- `controller` — `InterruptController` trait and `#[must_use]` linear `PendingEoi` token to ensure non-spurious interrupts are acknowledged exactly once.
+- `controller` — `InterruptController` trait and a `#[must_use]` `PendingEoi` token that reminds handlers to complete non-spurious interrupts.
 - `arch` — Low-level interrupt masking and idle primitives (`enable_interrupts`, `disable_interrupts`, `interrupts_enabled`, `wait_for_interrupt`).
 
 ## How to Use
@@ -86,9 +86,9 @@ async fn wait_for_ticks() {
 }
 ```
 
-### 4. Interrupt Controllers & Linear EOI (`InterruptController`, `PendingEoi`)
+### 4. Interrupt Controllers & EOI Completion (`InterruptController`, `PendingEoi`)
 
-Implement `InterruptController` for your hardware controller (such as an x86_64 LAPIC, AArch64 GIC, or RISC-V PLIC/CLINT), then wrap delivered non-spurious interrupts in `PendingEoi`. Because `PendingEoi` is `#[must_use]`, the compiler warns if a handler forgets to call `complete()`, and spurious handlers never receive one:
+Implement `InterruptController` for your hardware controller (such as an x86_64 LAPIC, AArch64 GIC, or RISC-V PLIC/CLINT), then wrap delivered non-spurious interrupts in `PendingEoi`. Its `#[must_use]` attribute reminds handlers to call `complete()`; it does not prevent the token from being dropped without completing it. Calling `complete()` consumes the token, so that token can issue EOI only once. Spurious handlers should never receive one:
 
 ```rust
 use kernel_interrupts::{InterruptController, IrqContext, PendingEoi};
