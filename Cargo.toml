@@ -8,6 +8,7 @@ resolver = "3"
 members = [
     "crates/abi",
     "crates/kernel",
+    "crates/kernel-devices",
     "crates/kernel-interrupts",
     "crates/wlib",
     "crates/wshell",

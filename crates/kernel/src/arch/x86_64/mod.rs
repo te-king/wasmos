@@ -22,8 +22,9 @@ mod trampoline;
 
 pub use boot::Clock;
 pub use cpu::CpuId;
-pub use int::{WakeTarget, wake};
+pub use int::{WakeTarget, allocate_irq, wake};
 pub use kernel_interrupts::{disable_interrupts, wait_for_interrupt};
+pub use mem::Dma;
 
 /// The kernel log's serial port: COM1, through port I/O.
 pub type Console = Uart16550Tty<PioBackend>;

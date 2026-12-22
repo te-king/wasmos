@@ -170,6 +170,14 @@ impl Future for Sleep<'_> {
     }
 }
 
+impl kernel_devices::Delay for Timer {
+    type Sleep<'a> = Sleep<'a>;
+
+    fn sleep(&self, ticks: u64) -> Self::Sleep<'_> {
+        Timer::sleep(self, ticks)
+    }
+}
+
 impl Drop for Sleep<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key {

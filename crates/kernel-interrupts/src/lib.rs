@@ -11,12 +11,14 @@ pub mod arch;
 pub mod context;
 pub mod controller;
 pub mod critical;
+pub mod line;
 pub mod signal;
 pub mod sync;
 
 pub use arch::{disable_interrupts, enable_interrupts, interrupts_enabled, wait_for_interrupt};
 pub use context::{Context, IrqContext, TaskContext};
-pub use controller::{InterruptController, PendingEoi};
+pub use controller::{InterruptController, MaskableController, PendingEoi};
 pub use critical::{CriticalSection, IrqCell, without_interrupts};
+pub use line::IrqLine;
 pub use signal::IrqSignal;
 pub use sync::{IrqMutex, RawIrqMutex};

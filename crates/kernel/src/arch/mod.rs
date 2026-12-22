@@ -16,6 +16,9 @@
 //!   processor's interrupt masking, which `sync::IrqMutex` saves and
 //!   restores.
 //! - `wait_for_interrupt`: the executor's idle loop.
+//! - `Dma`: the platform's [`kernel_devices::DmaAllocator`] capability.
+//! - `allocate_irq`: allocates an exclusive [`kernel_interrupts::IrqLine`] for
+//!   a device interrupt vector.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]
@@ -24,4 +27,7 @@ mod imp;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
-pub use imp::{Clock, Console, CpuId, WakeTarget, disable_interrupts, wait_for_interrupt, wake};
+pub use imp::{
+    Clock, Console, CpuId, Dma, WakeTarget, allocate_irq, disable_interrupts, wait_for_interrupt,
+    wake,
+};

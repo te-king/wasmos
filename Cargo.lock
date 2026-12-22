@@ -256,6 +256,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "kernel-devices",
  "kernel-interrupts",
  "lock_api",
  "spin 0.12.3",
@@ -268,6 +269,14 @@ dependencies = [
  "wshell",
  "x2apic",
  "x86_64",
+]
+
+[[package]]
+name = "kernel-devices"
+version = "0.1.0"
+dependencies = [
+ "kernel-interrupts",
+ "thiserror",
 ]
 
 [[package]]

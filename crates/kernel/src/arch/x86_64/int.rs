@@ -3,7 +3,9 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
-use kernel_interrupts::{InterruptController, IrqContext, PendingEoi};
+use kernel_interrupts::{
+    InterruptController, IrqContext, IrqLine, IrqMutex, IrqSignal, PendingEoi,
+};
 use spin::LazyLock;
 use x2apic::lapic::{LocalApic, LocalApicBuilder, xapic_base};
 use x86_64::{
@@ -198,10 +200,67 @@ pub unsafe fn disable_legacy_pic() {
     }
 }
 
-/// Every processor's interrupt table: the exception handlers, plus the
-/// local APIC's interrupts. Its gates name the kernel's code segment and the
-/// task state segment's interrupt stacks, so a processor may only load it
-/// once it has its own descriptor table (see `boot::Heap::init_cpu`).
+/// First IDT vector reserved for dynamically allocated device interrupts.
+const DEVICE_VECTOR_BASE: u8 = 48;
+/// Number of device interrupt vectors reserved (`48..64`).
+const DEVICE_VECTOR_COUNT: usize = 16;
+
+/// Lock-free signals raised by device interrupt handlers, indexed by
+/// `vector - DEVICE_VECTOR_BASE`.
+static DEVICE_SIGNALS: [IrqSignal; DEVICE_VECTOR_COUNT] =
+    [const { IrqSignal::new() }; DEVICE_VECTOR_COUNT];
+
+/// Bitmap of currently allocated device vectors (bit `i` corresponds to
+/// `DEVICE_VECTOR_BASE + i`).
+static DEVICE_VECTORS: IrqMutex<u16> = IrqMutex::new(0);
+
+/// Allocates an exclusive device interrupt vector and returns its owned
+/// [`IrqLine`], or `None` if all device vectors are currently in use.
+pub fn allocate_irq() -> Option<IrqLine<u8>> {
+    let mut mask = DEVICE_VECTORS.lock();
+    let free = (!*mask).trailing_zeros() as usize;
+    if free >= DEVICE_VECTOR_COUNT {
+        return None;
+    }
+    *mask |= 1 << free;
+    let vector = DEVICE_VECTOR_BASE + free as u8;
+    // SAFETY: `free` was clear in `DEVICE_VECTORS` and is now set under the
+    // lock, so `vector` is exclusively owned until `release_irq` clears it;
+    // `DEVICE_SIGNALS[free]` is the signal raised by `vector`'s IDT handler.
+    Some(unsafe { IrqLine::new(vector, &DEVICE_SIGNALS[free], release_irq) })
+}
+
+fn release_irq(vector: u8) {
+    let index = usize::from(vector - DEVICE_VECTOR_BASE);
+    *DEVICE_VECTORS.lock() &= !(1 << index);
+}
+
+/// Generates device interrupt handlers and wires them into `idt`.
+macro_rules! device_irq_handlers {
+    ($idt:expr, $($index:literal => $name:ident),* $(,)?) => {
+        $(
+            extern "x86-interrupt" fn $name(_stack_frame: InterruptStackFrame) {
+                let vector = DEVICE_VECTOR_BASE + $index;
+                // SAFETY: Executing inside this device interrupt handler.
+                let ctx = unsafe { IrqContext::enter() };
+                // SAFETY: Device vectors are non-spurious LAPIC-delivered
+                // interrupts currently in service.
+                let eoi = unsafe {
+                    PendingEoi::<LapicController>::new(&ctx, &LapicController, vector)
+                };
+                DEVICE_SIGNALS[$index].raise(&ctx);
+                eoi.complete();
+            }
+            exception::gate(&mut $idt[DEVICE_VECTOR_BASE + $index], $name);
+        )*
+    }
+}
+
+/// Every processor's interrupt table: the exception handlers, the local APIC's
+/// interrupts, and the dynamically allocated device interrupt vectors. Its
+/// gates name the kernel's code segment and the task state segment's interrupt
+/// stacks, so a processor may only load it once it has its own descriptor table
+/// (see `boot::Heap::init_cpu`).
 pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
     let mut idt = exception::table();
     exception::gate(&mut idt[InterruptIndex::Timer.vector()], timer_handler);
@@ -211,6 +270,25 @@ pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|
         spurious_handler,
     );
     exception::gate(&mut idt[InterruptIndex::Wake.vector()], wake_handler);
+    device_irq_handlers!(
+        idt,
+        0 => device_irq_0,
+        1 => device_irq_1,
+        2 => device_irq_2,
+        3 => device_irq_3,
+        4 => device_irq_4,
+        5 => device_irq_5,
+        6 => device_irq_6,
+        7 => device_irq_7,
+        8 => device_irq_8,
+        9 => device_irq_9,
+        10 => device_irq_10,
+        11 => device_irq_11,
+        12 => device_irq_12,
+        13 => device_irq_13,
+        14 => device_irq_14,
+        15 => device_irq_15,
+    );
     idt
 });
 
@@ -218,7 +296,7 @@ pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|
 struct LapicController;
 
 impl InterruptController for LapicController {
-    type Line = InterruptIndex;
+    type Line = u8;
     type Destination = IpiDestination;
 
     unsafe fn end_of_interrupt(&self, _line: Self::Line) {
@@ -236,7 +314,7 @@ extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
     let ctx = unsafe { IrqContext::enter() };
     // SAFETY: Timer is a non-spurious LAPIC interrupt in service.
     let eoi = unsafe {
-        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Timer)
+        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Timer.vector())
     };
     crate::timer::tick(&ctx);
     eoi.complete();
@@ -247,7 +325,7 @@ extern "x86-interrupt" fn error_handler(stack_frame: InterruptStackFrame) {
     let ctx = unsafe { IrqContext::enter() };
     // SAFETY: Error is a non-spurious LAPIC interrupt in service.
     let eoi = unsafe {
-        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Error)
+        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Error.vector())
     };
     logln!("ERROR:\n{stack_frame:#?}");
     eoi.complete();
@@ -257,8 +335,9 @@ extern "x86-interrupt" fn wake_handler(_stack_frame: InterruptStackFrame) {
     // SAFETY: Executing inside the wake interrupt handler.
     let ctx = unsafe { IrqContext::enter() };
     // SAFETY: Wake is a non-spurious LAPIC IPI in service.
-    let eoi =
-        unsafe { PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Wake) };
+    let eoi = unsafe {
+        PendingEoi::<LapicController>::new(&ctx, &LapicController, InterruptIndex::Wake.vector())
+    };
     // Nothing else to do: returning from the interrupt ends the halt, and
     // the executor then checks what woke it.
     eoi.complete();

@@ -50,6 +50,12 @@ impl IrqSignal {
     pub fn clear_waker(&self) {
         self.waker.take();
     }
+
+    /// Clears both any pending signal and any registered waker.
+    pub fn reset(&self) {
+        self.pending.store(false, Ordering::Release);
+        self.waker.take();
+    }
 }
 
 impl Default for IrqSignal {

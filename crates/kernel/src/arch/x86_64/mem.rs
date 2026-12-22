@@ -1,3 +1,7 @@
+use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use core::ptr::NonNull;
+
+use kernel_devices::{DmaAddr, DmaAllocator, DmaBuf, DmaError};
 use talc::{TalcLock, source::Claim};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned, MemoryType};
 
@@ -51,4 +55,36 @@ fn free_regions(memory_map: &MemoryMapOwned) -> impl Iterator<Item = (*mut u8, u
                 region.page_count as usize * PAGE_SIZE,
             )
         })
+}
+
+/// Platform DMA allocator backed by UEFI's identity-mapped conventional memory.
+pub struct Dma;
+
+impl DmaAllocator for Dma {
+    fn allocate(&self, len: usize, align: usize) -> Result<DmaBuf, DmaError> {
+        if len == 0 {
+            return Err(DmaError::ZeroSized);
+        }
+        let layout = Layout::from_size_align(len, align)
+            .map_err(|_| DmaError::InvalidLayout { len, align })?;
+        // SAFETY: `len > 0` and `layout` was validated above.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(DmaError::OutOfMemory)?;
+        // UEFI identity-maps conventional memory, so the virtual pointer is
+        // the physical/device DMA address.
+        let addr = DmaAddr::new(ptr.as_ptr() as u64);
+        // SAFETY: `ptr` is a freshly zeroed, exclusively owned allocation of
+        // `layout` bytes, `addr` is its identity-mapped physical address, and
+        // `dealloc_dma` frees it with the same global allocator and layout.
+        Ok(unsafe { DmaBuf::from_raw(ptr, addr, layout, dealloc_dma) })
+    }
+}
+
+/// # Safety
+/// `ptr` must have been allocated by `ALLOCATOR` with `layout` and must not be
+/// in use by any DMA transfer.
+unsafe fn dealloc_dma(ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: Caller guarantees `ptr` was allocated by `ALLOCATOR` with
+    // `layout` and is no longer accessed by hardware.
+    unsafe { dealloc(ptr.as_ptr(), layout) };
 }
