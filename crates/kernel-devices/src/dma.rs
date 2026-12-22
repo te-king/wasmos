@@ -63,6 +63,9 @@ pub enum DmaError {
     /// The underlying allocator could not satisfy the request.
     #[error("out of dma memory")]
     OutOfMemory,
+    /// The allocation is outside the device's addressable range.
+    #[error("dma allocation is outside the device's addressable range")]
+    AddressNotAccessible,
 }
 
 /// Platform capability for allocating device-accessible DMA memory.
@@ -95,6 +98,8 @@ impl DmaBuf {
     ///   `layout.size()` bytes aligned to `layout.align()`.
     /// - `addr` must be the valid device-visible address corresponding to `ptr`
     ///   for the full `layout.size()` bytes.
+    /// - The mapping must be cache-coherent for both CPU and device accesses;
+    ///   the ownership fences do not perform cache maintenance.
     /// - `dealloc(ptr, layout)` must be safe to call once when the buffer is
     ///   dropped and no DMA transfer is active.
     #[inline]

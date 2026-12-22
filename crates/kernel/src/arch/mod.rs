@@ -18,7 +18,7 @@
 //! - `wait_for_interrupt`: the executor's idle loop.
 //! - `Dma`: the platform's [`kernel_devices::DmaAllocator`] capability.
 //! - `allocate_irq`: allocates an exclusive [`kernel_interrupts::IrqLine`] for
-//!   a device interrupt vector.
+//!   an edge-triggered device interrupt vector.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]

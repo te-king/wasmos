@@ -13,7 +13,7 @@ use futures_util::{
     stream,
 };
 use kernel_devices::{
-    Configured, Delay, Device, DmaAllocator, MmioError, MmioRegion, Ready, Reset,
+    Configured, Delay, Device, DmaAllocator, DmaError, MmioError, MmioRegion, Ready, Reset,
 };
 use thiserror::Error;
 
@@ -78,7 +78,16 @@ async fn tick_task(timer: &Timer) {
 
 async fn device_smoke_test(delay: &(impl Delay + Sync)) {
     // Verify DMA allocation, move-based in-flight ownership, and reclaim.
-    let mut dma = Dma.allocate(64, 64).expect("dma allocate");
+    // SAFETY: This test uses a software-only device whose address space is
+    // the CPU's, and never starts hardware DMA.
+    let allocator = unsafe { Dma::new(u64::MAX) };
+    // SAFETY: No allocation can have a non-null address in this range.
+    let inaccessible = unsafe { Dma::new(0) };
+    assert!(matches!(
+        inaccessible.allocate(64, 64),
+        Err(DmaError::AddressNotAccessible)
+    ));
+    let mut dma = allocator.allocate(64, 64).expect("dma allocate");
     assert_eq!(dma.len(), 64);
     assert_eq!(dma.addr().as_u64() % 64, 0);
     dma.as_mut_slice()[0] = 0xAB;
@@ -107,23 +116,25 @@ async fn device_smoke_test(delay: &(impl Delay + Sync)) {
         left.ro::<u32>(2),
         Err(MmioError::Misaligned { .. })
     ));
-    left.rw::<u32>(0).unwrap().write(0x10);
-    assert_eq!(left.rw::<u32>(0).unwrap().modify(|v| v | 0x05), 0x15);
-    assert_eq!(left.ro::<u32>(0).unwrap().read(), 0x15);
-    right.wo::<u32>(0).unwrap().write(0b1010);
-    assert_eq!(right.w1c::<u32>(0).unwrap().take_pending(), 0b1010);
+    // SAFETY: These registers are ordinary scratch memory, with no hardware
+    // side effects, and all accesses use its native u32 width.
+    unsafe {
+        left.rw::<u32>(0).unwrap().write(0x10);
+        assert_eq!(left.rw::<u32>(0).unwrap().modify(|v| v | 0x05), 0x15);
+        assert_eq!(left.ro::<u32>(0).unwrap().read(), 0x15);
+        right.wo::<u32>(0).unwrap().write(0b1010);
+        assert_eq!(right.w1c::<u32>(0).unwrap().take_pending(), 0b1010);
+    }
 
-    // Verify owned IRQ allocation, drop-release, and typestate transitions.
-    let irq = arch::allocate_irq().expect("allocate device irq");
+    // Verify owned IRQ allocation, retirement, and typestate transitions.
+    // SAFETY: No hardware source is connected to this vector.
+    let irq = unsafe { arch::allocate_irq() }.expect("allocate device irq");
     let vec = irq.line();
     let dev: Device<_, Reset> = Device::new(irq);
     let dev: Device<_, Configured> = dev.transition();
     let dev: Device<_, Ready> = dev.transition();
     assert_eq!(dev.hardware().line(), vec);
     drop(dev);
-    let reused = arch::allocate_irq().expect("re-allocate released irq");
-    assert_eq!(reused.line(), vec);
-
     assert!(delay.within(2, || true).await);
     logln!("devices: dma={:#x} irq={vec} ok", dma_addr.as_u64());
 }

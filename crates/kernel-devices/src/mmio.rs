@@ -31,7 +31,9 @@ impl MmioValue for u16 {}
 impl sealed::Sealed for u32 {}
 impl MmioValue for u32 {}
 
+#[cfg(target_pointer_width = "64")]
 impl sealed::Sealed for u64 {}
+#[cfg(target_pointer_width = "64")]
 impl MmioValue for u64 {}
 
 /// Why an MMIO register lookup or region split failed.
@@ -77,7 +79,8 @@ impl MmioRegion {
     /// # Safety
     /// The caller must guarantee that `[base, base + len)` is validly mapped
     /// for volatile MMIO access, remains mapped for the lifetime of this
-    /// `MmioRegion`, and is not aliased by any other `MmioRegion` or reference.
+    /// `MmioRegion`, does not wrap the address space, and is not aliased by
+    /// any other `MmioRegion` or reference. Its one-past address may wrap.
     #[inline]
     pub const unsafe fn new(base: NonNull<u8>, len: usize) -> Self {
         Self { base, len }
@@ -110,10 +113,7 @@ impl MmioRegion {
                 region_len: self.len,
             });
         }
-        // SAFETY: `offset <= self.len`, so `base.add(offset)` stays within or
-        // one-past the valid MMIO allocation, and the two resulting sub-regions
-        // are strictly disjoint.
-        let right_base = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(offset)) };
+        let right_base = NonNull::new(self.base.as_ptr().wrapping_add(offset)).unwrap_or(self.base);
         let left = Self {
             base: self.base,
             len: offset,
@@ -176,9 +176,7 @@ impl MmioRegion {
                 region_len: self.len,
             });
         }
-        // SAFETY: `offset + size <= self.len`, so the resulting pointer lies
-        // within the region.
-        let raw = unsafe { self.base.as_ptr().add(offset) };
+        let raw = self.base.as_ptr().wrapping_add(offset);
         let address = raw as usize;
         if !address.is_multiple_of(align) {
             return Err(MmioError::Misaligned { address, align });
@@ -195,8 +193,12 @@ pub struct Ro<'a, T: MmioValue> {
 
 impl<T: MmioValue> Ro<'_, T> {
     /// Reads the register with a volatile load.
+    ///
+    /// # Safety
+    /// The register must support this access width and reading it, including
+    /// any device side effects, must not violate memory safety.
     #[inline]
-    pub fn read(&self) -> T {
+    pub unsafe fn read(&self) -> T {
         // SAFETY: `MmioRegion::register_ptr` verified bounds and alignment,
         // and the borrow `'a` keeps the region alive.
         unsafe { read_volatile(self.ptr) }
@@ -204,6 +206,13 @@ impl<T: MmioValue> Ro<'_, T> {
 }
 
 /// A write-only MMIO register of width `T` (e.g. a doorbell or command register).
+///
+/// ```compile_fail
+/// use kernel_devices::Wo;
+/// fn write(reg: &mut Wo<'_, u32>) {
+///     reg.write(1);
+/// }
+/// ```
 pub struct Wo<'a, T: MmioValue> {
     ptr: *mut T,
     _region: PhantomData<&'a mut MmioRegion>,
@@ -211,8 +220,12 @@ pub struct Wo<'a, T: MmioValue> {
 
 impl<T: MmioValue> Wo<'_, T> {
     /// Writes `value` to the register with a volatile store.
+    ///
+    /// # Safety
+    /// The register must support this access width and writing `value`,
+    /// including any device side effects, must not violate memory safety.
     #[inline]
-    pub fn write(&mut self, value: T) {
+    pub unsafe fn write(&mut self, value: T) {
         // SAFETY: `MmioRegion::register_ptr` verified bounds and alignment,
         // and the exclusive borrow `'a` prevents aliasing.
         unsafe { write_volatile(self.ptr, value) }
@@ -227,26 +240,39 @@ pub struct Rw<'a, T: MmioValue> {
 
 impl<T: MmioValue> Rw<'_, T> {
     /// Reads the register with a volatile load.
+    ///
+    /// # Safety
+    /// The register must support this access width and reading it, including
+    /// any device side effects, must not violate memory safety.
     #[inline]
-    pub fn read(&self) -> T {
+    pub unsafe fn read(&self) -> T {
         // SAFETY: `MmioRegion::register_ptr` verified bounds and alignment,
         // and the borrow `'a` keeps the region alive.
         unsafe { read_volatile(self.ptr) }
     }
 
     /// Writes `value` to the register with a volatile store.
+    ///
+    /// # Safety
+    /// The register must support this access width and writing `value`,
+    /// including any device side effects, must not violate memory safety.
     #[inline]
-    pub fn write(&mut self, value: T) {
+    pub unsafe fn write(&mut self, value: T) {
         // SAFETY: `MmioRegion::register_ptr` verified bounds and alignment,
         // and the exclusive borrow `'a` prevents aliasing.
         unsafe { write_volatile(self.ptr, value) }
     }
 
     /// Performs a read-modify-write, returning the newly written value.
+    ///
+    /// # Safety
+    /// Both the read and resulting write must satisfy their safety contracts.
     #[inline]
-    pub fn modify(&mut self, f: impl FnOnce(T) -> T) -> T {
-        let next = f(self.read());
-        self.write(next);
+    pub unsafe fn modify(&mut self, f: impl FnOnce(T) -> T) -> T {
+        // SAFETY: The caller guarantees both accesses are safe.
+        let next = f(unsafe { self.read() });
+        // SAFETY: The caller guarantees both accesses are safe.
+        unsafe { self.write(next) };
         next
     }
 }
@@ -263,16 +289,24 @@ pub struct W1c<'a, T: MmioValue> {
 
 impl<T: MmioValue> W1c<'_, T> {
     /// Reads the currently set status bits.
+    ///
+    /// # Safety
+    /// The register must support this access width and reading it, including
+    /// any device side effects, must not violate memory safety.
     #[inline]
-    pub fn read(&self) -> T {
+    pub unsafe fn read(&self) -> T {
         // SAFETY: `MmioRegion::register_ptr` verified bounds and alignment,
         // and the borrow `'a` keeps the region alive.
         unsafe { read_volatile(self.ptr) }
     }
 
     /// Clears the specified `bits` by writing them directly to the register.
+    ///
+    /// # Safety
+    /// The register must support this access width and writing `bits`,
+    /// including any device side effects, must not violate memory safety.
     #[inline]
-    pub fn clear(&mut self, bits: T) {
+    pub unsafe fn clear(&mut self, bits: T) {
         // SAFETY: `MmioRegion::register_ptr` verified bounds and alignment,
         // and the exclusive borrow `'a` prevents aliasing.
         unsafe { write_volatile(self.ptr, bits) }
@@ -280,10 +314,48 @@ impl<T: MmioValue> W1c<'_, T> {
 
     /// Reads the currently pending bits, writes those exact bits back to clear
     /// only what was observed, and returns them.
+    ///
+    /// # Safety
+    /// Both the read and resulting write must satisfy their safety contracts.
     #[inline]
-    pub fn take_pending(&mut self) -> T {
-        let pending = self.read();
-        self.clear(pending);
+    pub unsafe fn take_pending(&mut self) -> T {
+        // SAFETY: The caller guarantees both accesses are safe.
+        let pending = unsafe { self.read() };
+        // SAFETY: The caller guarantees both accesses are safe.
+        unsafe { self.clear(pending) };
         pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_and_access_registers() {
+        let mut words = [0u32; 2];
+        // SAFETY: The array is exclusively borrowed for the region's lifetime.
+        let region = unsafe {
+            MmioRegion::new(
+                NonNull::new(words.as_mut_ptr().cast()).unwrap(),
+                size_of_val(&words),
+            )
+        };
+        let (mut left, right) = region.split_at(size_of::<u32>()).unwrap();
+        assert!(matches!(
+            left.ro::<u32>(size_of::<u32>()),
+            Err(MmioError::OutOfBounds { .. })
+        ));
+        // SAFETY: The register is an ordinary u32 in the exclusively owned array.
+        unsafe {
+            left.rw::<u32>(0).unwrap().write(7);
+            assert_eq!(left.ro::<u32>(0).unwrap().read(), 7);
+        }
+        let (_, empty) = right.split_at(size_of::<u32>()).unwrap();
+        assert!(empty.is_empty());
+        assert!(matches!(
+            empty.ro::<u8>(0),
+            Err(MmioError::OutOfBounds { .. })
+        ));
     }
 }

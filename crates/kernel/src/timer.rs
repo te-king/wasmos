@@ -176,6 +176,14 @@ impl kernel_devices::Delay for Timer {
     fn sleep(&self, ticks: u64) -> Self::Sleep<'_> {
         Timer::sleep(self, ticks)
     }
+
+    fn within(
+        &self,
+        ticks: u64,
+        done: impl Fn() -> bool + Send,
+    ) -> impl Future<Output = bool> + Send {
+        Timer::within(self, ticks, done)
+    }
 }
 
 impl Drop for Sleep<'_> {

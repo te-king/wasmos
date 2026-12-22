@@ -215,8 +215,14 @@ static DEVICE_SIGNALS: [IrqSignal; DEVICE_VECTOR_COUNT] =
 static DEVICE_VECTORS: IrqMutex<u16> = IrqMutex::new(0);
 
 /// Allocates an exclusive device interrupt vector and returns its owned
-/// [`IrqLine`], or `None` if all device vectors are currently in use.
-pub fn allocate_irq() -> Option<IrqLine<u8>> {
+/// [`IrqLine`], or `None` if all device vectors have been allocated.
+/// Dropped vectors are retired rather than reused: this allocator cannot yet
+/// quiesce a source or drain deliveries.
+///
+/// # Safety
+/// The vector must only be used with edge-triggered sources. The handler
+/// acknowledges the interrupt before an async driver can service the device.
+pub unsafe fn allocate_irq() -> Option<IrqLine<u8>> {
     let mut mask = DEVICE_VECTORS.lock();
     let free = (!*mask).trailing_zeros() as usize;
     if free >= DEVICE_VECTOR_COUNT {
@@ -225,14 +231,13 @@ pub fn allocate_irq() -> Option<IrqLine<u8>> {
     *mask |= 1 << free;
     let vector = DEVICE_VECTOR_BASE + free as u8;
     // SAFETY: `free` was clear in `DEVICE_VECTORS` and is now set under the
-    // lock, so `vector` is exclusively owned until `release_irq` clears it;
-    // `DEVICE_SIGNALS[free]` is the signal raised by `vector`'s IDT handler.
+    // lock, and is never made available again; `DEVICE_SIGNALS[free]` is
+    // the signal raised by `vector`'s IDT handler.
     Some(unsafe { IrqLine::new(vector, &DEVICE_SIGNALS[free], release_irq) })
 }
 
-fn release_irq(vector: u8) {
-    let index = usize::from(vector - DEVICE_VECTOR_BASE);
-    *DEVICE_VECTORS.lock() &= !(1 << index);
+fn release_irq(_vector: u8, signal: &'static IrqSignal) {
+    signal.reset();
 }
 
 /// Generates device interrupt handlers and wires them into `idt`.

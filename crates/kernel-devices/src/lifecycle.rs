@@ -35,6 +35,11 @@ impl DeviceState for Ready {}
 
 /// Generic typestate wrapper pairing owned hardware resources `H` with a
 /// compile-time [`DeviceState`] `S`.
+///
+/// ```compile_fail
+/// use kernel_devices::{Device, Ready};
+/// let _: Device<_, Ready> = Device::new(()).transition();
+/// ```
 pub struct Device<H, S: DeviceState = Reset> {
     hardware: H,
     _state: PhantomData<S>,
@@ -69,10 +74,23 @@ impl<H, S: DeviceState> Device<H, S> {
     pub fn into_hardware(self) -> H {
         self.hardware
     }
+}
 
-    /// Consumes this device in state `S` and returns it in state `Next`.
+impl<H> Device<H, Reset> {
+    /// Advances after the driver has configured the hardware.
     #[inline]
-    pub fn transition<Next: DeviceState>(self) -> Device<H, Next> {
+    pub fn transition(self) -> Device<H, Configured> {
+        Device {
+            hardware: self.hardware,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<H> Device<H, Configured> {
+    /// Advances after the driver has made the hardware ready.
+    #[inline]
+    pub fn transition(self) -> Device<H, Ready> {
         Device {
             hardware: self.hardware,
             _state: PhantomData,
