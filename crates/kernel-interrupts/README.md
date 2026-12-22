@@ -17,7 +17,25 @@ Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 - `signal` — `IrqSignal`, a zero-allocation, lock-free bridge from interrupt handlers to `async`/`.await` tasks.
 - `context` — Execution context markers (`Context`, `IrqContext`, `TaskContext`) for compile-time context tracking.
 - `controller` — `InterruptController` trait and a `#[must_use]` `PendingEoi` token that reminds handlers to complete non-spurious interrupts.
+- `line` — Owned device interrupt sources, masked setup, level-triggered servicing, and conditional line reuse.
 - `arch` — Low-level interrupt masking and idle primitives (`enable_interrupts`, `disable_interrupts`, `interrupts_enabled`, `wait_for_interrupt`).
+
+## Device interrupt lifecycle
+
+An `IrqSource` owns a device source and its route. Its unsafe implementation
+must mask and bind the source without enabling it, and provide bounded,
+interrupt-safe operations. An `IrqLine` starts masked; after device setup, the
+driver explicitly unmasks it. For level-triggered sources, the handler masks
+before EOI, and the driver clears the device condition before unmasking again.
+Sources that cannot mask in interrupt context must not claim level support.
+
+On drop, the line masks the source and tries to drain deliveries, including
+those already accepted or running on another processor. A successful drain
+allows the signal to be reset and the line reused. If the source cannot prove
+that all such deliveries have completed, its line and source are retired
+permanently. A mask alone or a software signal reset is not a drain.
+The current x86 kernel has no hardware `IrqSource` implementation; a real
+device/controller driver must supply these guarantees before using this API.
 
 ## How to Use
 

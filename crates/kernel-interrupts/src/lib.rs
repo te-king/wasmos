@@ -7,16 +7,22 @@
 
 #![no_std]
 
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
 pub mod arch;
 pub mod context;
 pub mod controller;
 pub mod critical;
+pub mod line;
 pub mod signal;
 pub mod sync;
 
 pub use arch::{disable_interrupts, enable_interrupts, interrupts_enabled, wait_for_interrupt};
 pub use context::{Context, IrqContext, TaskContext};
-pub use controller::{InterruptController, PendingEoi};
+pub use controller::{InterruptController, MaskableController, PendingEoi};
 pub use critical::{CriticalSection, IrqCell, without_interrupts};
+pub use line::{IrqLine, IrqSlot, IrqSource, Trigger};
 pub use signal::IrqSignal;
 pub use sync::{IrqMutex, RawIrqMutex};

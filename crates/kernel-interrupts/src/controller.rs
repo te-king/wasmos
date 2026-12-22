@@ -21,6 +21,26 @@ pub trait InterruptController {
     unsafe fn end_of_interrupt(&self, line: Self::Line);
 }
 
+/// An [`InterruptController`] that supports per-line masking.
+///
+/// Level-triggered device interrupts (such as PCI INTx, GIC SPI, or PLIC
+/// sources) must be masked in the handler before EOI and unmasked by the
+/// async driver after servicing the device.
+pub trait MaskableController: InterruptController {
+    /// Masks `line` so the controller stops delivering it until unmasked.
+    ///
+    /// # Safety
+    /// `line` must be a valid interrupt line managed by this controller.
+    unsafe fn mask(&self, line: Self::Line);
+
+    /// Unmasks `line` so the controller may deliver it again.
+    ///
+    /// # Safety
+    /// `line` must be a valid interrupt line managed by this controller, and a
+    /// handler for it must already be installed.
+    unsafe fn unmask(&self, line: Self::Line);
+}
+
 /// Linear-style token representing an acknowledged interrupt that still needs
 /// end-of-interrupt (EOI) completion.
 ///

@@ -1,15 +1,19 @@
 //! Architecture-specific interrupt masking and idle primitives.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(test)))]
 #[path = "x86_64.rs"]
 mod imp;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(test)))]
 #[path = "aarch64.rs"]
 mod imp;
 
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+#[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), not(test)))]
 #[path = "riscv.rs"]
+mod imp;
+
+#[cfg(test)]
+#[path = "test.rs"]
 mod imp;
 
 #[cfg(not(any(

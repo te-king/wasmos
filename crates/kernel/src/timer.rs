@@ -90,10 +90,15 @@ impl Timer {
     /// false if it still hasn't after at least `periods` full timer periods.
     pub async fn within(&self, periods: u64, done: impl Fn() -> bool) -> bool {
         let deadline = now() + periods + 1;
-        while !done() && now() < deadline {
+        loop {
+            if done() {
+                return true;
+            }
+            if now() >= deadline {
+                return false;
+            }
             self.next_tick().await;
         }
-        done()
     }
 
     fn until(&self, deadline: u64) -> Sleep<'_> {
@@ -167,6 +172,22 @@ impl Future for Sleep<'_> {
         } else {
             Poll::Pending
         }
+    }
+}
+
+impl kernel_devices::Delay for Timer {
+    type Sleep<'a> = Sleep<'a>;
+
+    fn sleep(&self, ticks: u64) -> Self::Sleep<'_> {
+        Timer::sleep(self, ticks)
+    }
+
+    fn within(
+        &self,
+        ticks: u64,
+        done: impl Fn() -> bool + Send,
+    ) -> impl Future<Output = bool> + Send {
+        Timer::within(self, ticks, done)
     }
 }
 

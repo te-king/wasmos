@@ -1,3 +1,7 @@
+use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use core::ptr::NonNull;
+
+use kernel_devices::{DmaAddr, DmaAllocator, DmaBuf, DmaError};
 use talc::{TalcLock, source::Claim};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned, MemoryType};
 
@@ -51,4 +55,59 @@ fn free_regions(memory_map: &MemoryMapOwned) -> impl Iterator<Item = (*mut u8, u
                 region.page_count as usize * PAGE_SIZE,
             )
         })
+}
+
+/// DMA allocator for a device with a proven identity mapping.
+pub struct Dma {
+    max_address: u64,
+}
+
+impl Dma {
+    /// Creates an allocator for a device whose highest DMA address is `max_address`.
+    ///
+    /// # Safety
+    /// Every global-allocator allocation in the address range `0..=max_address`
+    /// must have an identity-mapped, cache-coherent DMA mapping for this device.
+    /// The mapping must remain valid while any allocated buffer exists, including
+    /// buffers quarantined after cancellation.
+    pub const unsafe fn new(max_address: u64) -> Self {
+        Self { max_address }
+    }
+}
+
+impl DmaAllocator for Dma {
+    fn allocate(&self, len: usize, align: usize) -> Result<DmaBuf, DmaError> {
+        if len == 0 {
+            return Err(DmaError::ZeroSized);
+        }
+        let layout = Layout::from_size_align(len, align)
+            .map_err(|_| DmaError::InvalidLayout { len, align })?;
+        // SAFETY: `len > 0` and `layout` was validated above.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(DmaError::OutOfMemory)?;
+        let addr = DmaAddr::new(ptr.as_ptr() as u64);
+        if addr
+            .as_u64()
+            .checked_add((len - 1) as u64)
+            .is_none_or(|end| end > self.max_address)
+        {
+            // SAFETY: This fresh allocation has not been handed to hardware.
+            unsafe { dealloc_dma(ptr, layout) };
+            return Err(DmaError::AddressNotAccessible);
+        }
+        // SAFETY: `ptr` is a freshly zeroed, exclusively owned allocation of
+        // `layout` bytes. `Dma::new` guarantees that allocations within the
+        // checked range have a coherent identity mapping for this device, and
+        // `dealloc_dma` frees the allocation with the same allocator and layout.
+        Ok(unsafe { DmaBuf::from_raw(ptr, addr, layout, dealloc_dma) })
+    }
+}
+
+/// # Safety
+/// `ptr` must have been allocated by `ALLOCATOR` with `layout` and must not be
+/// in use by any DMA transfer.
+unsafe fn dealloc_dma(ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: Caller guarantees `ptr` was allocated by `ALLOCATOR` with
+    // `layout` and is no longer accessed by hardware.
+    unsafe { dealloc(ptr.as_ptr(), layout) };
 }
