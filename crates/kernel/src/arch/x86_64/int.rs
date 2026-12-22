@@ -1,10 +1,11 @@
+use alloc::boxed::Box;
 use core::{
     arch::x86_64::__cpuid,
     sync::atomic::{Ordering, fence},
 };
 
 use kernel_interrupts::{
-    InterruptController, IrqContext, IrqLine, IrqMutex, IrqSignal, PendingEoi,
+    InterruptController, IrqContext, IrqLine, IrqMutex, IrqSlot, IrqSource, PendingEoi,
 };
 use spin::LazyLock;
 use x2apic::lapic::{LocalApic, LocalApicBuilder, xapic_base};
@@ -205,39 +206,39 @@ const DEVICE_VECTOR_BASE: u8 = 48;
 /// Number of device interrupt vectors reserved (`48..64`).
 const DEVICE_VECTOR_COUNT: usize = 16;
 
-/// Lock-free signals raised by device interrupt handlers, indexed by
+/// Source bindings and signals used by device interrupt handlers, indexed by
 /// `vector - DEVICE_VECTOR_BASE`.
-static DEVICE_SIGNALS: [IrqSignal; DEVICE_VECTOR_COUNT] =
-    [const { IrqSignal::new() }; DEVICE_VECTOR_COUNT];
+static DEVICE_SLOTS: [IrqSlot<u8>; DEVICE_VECTOR_COUNT] =
+    [const { IrqSlot::new() }; DEVICE_VECTOR_COUNT];
 
-/// Bitmap of currently allocated device vectors (bit `i` corresponds to
+/// Bitmap of allocated or retired device vectors (bit `i` corresponds to
 /// `DEVICE_VECTOR_BASE + i`).
 static DEVICE_VECTORS: IrqMutex<u16> = IrqMutex::new(0);
 
-/// Allocates an exclusive device interrupt vector and returns its owned
-/// [`IrqLine`], or `None` if all device vectors have been allocated.
-/// Dropped vectors are retired rather than reused: this allocator cannot yet
-/// quiesce a source or drain deliveries.
+/// Binds a masked device source to an exclusive interrupt vector.
 ///
-/// # Safety
-/// The vector must only be used with edge-triggered sources. The handler
-/// acknowledges the interrupt before an async driver can service the device.
-pub unsafe fn allocate_irq() -> Option<IrqLine<u8>> {
+/// The vector is retired on drop if the source cannot prove that all
+/// deliveries have drained. A level source must support handler-context
+/// masking; unsupported sources cannot implement the required contract.
+pub fn allocate_irq(source: Box<dyn IrqSource<u8>>) -> Option<IrqLine<u8>> {
     let mut mask = DEVICE_VECTORS.lock();
     let free = (!*mask).trailing_zeros() as usize;
     if free >= DEVICE_VECTOR_COUNT {
         return None;
     }
     *mask |= 1 << free;
+    drop(mask);
     let vector = DEVICE_VECTOR_BASE + free as u8;
-    // SAFETY: `free` was clear in `DEVICE_VECTORS` and is now set under the
-    // lock, and is never made available again; `DEVICE_SIGNALS[free]` is
-    // the signal raised by `vector`'s IDT handler.
-    Some(unsafe { IrqLine::new(vector, &DEVICE_SIGNALS[free], release_irq) })
+    // SAFETY: The bitmap reserves this vector and slot exclusively. The
+    // vector's IDT handler calls this slot, and only release_irq frees it.
+    Some(unsafe { IrqLine::new(vector, source, &DEVICE_SLOTS[free], release_irq) })
 }
 
-fn release_irq(_vector: u8, signal: &'static IrqSignal) {
-    signal.reset();
+fn release_irq(vector: u8, drained: bool) {
+    if drained {
+        let index = usize::from(vector - DEVICE_VECTOR_BASE);
+        *DEVICE_VECTORS.lock() &= !(1 << index);
+    }
 }
 
 /// Generates device interrupt handlers and wires them into `idt`.
@@ -253,8 +254,7 @@ macro_rules! device_irq_handlers {
                 let eoi = unsafe {
                     PendingEoi::<LapicController>::new(&ctx, &LapicController, vector)
                 };
-                DEVICE_SIGNALS[$index].raise(&ctx);
-                eoi.complete();
+                DEVICE_SLOTS[$index].handle(&ctx, eoi);
             }
             exception::gate(&mut $idt[DEVICE_VECTOR_BASE + $index], $name);
         )*

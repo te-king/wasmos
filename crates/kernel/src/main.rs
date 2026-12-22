@@ -4,8 +4,11 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-use core::ptr::NonNull;
+use alloc::{boxed::Box, vec::Vec};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use futures_util::{
     StreamExt,
@@ -13,7 +16,8 @@ use futures_util::{
     stream,
 };
 use kernel_devices::{
-    Configured, Delay, Device, DmaAllocator, DmaError, MmioError, MmioRegion, Ready, Reset,
+    Configured, Delay, Device, DmaAllocator, DmaError, IrqSource, MmioError, MmioRegion, Ready,
+    Reset, Trigger,
 };
 use thiserror::Error;
 
@@ -76,6 +80,42 @@ async fn tick_task(timer: &Timer) {
     logln!("timer: ticks {seen:?}");
 }
 
+struct SmokeIrq {
+    masked: AtomicBool,
+    drain: bool,
+}
+
+// SAFETY: This software-only source never generates interrupts, so masking,
+// routing and draining cannot race with a hardware delivery.
+unsafe impl IrqSource<u8> for SmokeIrq {
+    fn trigger(&self) -> Trigger {
+        Trigger::Level
+    }
+
+    fn mask(&self) {
+        self.masked.store(true, Ordering::SeqCst);
+    }
+
+    fn bind(&self, _: u8) {
+        assert!(self.masked.load(Ordering::SeqCst));
+    }
+
+    fn unmask(&self) {
+        self.masked.store(false, Ordering::SeqCst);
+    }
+
+    fn try_drain(&self) -> bool {
+        self.masked.load(Ordering::SeqCst) && self.drain
+    }
+}
+
+fn smoke_irq(drain: bool) -> Box<SmokeIrq> {
+    Box::new(SmokeIrq {
+        masked: AtomicBool::new(true),
+        drain,
+    })
+}
+
 async fn device_smoke_test(delay: &(impl Delay + Sync)) {
     // Verify DMA allocation, move-based in-flight ownership, and reclaim.
     // SAFETY: This test uses a software-only device whose address space is
@@ -126,15 +166,24 @@ async fn device_smoke_test(delay: &(impl Delay + Sync)) {
         assert_eq!(right.w1c::<u32>(0).unwrap().take_pending(), 0b1010);
     }
 
-    // Verify owned IRQ allocation, retirement, and typestate transitions.
-    // SAFETY: No hardware source is connected to this vector.
-    let irq = unsafe { arch::allocate_irq() }.expect("allocate device irq");
+    // Verify IRQ source ownership, reuse, retirement, and typestate transitions.
+    let irq = arch::allocate_irq(smoke_irq(true)).expect("allocate device irq");
     let vec = irq.line();
     let dev: Device<_, Reset> = Device::new(irq);
     let dev: Device<_, Configured> = dev.transition();
     let dev: Device<_, Ready> = dev.transition();
     assert_eq!(dev.hardware().line(), vec);
     drop(dev);
+    for _ in 0..32 {
+        let irq = arch::allocate_irq(smoke_irq(true)).expect("reuse device irq");
+        assert_eq!(irq.line(), vec);
+    }
+    let irq = arch::allocate_irq(smoke_irq(false)).expect("allocate device irq");
+    assert_eq!(irq.line(), vec);
+    drop(irq);
+    let irq = arch::allocate_irq(smoke_irq(true)).expect("allocate another irq");
+    assert_ne!(irq.line(), vec);
+    drop(irq);
     assert!(delay.within(2, || true).await);
     logln!("devices: dma={:#x} irq={vec} ok", dma_addr.as_u64());
 }

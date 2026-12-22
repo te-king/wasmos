@@ -14,6 +14,6 @@ pub mod mmio;
 
 pub use delay::Delay;
 pub use dma::{DmaAddr, DmaAllocator, DmaBuf, DmaError, InFlightDma};
-pub use kernel_interrupts::{IrqLine, MaskableController};
+pub use kernel_interrupts::{IrqLine, IrqSource, MaskableController, Trigger};
 pub use lifecycle::{Configured, Device, DeviceState, Ready, Reset};
 pub use mmio::{MmioError, MmioRegion, MmioValue, Ro, Rw, W1c, Wo};
