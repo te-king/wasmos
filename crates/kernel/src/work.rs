@@ -62,11 +62,12 @@ pub fn spawn_on<T: Send + 'static>(
         waker: AtomicWaker::new(),
     });
     let sender = slot.clone();
-    mailbox.jobs.lock().push_back(Box::pin(async move {
+    let job: Job = Box::pin(async move {
         let output = future.await;
-        *sender.output.lock() = Some(output);
+        sender.output.with(|slot| *slot = Some(output));
         sender.waker.wake();
-    }));
+    });
+    mailbox.jobs.with(|jobs| jobs.push_back(job));
     mailbox.waker.wake();
     Some(JoinHandle { slot })
 }
@@ -90,14 +91,13 @@ fn mailbox(cpu: CpuId) -> Option<&'static Mailbox> {
 impl Mailbox {
     async fn next(&self) -> Job {
         future::poll_fn(|cx| {
-            if let Some(job) = self.jobs.lock().pop_front() {
+            if let Some(job) = self.jobs.with(VecDeque::pop_front) {
                 return Poll::Ready(job);
             }
             self.waker.register(cx.waker());
             // A job may have come between the first check and registering.
             self.jobs
-                .lock()
-                .pop_front()
+                .with(VecDeque::pop_front)
                 .map_or(Poll::Pending, Poll::Ready)
         })
         .await
@@ -119,15 +119,14 @@ impl<T> Future for JoinHandle<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        if let Some(output) = self.slot.output.lock().take() {
+        if let Some(output) = self.slot.output.with(Option::take) {
             return Poll::Ready(output);
         }
         self.slot.waker.register(cx.waker());
         // The output may have come between the first check and registering.
         self.slot
             .output
-            .lock()
-            .take()
+            .with(Option::take)
             .map_or(Poll::Pending, Poll::Ready)
     }
 }

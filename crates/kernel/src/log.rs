@@ -19,7 +19,7 @@ pub fn install(port: Console) {
 #[doc(hidden)]
 pub fn _log(args: Arguments) {
     if let Some(port) = STDIO_PORT.get() {
-        write(&mut port.lock(), args);
+        port.with(|port| write(port, args));
     }
 }
 
@@ -32,15 +32,11 @@ pub fn _log(args: Arguments) {
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
     if let Some(port) = STDIO_PORT.get() {
-        if port.is_locked() {
-            // SAFETY: Nothing runs after the panic handler, so if this
-            // processor holds the lock, the holder never touches the port
-            // again. Another processor holding it mid-write could interleave
-            // output, which is acceptable here.
-            write(unsafe { &mut *port.data_ptr() }, args);
-        } else {
-            write(&mut port.lock(), args);
-        }
+        // SAFETY: Nothing runs after the panic handler, so if this processor
+        // holds the lock, the holder never touches the port again. Another
+        // processor holding it mid-write could interleave output, which is
+        // acceptable here.
+        unsafe { port.seize(|port| write(port, args)) };
     }
 }
 

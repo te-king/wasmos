@@ -8,15 +8,13 @@ Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 
 - `x86_64`
 - `aarch64`
-- `riscv32` / `riscv64`
 
 ## Modules & Abstractions
 
-- `critical` — Capability-based critical sections (`CriticalSection`, `without_interrupts`) and per-CPU interior mutability (`IrqCell`).
-- `sync` — `IrqMutex` and `RawIrqMutex` (`lock_api`-based spin locks that disable local interrupts while held).
+- `critical` — Capability-based critical sections (`CriticalSection`, `without_interrupts`).
+- `sync` — `IrqMutex`, a spin lock that disables local interrupts while held.
 - `signal` — `IrqSignal`, a zero-allocation, lock-free bridge from interrupt handlers to `async`/`.await` tasks.
-- `context` — Execution context markers (`Context`, `IrqContext`, `TaskContext`) for compile-time context tracking.
-- `controller` — `InterruptController` trait and a `#[must_use]` `PendingEoi` token that reminds handlers to complete non-spurious interrupts.
+- `context` — Execution context markers (`Context`, `IrqContext`, `TaskContext`) for compile-time context tracking, and `handle`, which runs a handler and acknowledges its interrupt.
 - `arch` — Low-level interrupt masking and idle primitives (`enable_interrupts`, `disable_interrupts`, `interrupts_enabled`, `wait_for_interrupt`).
 
 ## How to Use
@@ -28,29 +26,21 @@ Add `kernel-interrupts` to your `Cargo.toml`:
 kernel-interrupts = { path = "../kernel-interrupts" }
 ```
 
-### 1. Critical Sections & Per-CPU Data (`without_interrupts`, `IrqCell`)
+### 1. Critical Sections (`without_interrupts`)
 
-Use `without_interrupts` to run a closure with interrupts masked on the current processor and restore the previous interrupt state on return. Combine it with `IrqCell<T>` for data shared between normal code and interrupt handlers on the *same* processor:
+Use `without_interrupts` to run a closure with interrupts masked on the current processor and restore the previous interrupt state on return. The `CriticalSection` token proves they are masked, and can't leave the closure:
 
 ```rust
-use kernel_interrupts::{CriticalSection, IrqCell, without_interrupts};
+use kernel_interrupts::{CriticalSection, IrqSignal, without_interrupts};
 
-struct PerCpu {
-    counter: IrqCell<u64>,
-}
-
-fn increment(per_cpu: &PerCpu) {
-    without_interrupts(|cs: CriticalSection<'_>| {
-        per_cpu.counter.with(cs, |count| {
-            *count += 1;
-        });
-    });
+fn raise_unobserved(signal: &IrqSignal) {
+    without_interrupts(|cs: CriticalSection<'_>| signal.raise(&cs));
 }
 ```
 
 ### 2. Cross-Processor IRQ-Safe Locking (`IrqMutex`)
 
-When data is shared across multiple processors *and* accessed from interrupt handlers, use `IrqMutex<T>`. It disables local interrupts before acquiring the spin lock and restores the previous interrupt state when the guard is dropped, preventing an interrupt handler on the same processor from deadlocking on a lock it interrupted:
+When data is shared across multiple processors *and* accessed from interrupt handlers, use `IrqMutex<T>`. It disables local interrupts before acquiring the spin lock and restores them afterwards, so an interrupt handler can't deadlock on a lock its own processor holds:
 
 ```rust
 use kernel_interrupts::IrqMutex;
@@ -58,10 +48,11 @@ use kernel_interrupts::IrqMutex;
 static SHARED_STATE: IrqMutex<u64> = IrqMutex::new(0);
 
 fn update_shared() {
-    let mut guard = SHARED_STATE.lock();
-    *guard += 1;
+    SHARED_STATE.with(|state| *state += 1);
 }
 ```
+
+There is no guard. Guards can be dropped in any order, and one dropped early would turn interrupts back on inside a critical section that began after it. Closures can't, and can't be held across an `.await` either.
 
 ### 3. Signaling Async Tasks from Interrupts (`IrqSignal`)
 
@@ -86,33 +77,18 @@ async fn wait_for_ticks() {
 }
 ```
 
-### 4. Interrupt Controllers & EOI Completion (`InterruptController`, `PendingEoi`)
+### 4. Handling Interrupts (`handle`)
 
-Implement `InterruptController` for your hardware controller (such as an x86_64 LAPIC, AArch64 GIC, or RISC-V PLIC/CLINT), then wrap delivered non-spurious interrupts in `PendingEoi`. Its `#[must_use]` attribute reminds handlers to call `complete()`; it does not prevent the token from being dropped without completing it. Calling `complete()` consumes the token, so that token can issue EOI only once. Spurious handlers should never receive one:
+Wrap each handler's body in `handle`. It passes the body an `IrqContext` that can't outlive the handler, then acknowledges the interrupt exactly once. Spurious interrupts must not be acknowledged, so their handlers don't use it:
 
 ```rust
-use kernel_interrupts::{InterruptController, IrqContext, PendingEoi};
+use kernel_interrupts::{IrqSignal, handle};
 
-struct MyController;
+static TICK_SIGNAL: IrqSignal = IrqSignal::new();
 
-impl InterruptController for MyController {
-    type Line = u8;
-    type Destination = u32;
-
-    unsafe fn end_of_interrupt(&self, _line: Self::Line) {
-        // Issue hardware EOI for `_line`
-    }
-}
-
-fn handle_irq(controller: &MyController, line: u8) {
-    // SAFETY: Executing inside an active, non-spurious interrupt handler for `line`.
-    let ctx = unsafe { IrqContext::enter() };
-    // SAFETY: `line` is in service on `controller` and requires an EOI.
-    let eoi = unsafe { PendingEoi::new(&ctx, controller, line) };
-
-    // ... handle the interrupt using `&ctx` ...
-
-    eoi.complete();
+fn timer_handler(acknowledge: impl FnOnce()) {
+    // SAFETY: Only called from the timer's interrupt handler, for an interrupt in service.
+    unsafe { handle(acknowledge, |ctx| TICK_SIGNAL.raise(ctx)) };
 }
 ```
 

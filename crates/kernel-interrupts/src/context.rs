@@ -9,8 +9,7 @@ mod sealed {
 }
 
 /// Marker trait for execution contexts in which IRQ-safe operations (such as
-/// [`IrqMutex::lock`](crate::IrqMutex) or [`IrqSignal::raise`](crate::IrqSignal::raise))
-/// may be performed.
+/// [`IrqSignal::raise`](crate::IrqSignal::raise)) may be performed.
 pub trait Context: sealed::Sealed {}
 
 /// Zero-sized proof that code is currently executing inside an interrupt
@@ -23,18 +22,22 @@ pub struct IrqContext<'irq> {
     _local: PhantomData<(&'irq (), *mut ())>,
 }
 
-impl<'irq> IrqContext<'irq> {
-    /// Constructs an [`IrqContext`] upon entering an interrupt handler.
-    ///
-    /// # Safety
-    /// Must only be called from an architecture interrupt/exception trampoline
-    /// for the duration `'irq` of that handler.
-    #[inline]
-    pub const unsafe fn enter() -> Self {
-        Self {
-            _local: PhantomData,
-        }
-    }
+/// Handles an interrupt: runs `body` in interrupt context, then acknowledges
+/// the interrupt with `end_of_interrupt`.
+///
+/// `body` can't keep its [`IrqContext`], whose lifetime ends with the call,
+/// and the acknowledgement can't be forgotten or repeated.
+///
+/// # Safety
+/// Must be called from an interrupt handler, with interrupts disabled, for
+/// an interrupt the controller expects to be acknowledged. A spurious
+/// interrupt isn't one.
+#[inline]
+pub unsafe fn handle(end_of_interrupt: impl FnOnce(), body: impl FnOnce(&IrqContext<'_>)) {
+    body(&IrqContext {
+        _local: PhantomData,
+    });
+    end_of_interrupt();
 }
 
 /// Zero-sized proof that code is executing in normal task/executor context

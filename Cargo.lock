@@ -257,7 +257,6 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "kernel-interrupts",
- "lock_api",
  "spin 0.12.3",
  "talc",
  "thiserror",
@@ -275,7 +274,6 @@ name = "kernel-interrupts"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "lock_api",
  "x86_64",
 ]
 

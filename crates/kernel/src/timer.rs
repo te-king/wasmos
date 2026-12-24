@@ -108,29 +108,31 @@ impl Timer {
     async fn wake_sleepers(&self, mut ticks: Ticks) -> Infallible {
         loop {
             let now = ticks.next().await;
-            self.sleepers
-                .lock()
-                .waiting
-                .values()
-                .filter(|&&(deadline, _)| deadline <= now)
-                .for_each(|(_, waker)| waker.wake_by_ref());
+            self.sleepers.with(|sleepers| {
+                sleepers
+                    .waiting
+                    .values()
+                    .filter(|&&(deadline, _)| deadline <= now)
+                    .for_each(|(_, waker)| waker.wake_by_ref());
+            });
         }
     }
 
     /// Records that the sleeper under `key` (a new one, if `None`) waits for
     /// `deadline` with `waker`, and returns its key.
     fn register(&self, key: Option<u64>, deadline: u64, waker: &Waker) -> u64 {
-        let mut sleepers = self.sleepers.lock();
-        let key = key.unwrap_or_else(|| {
-            sleepers.last_key += 1;
-            sleepers.last_key
-        });
-        sleepers.waiting.insert(key, (deadline, waker.clone()));
-        key
+        self.sleepers.with(|sleepers| {
+            let key = key.unwrap_or_else(|| {
+                sleepers.last_key += 1;
+                sleepers.last_key
+            });
+            sleepers.waiting.insert(key, (deadline, waker.clone()));
+            key
+        })
     }
 
     fn forget(&self, key: u64) {
-        self.sleepers.lock().waiting.remove(&key);
+        self.sleepers.with(|sleepers| sleepers.waiting.remove(&key));
     }
 }
 
