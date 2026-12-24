@@ -9,6 +9,7 @@ members = [
     "crates/abi",
     "crates/kernel",
     "crates/kernel-interrupts",
+    "crates/virtqueue",
     "crates/wlib",
     "crates/wshell",
 ]
