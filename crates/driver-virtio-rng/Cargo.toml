@@ -1,0 +1,10 @@
+[package]
+name = "driver-virtio-rng"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-util = { version = "0.3.34", default-features = false }
+kernel-devices = { path = "../kernel-devices" }
+thiserror = { version = "2.0.21", default-features = false }
+virtqueue = { path = "../virtqueue" }

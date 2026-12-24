@@ -66,6 +66,12 @@ pub struct Timer {
     sleepers: IrqMutex<Sleepers>,
 }
 
+impl kernel_devices::Timer for Timer {
+    fn within(&self, periods: u64, done: impl Fn() -> bool) -> impl Future<Output = bool> {
+        Timer::within(self, periods, done)
+    }
+}
+
 /// The sleepers waiting on a [`Timer`]: each one's deadline and waker, by
 /// the key its [`Sleep`] holds.
 #[derive(Default)]

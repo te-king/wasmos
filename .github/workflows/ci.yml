@@ -34,13 +34,14 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi -- -D warnings
+          cargo clippy --locked -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi -- -D warnings
-          cargo clippy --locked -p virtqueue -p kernel-interrupts --all-targets -- -D warnings
+          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng --all-targets -- -D warnings
 
-      # Drives the queue against a fake device, on the host.
+      # Drives the queue and claims a PCI function, both fake, on the host.
       - name: Test
-        run: cargo test --locked -p virtqueue
+        run: cargo test --locked -p virtqueue -p kernel-devices
 
       - name: Build
         run: cargo build --locked
@@ -54,3 +55,6 @@ jobs:
       # build too.
       - name: Boot kernel (release)
         run: cargo run --locked --release
+
+      - name: Boot kernel (no drivers)
+        run: cargo run --locked --no-default-features

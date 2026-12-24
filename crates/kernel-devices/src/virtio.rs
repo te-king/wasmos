@@ -10,11 +10,11 @@ use safe_mmio::{
     fields::{ReadPure, ReadPureWrite, WriteOnly},
 };
 use thiserror::Error;
-use virtqueue::{Device, Rings};
+use virtqueue::{Device, DmaError, Queue, Rings};
 
 use crate::{
+    Timer,
     pci::{self, Found, Function, Interrupt, Registers, write_address},
-    timer::Timer,
 };
 
 const VENDOR: u16 = 0x1AF4;
@@ -46,6 +46,10 @@ const RESET_TIMEOUT: u64 = 100;
 pub enum Error {
     #[error(transparent)]
     Pci(#[from] pci::Error),
+    #[error(transparent)]
+    Dma(#[from] DmaError),
+    #[error("one of its capabilities is too short")]
+    Capability,
     #[error("it's a legacy virtio device")]
     Legacy,
     #[error("it didn't reset")]
@@ -102,24 +106,28 @@ struct Location {
     bar: u8,
     offset: u64,
     len: u64,
-    /// The register after the capability's common part.
-    extra: u32,
+    /// Where the capability itself is.
+    capability: u8,
 }
 
-fn locate(function: &Function, set: u8) -> Result<Location, Error> {
-    function
+/// Finds the capability for a set of registers, which must be at least
+/// `size` bytes long.
+fn locate(function: &Function, set: u8, size: u8) -> Result<Location, Error> {
+    let (capability, len) = function
         .capabilities()
-        // With the extra register, it's 20 bytes long. The common registers'
-        // is shorter, but then this reads something else and ignores it.
-        .filter(|&(id, at)| id == VENDOR_CAPABILITY && at <= 0xFF - 19)
-        .find(|&(_, at)| (function.config(at) >> 24) as u8 == set)
-        .map(|(_, at)| Location {
-            bar: function.config(at + 4) as u8,
-            offset: function.config(at + 8).into(),
-            len: function.config(at + 12).into(),
-            extra: function.config(at + 16),
-        })
-        .ok_or(Error::Legacy)
+        .filter(|&(id, _)| id == VENDOR_CAPABILITY)
+        .map(|(_, at)| (at, function.config(at).to_le_bytes()))
+        .find_map(|(at, [_, _, len, kind])| (kind == set).then_some((at, len)))
+        .ok_or(Error::Legacy)?;
+    if len < size || capability.checked_add(size - 1).is_none() {
+        return Err(Error::Capability);
+    }
+    Ok(Location {
+        bar: function.config(capability + 4) as u8,
+        offset: function.config(capability + 8).into(),
+        len: function.config(capability + 12).into(),
+        capability,
+    })
 }
 
 /// A device's registers, and the function they belong to.
@@ -144,8 +152,11 @@ pub struct Reset(Transport);
 
 impl Reset {
     /// Resets the device, whatever state it was in.
-    pub async fn new(mut function: Function, timer: &Timer) -> Result<Self, Error> {
-        let location = locate(&function, COMMON)?;
+    pub async fn new(mut function: Function, timer: &impl Timer) -> Result<Self, Error> {
+        let location = locate(&function, COMMON, 16)?;
+        if location.len < size_of::<Common>() as u64 {
+            return Err(Error::Capability);
+        }
         let common = function.registers(location.bar, location.offset)?;
         let mut device = Transport { function, common };
         field!(device.common, device_status).write(0);
@@ -182,9 +193,9 @@ impl Reset {
 pub struct Negotiated(Transport);
 
 impl Negotiated {
-    /// Gives queue 0 an interrupt. Also returns the size the queue should
-    /// have, which is at most `max_size`.
-    pub fn queue(self, max_size: u16) -> Result<(Stopped, u16, Interrupt), Error> {
+    /// Makes a queue for the device's queue 0, with at most `max_size`
+    /// descriptors, and gives it an interrupt.
+    pub fn queue(self, max_size: u16) -> Result<(Stopped, Queue, Interrupt), Error> {
         let Negotiated(mut device) = self;
         let interrupt = device.function.interrupt()?;
 
@@ -204,15 +215,17 @@ impl Negotiated {
         }
         let index = field!(common, queue_notify_off).read();
 
-        let location = locate(&device.function, NOTIFY)?;
-        let offset = u64::from(index) * u64::from(location.extra);
+        let location = locate(&device.function, NOTIFY, 20)?;
+        let multiplier = device.function.config(location.capability + 16);
+        let offset = u64::from(index) * u64::from(multiplier);
         if offset + size_of::<Notify>() as u64 > location.len {
             return Err(Error::NoQueue);
         }
         let notify = device
             .function
             .registers(location.bar, location.offset + offset)?;
-        Ok((Stopped { device, notify }, size, interrupt))
+        let queue = Queue::new(device.function.dma(), size)?;
+        Ok((Stopped { device, notify }, queue, interrupt))
     }
 }
 

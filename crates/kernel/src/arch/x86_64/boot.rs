@@ -17,6 +17,9 @@
 //! only started once it has a clock, so they begin at `Heap`, made by the
 //! trampoline with their id, and have no way to reach `Clock`.
 
+use alloc::boxed::Box;
+
+use kernel_devices::pci::PciRoot;
 use uart_16550::{Config, Uart16550Tty};
 use uefi::mem::memory_map::MemoryType;
 use x86_64::instructions::interrupts;
@@ -26,7 +29,7 @@ use super::{
     gdt,
     int::{self, WakeTarget},
     mem,
-    pci::PciRoot,
+    pci::Pci,
     stack,
 };
 use crate::{log, logln};
@@ -176,7 +179,13 @@ impl Interrupts<Bsp> {
         // SAFETY: Interrupts are set up on this processor, so the timer
         // handler has its interrupt table entry and per-CPU block.
         unsafe { int::start_timer(self.1) };
-        (Clock(self.1), PciRoot::new(WakeTarget::current(self.1)))
+        let pci = Box::leak(Box::new(Pci {
+            target: WakeTarget::current(self.1),
+        }));
+        // SAFETY: Consuming the token means this runs once. The firmware has
+        // placed the devices, and left them alone since `exit`.
+        let root = unsafe { PciRoot::new(pci) };
+        (Clock(self.1), root)
     }
 }
 

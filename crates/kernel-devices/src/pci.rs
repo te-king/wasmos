@@ -13,21 +13,22 @@ use core::{array, fmt, iter, ops::Range, ptr::NonNull};
 use kernel_interrupts::IrqSignal;
 use safe_mmio::{UniqueMmioPointer, field, fields::ReadPureWrite};
 use thiserror::Error;
-use virtqueue::Dma;
 
-use crate::arch::{self, InterruptTarget, PciRoot};
+use crate::{Dma, Platform};
 
-/// Memory that PCI devices can reach.
-// SAFETY: Only memory whose physical address is its virtual one gets an
-// address, so it's contiguous. Devices see physical addresses, since the
-// kernel sets up no IOMMU, and their accesses are cache coherent, as PCI's
-// are on every architecture supported so far.
-pub const DMA: Dma = unsafe {
-    Dma::new(|start, len| {
-        let start = start.expose_provenance() as u64;
-        arch::is_identity_mapped(start, len).then_some(start)
-    })
-};
+/// The right to look for PCI devices. There's only one per platform, so each
+/// device is only found once.
+pub struct PciRoot(&'static dyn Platform);
+
+impl PciRoot {
+    /// # Safety
+    /// Must be called at most once for the platform's devices, and nothing
+    /// else may drive them or move them in memory. The firmware's BARs are
+    /// trusted: each must cover that device's registers and nothing else.
+    pub unsafe fn new(platform: &'static dyn Platform) -> Self {
+        PciRoot(platform)
+    }
+}
 
 // Offsets of configuration registers.
 const ID: u8 = 0x00;
@@ -98,7 +99,7 @@ pub struct Message {
 /// A function that no driver has claimed.
 pub struct Found {
     address: Address,
-    target: InterruptTarget,
+    platform: &'static dyn Platform,
     vendor: u16,
     device: u16,
 }
@@ -112,19 +113,19 @@ impl fmt::Display for Found {
 
 /// Finds every function on every bus.
 pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
-    let target = root.interrupt_target();
+    let PciRoot(platform) = root;
     (0..=u8::MAX)
         .flat_map(|bus| (0..32).map(move |device| (bus, device)))
-        .flat_map(|(bus, device)| {
+        .flat_map(move |(bus, device)| {
             let at = move |function| Address {
                 bus,
                 device,
                 function,
             };
             // Every device has a function 0.
-            let functions = if arch::config_read(at(0), ID) == u32::MAX {
+            let functions = if platform.config_read(at(0), ID) == u32::MAX {
                 0
-            } else if arch::config_read(at(0), HEADER) & MULTIPLE_FUNCTIONS != 0 {
+            } else if platform.config_read(at(0), HEADER) & MULTIPLE_FUNCTIONS != 0 {
                 8
             } else {
                 1
@@ -132,10 +133,10 @@ pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
             (0..functions).map(at)
         })
         .filter_map(move |address| {
-            let id = arch::config_read(address, ID);
+            let id = platform.config_read(address, ID);
             (id != u32::MAX).then_some(Found {
                 address,
-                target,
+                platform,
                 vendor: id as u16,
                 device: (id >> 16) as u16,
             })
@@ -153,7 +154,7 @@ impl Found {
     pub fn claim(self) -> Function {
         let mut function = Function {
             address: self.address,
-            target: self.target,
+            platform: self.platform,
             bars: [const { None }; 6],
             taken: Vec::new(),
         };
@@ -182,7 +183,7 @@ impl Found {
 /// A function that belongs to a driver.
 pub struct Function {
     address: Address,
-    target: InterruptTarget,
+    platform: &'static dyn Platform,
     /// The memory each BAR covers.
     bars: [Option<Range<u64>>; 6],
     /// The registers handed out.
@@ -201,7 +202,7 @@ struct MsixEntry {
 impl Function {
     /// Reads the 32-bit configuration register at `offset`.
     pub fn config(&self, offset: u8) -> u32 {
-        arch::config_read(self.address, offset)
+        self.platform.config_read(self.address, offset)
     }
 
     /// The function's capabilities: each one's id and offset.
@@ -242,13 +243,11 @@ impl Function {
             .taken
             .iter()
             .all(|taken| end <= taken.start || taken.end <= start);
-        let usable = end <= memory.end
-            && start.is_multiple_of(align_of::<T>() as u64)
-            && free
-            && arch::is_identity_mapped(start, size_of::<T>());
-        usable
-            .then(|| NonNull::new(start as *mut T))
+        (end <= memory.end && free)
+            .then(|| self.platform.map(start..end))
             .flatten()
+            .map(NonNull::cast::<T>)
+            .filter(|registers| registers.is_aligned())
             .map(|registers| (start..end, registers))
     }
 
@@ -269,10 +268,10 @@ impl Function {
         // size, apart from its flags.
         let probe = |at, value| {
             // SAFETY: The function isn't in memory until `claim` is done.
-            unsafe { arch::config_write(self.address, at, u32::MAX) };
+            unsafe { self.platform.config_write(self.address, at, u32::MAX) };
             let mask = self.config(at);
             // SAFETY: As above, and this is the value it had.
-            unsafe { arch::config_write(self.address, at, value) };
+            unsafe { self.platform.config_write(self.address, at, value) };
             mask
         };
         let low_mask = probe(at, low);
@@ -311,7 +310,7 @@ impl Function {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (message, signal) = arch::device_interrupt(self.target).ok_or(Error::NoVector)?;
+        let (message, signal) = self.platform.interrupt().ok_or(Error::NoVector)?;
 
         for entry in &mut entries {
             field!(*entry, control).write(1);
@@ -323,8 +322,16 @@ impl Function {
         let control = (control & !MSIX_MASK_ALL) | MSIX_ENABLE;
         // SAFETY: This only turns on MSI-X. The one entry that isn't masked
         // holds an interrupt's message, not the address of any memory.
-        unsafe { arch::config_write(self.address, capability, control) };
+        unsafe {
+            self.platform
+                .config_write(self.address, capability, control)
+        };
         Ok(Interrupt(signal))
+    }
+
+    /// Allocates memory that the function can reach.
+    pub fn dma(&self) -> Dma {
+        self.platform.dma()
     }
 
     /// Lets the function access memory, which it also needs to raise
@@ -351,7 +358,7 @@ impl Function {
         let command = change(self.config(COMMAND)) & 0xFFFF;
         // SAFETY: This doesn't move the function in memory, and only
         // `start_dma`, whose caller has answered for it, turns on DMA.
-        unsafe { arch::config_write(self.address, COMMAND, command) };
+        unsafe { self.platform.config_write(self.address, COMMAND, command) };
     }
 }
 

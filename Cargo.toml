@@ -7,12 +7,19 @@ edition = "2024"
 resolver = "3"
 members = [
     "crates/abi",
+    "crates/driver-virtio-rng",
     "crates/kernel",
+    "crates/kernel-devices",
     "crates/kernel-interrupts",
     "crates/virtqueue",
     "crates/wlib",
     "crates/wshell",
 ]
+
+[features]
+default = ["virtio-rng"]
+# The kernel's device drivers. `--no-default-features` builds it without any.
+virtio-rng = ["kernel/virtio-rng"]
 
 [dependencies]
 ovmf-prebuilt = "0.2.9"
@@ -22,4 +29,4 @@ wasmos-abi = { path = "crates/abi" }
 wait-timeout = "0.2.1"
 
 [build-dependencies]
-kernel = { path = "crates/kernel", artifact = "bin", target = "x86_64-unknown-uefi" }
+kernel = { path = "crates/kernel", artifact = "bin", target = "x86_64-unknown-uefi", default-features = false }

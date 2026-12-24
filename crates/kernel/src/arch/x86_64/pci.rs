@@ -1,8 +1,16 @@
-//! What PCI devices need from the platform: configuration space, message
-//! signalled interrupts, and memory they can reach.
+//! What device drivers need from the platform: PCI configuration space,
+//! message signalled interrupts, and memory that devices can reach.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    ops::Range,
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
+use kernel_devices::{
+    Dma, Platform,
+    pci::{Address, Message},
+};
 use kernel_interrupts::IrqSignal;
 use x86_64::{
     VirtAddr,
@@ -15,28 +23,72 @@ use super::{
     exception,
     int::{WakeTarget, serve},
 };
-use crate::{
-    pci::{Address, Message},
-    sync::IrqMutex,
-};
+use crate::sync::IrqMutex;
 
-/// The right to look for PCI devices. The boot sequence makes only one, so
-/// each device is only found once.
-pub struct PciRoot(InterruptTarget);
+/// This machine's PCI devices, all of which interrupt one processor.
+pub struct Pci {
+    pub target: WakeTarget,
+}
 
-/// The processor that a device's interrupts go to.
-#[derive(Clone, Copy)]
-pub struct InterruptTarget(WakeTarget);
-
-impl PciRoot {
-    /// Devices found through this will interrupt `target`.
-    pub(super) fn new(target: WakeTarget) -> Self {
-        PciRoot(InterruptTarget(target))
+// SAFETY: The configuration ports reach the function they're given. Only
+// memory whose physical address is its virtual one is used, by a page table
+// that nothing changes, so it's contiguous. Devices see physical addresses,
+// since the kernel sets up no IOMMU, and their accesses are cache coherent.
+// Each message is for a vector of its own, whose handler only raises its
+// signal.
+unsafe impl Platform for Pci {
+    fn config_read(&self, address: Address, offset: u8) -> u32 {
+        // SAFETY: These are the standard configuration ports, and reading a
+        // configuration register has no effect on memory.
+        CONFIG_PORTS.with(|(select, data)| unsafe {
+            select.write(selector(address, offset));
+            data.read()
+        })
     }
 
-    /// Where the devices' interrupts go.
-    pub fn interrupt_target(&self) -> InterruptTarget {
-        self.0
+    unsafe fn config_write(&self, address: Address, offset: u8, value: u32) {
+        // SAFETY: These are the standard configuration ports, and the caller
+        // answers for what the write does.
+        CONFIG_PORTS.with(|(select, data)| unsafe {
+            select.write(selector(address, offset));
+            data.write(value);
+        });
+    }
+
+    fn map(&self, physical: Range<u64>) -> Option<NonNull<u8>> {
+        is_identity_mapped(&physical)
+            .then(|| NonNull::new(physical.start as *mut u8))
+            .flatten()
+    }
+
+    fn dma(&self) -> Dma {
+        // SAFETY: As for the whole implementation.
+        unsafe {
+            Dma::new(|start, len| {
+                let start = start.expose_provenance() as u64;
+                let end = start.checked_add(len as u64)?;
+                is_identity_mapped(&(start..end)).then_some(start)
+            })
+        }
+    }
+
+    fn interrupt(&self) -> Option<(Message, &'static IrqSignal)> {
+        // The message has 8 bits for the processor, all ones being broadcast.
+        let apic_id = u8::try_from(self.target.apic_id())
+            .ok()
+            .filter(|&id| id != u8::MAX)?;
+        // Never taken back, so a late interrupt from a stopped device can't
+        // reach another device's driver.
+        let index = USED
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < VECTORS).then_some(used + 1)
+            })
+            .ok()?;
+        let message = Message {
+            address: 0xFEE0_0000 | (u64::from(apic_id) << 12),
+            data: u32::from(FIRST_VECTOR) + index as u32,
+        };
+        Some((message, &SIGNALS[index]))
     }
 }
 
@@ -54,32 +106,6 @@ fn selector(address: Address, offset: u8) -> u32 {
         | u32::from(offset & !3)
 }
 
-/// Reads the 32-bit configuration register at `offset`, rounded down to a
-/// multiple of 4. It's all ones if there's no such device.
-pub fn config_read(address: Address, offset: u8) -> u32 {
-    // SAFETY: These are the standard configuration ports, and reading a
-    // configuration register has no effect on memory.
-    CONFIG_PORTS.with(|(select, data)| unsafe {
-        select.write(selector(address, offset));
-        data.read()
-    })
-}
-
-/// Writes the 32-bit configuration register at `offset`, rounded down to a
-/// multiple of 4.
-///
-/// # Safety
-/// Configuration registers decide where a device appears in memory and
-/// whether it can access memory itself, so the caller answers for both.
-pub unsafe fn config_write(address: Address, offset: u8, value: u32) {
-    // SAFETY: These are the standard configuration ports, and the caller
-    // answers for what the write does.
-    CONFIG_PORTS.with(|(select, data)| unsafe {
-        select.write(selector(address, offset));
-        data.write(value);
-    });
-}
-
 /// The first interrupt vector for devices.
 const FIRST_VECTOR: u8 = 48;
 /// How many vectors devices can have.
@@ -89,29 +115,6 @@ const VECTORS: usize = 16;
 static SIGNALS: [IrqSignal; VECTORS] = [const { IrqSignal::new() }; VECTORS];
 /// How many vectors have been given out.
 static USED: AtomicUsize = AtomicUsize::new(0);
-
-/// An interrupt for one device: the message that raises it, and the signal
-/// it raises. `None` if they've run out, or `target` can't be addressed by a
-/// message.
-///
-/// It's never taken back, so a late interrupt from a stopped device can't
-/// reach another device's driver.
-pub fn device_interrupt(target: InterruptTarget) -> Option<(Message, &'static IrqSignal)> {
-    // The message has 8 bits for the processor, all ones being broadcast.
-    let apic_id = u8::try_from(target.0.apic_id())
-        .ok()
-        .filter(|&id| id != u8::MAX)?;
-    let index = USED
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            (used < VECTORS).then_some(used + 1)
-        })
-        .ok()?;
-    let message = Message {
-        address: 0xFEE0_0000 | (u64::from(apic_id) << 12),
-        data: u32::from(FIRST_VECTOR) + index as u32,
-    };
-    Some((message, &SIGNALS[index]))
-}
 
 extern "x86-interrupt" fn device_handler<const INDEX: usize>(_stack_frame: InterruptStackFrame) {
     // SAFETY: This is a device vector's handler, and the local APIC delivers
@@ -134,14 +137,11 @@ pub fn install_gates(idt: &mut InterruptDescriptorTable) {
     }
 }
 
-/// Whether `len` bytes of physical memory from `start` are mapped at the
-/// same virtual addresses, as they should be by the firmware's page tables.
-pub fn is_identity_mapped(start: u64, len: usize) -> bool {
-    let Some(end) = start.checked_add(len as u64) else {
-        return false;
-    };
-    let mut address = start;
-    while address < end {
+/// Whether physical memory is mapped at the same virtual addresses, as it
+/// should be by the firmware's page tables.
+fn is_identity_mapped(physical: &Range<u64>) -> bool {
+    let mut address = physical.start;
+    while address < physical.end {
         match translate(address) {
             Some((physical, page_size)) if physical == address => {
                 address = (address & !(page_size - 1)) + page_size;

@@ -11,6 +11,7 @@ The toolchain is a pinned nightly (`rust-toolchain.toml`); rustup installs it an
 ```sh
 cargo build                # builds the runner, which builds the kernel and wshell as artifact deps
 cargo run                  # boots the kernel in QEMU (needs qemu-system-x86_64)
+cargo run --no-default-features  # without any device drivers
 cargo run --release        # wasmi uses a different dispatch loop when optimised; check both
 WASMOS_TIMEOUT=10 cargo run  # QEMU is killed after N seconds (default 60, 0 = no limit)
 ```
@@ -23,22 +24,23 @@ Lint and format. The kernel and the wasm crates must be checked against their ow
 cargo fmt --all
 cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
+cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts --all-targets -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng --all-targets -- -D warnings
 ```
 
 ### Testing
 
-The kernel itself has no unit-test harness. Only `crates/virtqueue`, which touches no hardware, is tested on the host, against a fake device:
+The kernel itself has no unit-test harness. Only `crates/virtqueue` and `crates/kernel-devices`, which reach hardware through traits, are tested on the host, against fakes:
 
 ```sh
-cargo test -p virtqueue
+cargo test -p virtqueue -p kernel-devices
 # After changing its unsafe code (needs the miri and rust-src components):
-MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue
+MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
 
-For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. The futures `kernel_main` joins (e.g. `tick_task`, and `entropy_task`, which fails without a virtio-rng device) act as boot-time smoke tests.
+For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. The futures `kernel_main` joins (e.g. `tick_task`, and `drivers::run`, which fails without a virtio-rng device if that driver is built in) act as boot-time smoke tests.
 
 To check a specific behaviour, temporarily inject code and boot, then revert. Examples used here: a `panic!` to test the failure path, a read from an unmapped address (e.g. `0x7000_0000_0000`) or `mov rsp, <unmapped>; push rax` to test fault reports and the double-fault stack, a `hlt` loop with a short `WASMOS_TIMEOUT` to test hangs, `asm!("int 32")` to fire the timer handler, a bad pointer passed to `wlib::sys::wasmos_print` from wshell to test guest traps, a `loop {}` in wshell to check that the other futures still finish while a guest runs, and not setting `arrived` in `trampoline::enter` to test the processor startup timeout. To try other processor counts or topologies (e.g. `-smp 1`, `-smp 8,sockets=2,cores=2,threads=2`), temporarily change the runner's QEMU arguments in `src/main.rs`.
 
@@ -55,7 +57,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
-- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `Clock` (proof the kernel's clock is running), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), `wait_for_interrupt` (the executor's idle), and what PCI drivers need (`PciRoot`, `InterruptTarget`, `device_interrupt`, `config_read`, `config_write`, `is_identity_mapped`).
+- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `Clock` (proof the kernel's clock is running), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), and `wait_for_interrupt` (the executor's idle). What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
 - Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and emulator exit (`arch/x86_64/qemu.rs`).
 - aarch64 is planned: `arch/aarch64/mod.rs` is a placeholder. Building for another target currently stops at a `compile_error!` in `arch/mod.rs`, after all the portable dependencies have compiled.
@@ -116,10 +118,12 @@ finish(Executor::new(WakeTarget::current(local)).block_on(timer::serve(&mut cloc
 - Its waker points at a leaked `Wake` (a waker can outlive any one `block_on`: the timer keeps the last one): the executor's flag and its `WakeTarget`. Waking sets the flag, then calls `arch::wake`, which sends a wake-up IPI (vector 35, whose handler only acknowledges it) if the executor's processor isn't the current one, since it may be halted. The waker never allocates or frees, even when woken from an interrupt handler.
 - Data that interrupt handlers can reach and that more than one processor shares goes behind a `sync::IrqMutex`: a spin lock that disables this processor's interrupts while held, so a handler can never spin on a lock its own processor holds. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`mem.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
 
-### Device drivers (`pci.rs`, `virtio.rs`, `entropy.rs`, `crates/virtqueue`)
+### Device drivers (`crates/kernel-devices`, `crates/driver-*`, `crates/virtqueue`, `drivers.rs`)
 The rule is that whoever can stop a device owns all the memory it can reach. A borrow can't guarantee that, since safe code can leak a future, and the device would then keep writing to freed memory.
 
-- **Finding and claiming:** `start_clock` makes the only `PciRoot`. `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
+- **Crates:** each driver is its own crate, which depends on `kernel-devices` (PCI, virtio transport) and never on the kernel. What those need from the kernel comes through two traits: `Platform` (configuration space, mapping, DMA, interrupts; `unsafe` to implement) and `Timer`.
+- **Adding a driver:** make `crates/driver-<name>`, add it to the kernel as an optional dependency behind a feature, forward that feature from the root `Cargo.toml` (its kernel dependency has default features off), and run it from `crates/kernel/src/drivers.rs`. Every combination must build without warnings; CI checks all and none.
+- **Finding and claiming:** `start_clock` makes the only `PciRoot` (`unsafe`, which is also where the firmware's BAR addresses are taken on trust). `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
 - **Registers:** `Function::registers` hands out each range of a BAR once, as a `safe-mmio` `UniqueMmioPointer`, after checking its bounds, alignment and mapping. Everything a device says about itself (offsets, lengths, indices) is checked before use. Registers that hold addresses stay private to the transport.
 - **DMA:** `Function::start_dma` is `unsafe`, and only `virtio::Stopped` calls it. Drivers use `virtqueue`, whose `Running` owns the rings and every buffer in flight, stops the device when dropped, and leaks the memory if the device won't stop. Buffers go in whole and come back in a `Filled`, so dropping a request is always safe: the queue keeps the buffer until the device returns it.
 - **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, `Stopped`, then `Running::start`.
