@@ -12,22 +12,22 @@ use spin::Mutex;
 use thiserror::Error;
 
 use crate::{
-    dma::{Buffer, Filled},
+    dma::{Buffer, DmaError, Filled},
     queue::{Broken, Queue, Rings},
 };
 
 /// The device side of a queue: what a transport such as virtio-pci provides.
 ///
 /// # Safety
-/// The device may only access the rings given to `start`, and the buffers
-/// described in them, and only after `start` is called and before `stop`
-/// returns true.
+/// The device may only access the rings given to `start`, and only from then
+/// until `stop` returns true. It may only access a buffer described in them
+/// until it returns the buffer in the used ring.
 pub unsafe trait Device {
     /// Tells the device where its rings are, and lets it run.
     ///
     /// # Safety
-    /// The rings, and every buffer described in them, must be memory the
-    /// device may access until `stop` returns true.
+    /// The device may access the rings until `stop` returns true, and each
+    /// buffer described in them until then or until it returns the buffer.
     unsafe fn start(&mut self, rings: Rings);
     /// Tells the device that buffers are available.
     fn notify(&mut self);
@@ -56,16 +56,25 @@ pub struct Full(pub Buffer);
 
 impl<D: Device> Running<D> {
     /// Starts `device` on `queue`.
-    pub fn start(mut device: D, queue: Queue) -> Self {
-        // SAFETY: The queue owns the rings and the buffers in them, and
-        // `Running` only frees it once `stop` has returned true.
-        unsafe { device.start(queue.rings()) };
-        Running {
+    pub fn start(device: D, queue: Queue) -> Self {
+        // Made first, so that the device is stopped if `start` panics.
+        let mut running = Running {
             state: Mutex::new(State {
                 device,
                 queue: ManuallyDrop::new(queue),
             }),
-        }
+        };
+        let state = running.state.get_mut();
+        // SAFETY: The queue owns the rings, and the buffers in them until
+        // they're returned. It's only freed once `stop` has returned true.
+        unsafe { state.device.start(state.queue.rings()) };
+        running
+    }
+
+    /// A zeroed buffer of `len` bytes, which the device can reach.
+    pub fn buffer(&self, len: usize) -> Result<Buffer, DmaError> {
+        let dma = self.state.lock().queue.dma();
+        dma.buffer(len)
     }
 
     /// Asks the device to fill `buffer`. It's asked straight away, whether

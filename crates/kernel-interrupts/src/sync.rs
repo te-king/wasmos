@@ -55,17 +55,14 @@ impl<T> IrqMutex<T> {
         })
     }
 
-    /// Runs `f` with the value, even if something else has it.
-    ///
-    /// # Safety
-    /// If the mutex is held, its holder must never touch the value again, or
-    /// `f` must tolerate it doing so.
-    pub unsafe fn seize<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    /// Runs `f` with the value, or returns `None` if something has it.
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         without_interrupts(|_| {
-            let _unlock = self.acquire().then(|| Unlock(&self.locked));
-            // SAFETY: Either `acquire` succeeded, or the caller vouches for
-            // the holder.
-            f(unsafe { &mut *self.value.get() })
+            self.acquire().then(|| {
+                let _unlock = Unlock(&self.locked);
+                // SAFETY: As in `with`.
+                f(unsafe { &mut *self.value.get() })
+            })
         })
     }
 

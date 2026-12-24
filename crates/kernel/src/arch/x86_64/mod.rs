@@ -10,6 +10,7 @@ use crate::{executor::Executor, kernel_main, log, logln, timer, work};
 
 mod boot;
 mod cpu;
+mod emergency;
 mod exception;
 mod gdt;
 mod int;
@@ -23,6 +24,7 @@ mod trampoline;
 
 pub use boot::Clock;
 pub use cpu::CpuId;
+pub use emergency::EmergencyConsole;
 pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::{disable_interrupts, wait_for_interrupt};
 pub use pci::{

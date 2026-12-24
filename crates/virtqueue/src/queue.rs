@@ -99,6 +99,7 @@ enum Slot {
 
 /// A split virtqueue whose requests are single buffers the device fills.
 pub struct Queue {
+    dma: Dma,
     memory: Region,
     offsets: Offsets,
     /// One per descriptor, so a slot's index is its descriptor's id.
@@ -123,12 +124,18 @@ impl Queue {
         let layout = Layout::from_size_align(offsets.end, align_of::<Descriptor>().max(16))
             .map_err(|_| DmaError::Length)?;
         Ok(Queue {
+            dma,
             memory: dma.allocate(layout)?,
             offsets,
             slots: (0..size).map(|_| Slot::Free).collect::<Vec<_>>().into(),
             available: 0,
             used: 0,
         })
+    }
+
+    /// The memory its device can reach.
+    pub(crate) fn dma(&self) -> Dma {
+        self.dma
     }
 
     /// Where the device finds the rings.
@@ -222,13 +229,14 @@ impl Queue {
     /// leaves `waker` to be woken once there is one.
     pub(crate) fn poll(&mut self, id: u16, waker: &Waker) -> Poll<Filled> {
         let slot = &mut self.slots[usize::from(id)];
+        // In place: cloning a waker can panic, which mustn't free the buffer.
+        if let Slot::Waiting(_, waiting) = slot {
+            *waiting = Some(waker.clone());
+            return Poll::Pending;
+        }
         match mem::replace(slot, Slot::Free) {
             Slot::Done(filled) => Poll::Ready(filled),
-            Slot::Waiting(buffer, _) => {
-                *slot = Slot::Waiting(buffer, Some(waker.clone()));
-                Poll::Pending
-            }
-            Slot::Free | Slot::Abandoned(_) => unreachable!("the request's descriptor isn't its"),
+            _ => unreachable!("the request's descriptor isn't its"),
         }
     }
 

@@ -26,23 +26,20 @@ pub fn _log(args: Arguments) {
 /// Logs from the panic handler, even if the log lock is already held.
 ///
 /// The holder may be this processor, interrupted mid-log by the panic, so
-/// waiting for the lock could hang forever. The kernel is going down, so the
-/// message matters more than the lock: if it's held, the port is written
-/// without it.
+/// waiting for the lock could hang forever. If it's held, the message goes
+/// out another way, perhaps in the middle of what the holder is writing.
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
-    if let Some(port) = STDIO_PORT.get() {
-        // SAFETY: Nothing runs after the panic handler, so if this processor
-        // holds the lock, the holder never touches the port again. Another
-        // processor holding it mid-write could interleave output, which is
-        // acceptable here.
-        unsafe { port.seize(|port| write(port, args)) };
+    if let Some(port) = STDIO_PORT.get()
+        && port.try_with(|port| write(port, args)).is_none()
+    {
+        write(&mut arch::EmergencyConsole, args);
     }
 }
 
 /// Writes to the log's port. Logging is best-effort: a failing `Display`
 /// impl shouldn't panic.
-fn write(port: &mut Console, args: Arguments) {
+fn write(port: &mut impl Write, args: Arguments) {
     let _ = port.write_fmt(args);
 }
 
