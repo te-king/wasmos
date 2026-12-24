@@ -6,7 +6,7 @@
 //! ```text
 //! BootServices --exit(f)--> Heap<Bsp>, passed to f on a kernel stack
 //! Heap<R> --init_cpu()--> Interrupts<R>
-//! Interrupts<Bsp> --start_clock()--> Clock
+//! Interrupts<Bsp> --start_clock()--> Clock, and the PciRoot
 //! ```
 //!
 //! Code that needs a stage asks for its token. For example, `smp::discover`
@@ -23,7 +23,11 @@ use x86_64::instructions::interrupts;
 
 use super::{
     cpu::{self, CpuId, Local},
-    gdt, int, mem, stack,
+    gdt,
+    int::{self, WakeTarget},
+    mem,
+    pci::PciRoot,
+    stack,
 };
 use crate::{log, logln};
 
@@ -161,11 +165,14 @@ impl Interrupts<Bsp> {
     /// Starts this processor's local APIC timer as the kernel's clock. Every
     /// timer interrupt counts as a tick, so only the bootstrap processor
     /// runs its timer.
-    pub fn start_clock(self) -> Clock {
+    ///
+    /// Since this happens once, it also gives out the only [`PciRoot`],
+    /// whose devices interrupt this processor.
+    pub fn start_clock(self) -> (Clock, PciRoot) {
         // SAFETY: Interrupts are set up on this processor, so the timer
         // handler has its interrupt table entry and per-CPU block.
         unsafe { int::start_timer(self.1) };
-        Clock(self.1)
+        (Clock(self.1), PciRoot::new(WakeTarget::current(self.1)))
     }
 }
 

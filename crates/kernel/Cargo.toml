@@ -19,6 +19,8 @@ futures-util = { version = "0.3.34", default-features = false }
 kernel-interrupts = { path = "../kernel-interrupts" }
 wasmos-abi = { path = "../abi" }
 uart_16550 = "0.8.1"
+safe-mmio = "0.4.2"
+virtqueue = { path = "../virtqueue" }
 
 # os applications
 wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknown" }

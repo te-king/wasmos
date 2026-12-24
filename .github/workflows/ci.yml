@@ -36,6 +36,11 @@ jobs:
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi -- -D warnings
+          cargo clippy --locked -p virtqueue -p kernel-interrupts --all-targets -- -D warnings
+
+      # Drives the queue against a fake device, on the host.
+      - name: Test
+        run: cargo test --locked -p virtqueue
 
       - name: Build
         run: cargo build --locked

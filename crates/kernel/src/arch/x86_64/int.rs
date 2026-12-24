@@ -13,7 +13,7 @@ use x86_64::{
 
 use super::{
     cpu::{CpuId, Local},
-    exception,
+    exception, pci,
 };
 use crate::logln;
 
@@ -114,6 +114,7 @@ fn has_x2apic() -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct WakeTarget {
     id: CpuId,
+    apic_id: u32,
     dest: IpiDestination,
 }
 
@@ -133,8 +134,14 @@ impl WakeTarget {
             .expect("this processor's local APIC ID is the broadcast ID");
         WakeTarget {
             id: local.id(),
+            apic_id,
             dest,
         }
+    }
+
+    /// The processor's local APIC ID.
+    pub fn apic_id(self) -> u32 {
+        self.apic_id
     }
 }
 
@@ -199,7 +206,7 @@ pub unsafe fn disable_legacy_pic() {
 }
 
 /// Every processor's interrupt table: the exception handlers, plus the
-/// local APIC's interrupts. Its gates name the kernel's code segment and the
+/// local APIC's interrupts and the devices'. Its gates name the kernel's code segment and the
 /// task state segment's interrupt stacks, so a processor may only load it
 /// once it has its own descriptor table (see `boot::Heap::init_cpu`).
 pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
@@ -211,15 +218,17 @@ pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|
         spurious_handler,
     );
     exception::gate(&mut idt[InterruptIndex::Wake.vector()], wake_handler);
+    pci::install_gates(&mut idt);
     idt
 });
 
-/// Runs `body` for one of the local APIC's interrupts, then acknowledges it.
+/// Runs `body` for an interrupt that the local APIC delivered, then
+/// acknowledges it.
 ///
 /// # Safety
 /// Must be called from the handler of an interrupt the local APIC has in
 /// service, so not a spurious one.
-unsafe fn serve(body: impl FnOnce(&IrqContext<'_>)) {
+pub unsafe fn serve(body: impl FnOnce(&IrqContext<'_>)) {
     let end_of_interrupt = || {
         // SAFETY: Handlers only run once the interrupt table is loaded, which
         // `init_cpu` does after `cpu::init`.

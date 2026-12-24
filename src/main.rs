@@ -54,7 +54,8 @@ fn boot_drive(kernel: &Path) -> Result<TempDir> {
 fn qemu_args(code: &Path, vars: &Path, drive: &Path) -> Vec<String> {
     format!(
         "-nodefaults -display none -serial stdio -smp {CPUS} -no-reboot \
-         -device isa-debug-exit,iobase={:#x},iosize=0x04",
+         -device isa-debug-exit,iobase={:#x},iosize=0x04 \
+         -device virtio-rng-pci,disable-legacy=on",
         qemu::PORT
     )
     .split_whitespace()

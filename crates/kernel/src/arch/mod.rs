@@ -16,6 +16,13 @@
 //!   processor's interrupt masking, which `sync::IrqMutex` saves and
 //!   restores.
 //! - `wait_for_interrupt`: the executor's idle loop.
+//! - `PciRoot`: the right to look for PCI devices, which the boot sequence
+//!   makes once, and `PciRoot::interrupt_target`.
+//! - `InterruptTarget`, `device_interrupt`: the processor that devices
+//!   interrupt, and an interrupt there for one device.
+//! - `config_read`, `config_write`: PCI configuration space.
+//! - `is_identity_mapped`: whether memory's virtual addresses are its
+//!   physical ones, so the kernel and devices agree on them.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]
@@ -24,4 +31,7 @@ mod imp;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
-pub use imp::{Clock, Console, CpuId, WakeTarget, disable_interrupts, wait_for_interrupt, wake};
+pub use imp::{
+    Clock, Console, CpuId, InterruptTarget, PciRoot, WakeTarget, config_read, config_write,
+    device_interrupt, disable_interrupts, is_identity_mapped, wait_for_interrupt, wake,
+};

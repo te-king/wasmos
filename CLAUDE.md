@@ -25,11 +25,20 @@ cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts --all-targets -- -D warnings
 ```
 
 ### Testing
 
-There is no unit-test harness. The test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. The futures `kernel_main` joins (e.g. `tick_task`) act as boot-time smoke tests.
+The kernel itself has no unit-test harness. Only `crates/virtqueue`, which touches no hardware, is tested on the host, against a fake device:
+
+```sh
+cargo test -p virtqueue
+# After changing its unsafe code (needs the miri and rust-src components):
+MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue
+```
+
+For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. The futures `kernel_main` joins (e.g. `tick_task`, and `entropy_task`, which fails without a virtio-rng device) act as boot-time smoke tests.
 
 To check a specific behaviour, temporarily inject code and boot, then revert. Examples used here: a `panic!` to test the failure path, a read from an unmapped address (e.g. `0x7000_0000_0000`) or `mov rsp, <unmapped>; push rax` to test fault reports and the double-fault stack, a `hlt` loop with a short `WASMOS_TIMEOUT` to test hangs, `asm!("int 32")` to fire the timer handler, a bad pointer passed to `wlib::sys::wasmos_print` from wshell to test guest traps, a `loop {}` in wshell to check that the other futures still finish while a guest runs, and not setting `arrived` in `trampoline::enter` to test the processor startup timeout. To try other processor counts or topologies (e.g. `-smp 1`, `-smp 8,sockets=2,cores=2,threads=2`), temporarily change the runner's QEMU arguments in `src/main.rs`.
 
@@ -38,7 +47,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 ## Architecture
 
 ### Workspace and build pipeline
-- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). The runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot` and OVMF as read-only pflash.
+- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). The runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash.
 - `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
 - **Guests** (`guest.rs`) run as futures: `guest::run` meters fuel (wasmi's `consume_fuel`) and, each time a slice runs out, yields to the executor (`executor::yield_now`) before resuming the call. A host `Request` suspends the call the same way, until the kernel has fulfilled it. A request from the start function can't be suspended, so it fails the guest. So a guest stuck in a loop can't stall the kernel, only a host function or a start function (which gets a fixed budget, then traps) runs without yielding. `kernel_main` joins the shell with the other smoke-test futures, and runs a second shell on CPU 1 (`work::spawn_on`), if it has started. Its `Error` names the processor whose guest failed.
@@ -46,7 +55,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
-- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `Clock` (proof the kernel's clock is running), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), and `wait_for_interrupt` (the executor's idle).
+- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `Clock` (proof the kernel's clock is running), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), `wait_for_interrupt` (the executor's idle), and what PCI drivers need (`PciRoot`, `InterruptTarget`, `device_interrupt`, `config_read`, `config_write`, `is_identity_mapped`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
 - Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and emulator exit (`arch/x86_64/qemu.rs`).
 - aarch64 is planned: `arch/aarch64/mod.rs` is a placeholder. Building for another target currently stops at a `compile_error!` in `arch/mod.rs`, after all the portable dependencies have compiled.
@@ -60,13 +69,13 @@ let startup = smp::prepare(&firmware); // needs boot services: MP Services, and 
 firmware.exit(|heap| bsp_main(heap, startup)); // exit boot services, mask legacy PIC, serial log,
                                                 // memory map -> allocator, then leave the firmware's stack for good
 // in bsp_main:
-let mut clock = heap
+let (mut clock, pci) = heap
     .init_cpu()           // own GDT + TSS, per-CPU block, then IDT, LAPIC (timer stopped), sti; logs "online"
-    .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `timer`
+    .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `timer`; also makes the one PciRoot
 let local = clock.local();
 finish(Executor::new(WakeTarget::current(local)).block_on(timer::serve(&mut clock, async |timer| {
     startup?.start(local, timer, ap_main).await?; // times IPIs in ticks
-    kernel_main(timer).await?;
+    kernel_main(timer, pci).await?;
     ..
 })))
 ```
@@ -106,6 +115,17 @@ finish(Executor::new(WakeTarget::current(local)).block_on(timer::serve(&mut cloc
 - `Executor::block_on` runs one root future and halts the processor (`enable_and_hlt`) while it's pending. It takes `&mut self`, so it can't be re-entered on the same executor, whose wake-ups a nested call could swallow; each processor has its own executor (`Executor::new(WakeTarget::current(local))`). There is no task spawning within a processor: concurrency comes from composing futures (`join`, `select`); across processors, from `work::spawn_on`.
 - Its waker points at a leaked `Wake` (a waker can outlive any one `block_on`: the timer keeps the last one): the executor's flag and its `WakeTarget`. Waking sets the flag, then calls `arch::wake`, which sends a wake-up IPI (vector 35, whose handler only acknowledges it) if the executor's processor isn't the current one, since it may be halted. The waker never allocates or frees, even when woken from an interrupt handler.
 - Data that interrupt handlers can reach and that more than one processor shares goes behind a `sync::IrqMutex`: a spin lock that disables this processor's interrupts while held, so a handler can never spin on a lock its own processor holds. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order; `seize` is the panic log's way past a held lock. The allocator (`mem.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
+
+### Device drivers (`pci.rs`, `virtio.rs`, `entropy.rs`, `crates/virtqueue`)
+The rule is that whoever can stop a device owns all the memory it can reach. A borrow can't guarantee that, since safe code can leak a future, and the device would then keep writing to freed memory.
+
+- **Finding and claiming:** `start_clock` makes the only `PciRoot`. `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
+- **Registers:** `Function::registers` hands out each range of a BAR once, as a `safe-mmio` `UniqueMmioPointer`, after checking its bounds, alignment and mapping. Everything a device says about itself (offsets, lengths, indices) is checked before use. Registers that hold addresses stay private to the transport.
+- **DMA:** `Function::start_dma` is `unsafe`, and only `virtio::Stopped` calls it. Drivers use `virtqueue`, whose `Running` owns the rings and every buffer in flight, stops the device when dropped, and leaks the memory if the device won't stop. Buffers go in whole and come back in a `Filled`, so dropping a request is always safe: the queue keeps the buffer until the device returns it.
+- **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, `Stopped`, then `Running::start`.
+- **Interrupts** are MSI-X only, on vectors 48 to 63, which are never reused, so a late interrupt can't reach another driver. The handler only raises the vector's `IrqSignal`. `Interrupt::serve` runs a driver's service function first and then after every interrupt, so an event can't be missed.
+- **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `timer::serve`: it serves the interrupts while the work runs, and the device has been stopped once it returns.
+- **Limits so far:** one queue per device, of single device-writable buffers; modern virtio devices only; no IOMMU. Shared driver traits should wait for a second driver to show what's common.
 
 ### Dependency notes
 - x2apic's IPI functions write `dest` into the upper half of the ICR as is, which is only right in x2APIC mode. In xAPIC mode the APIC ID belongs in the top byte, so always go through `int::ipi_destination`. Otherwise an IPI meant for APIC 1 goes to APIC 0, the BSP. QEMU without KVM gives xAPIC mode.
