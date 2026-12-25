@@ -8,3 +8,6 @@ kernel-interrupts = { path = "../kernel-interrupts" }
 safe-mmio = "0.4.2"
 thiserror = { version = "2.0.21", default-features = false }
 virtqueue = { path = "../virtqueue" }
+
+[dev-dependencies]
+driver-virtio-rng = { path = "../driver-virtio-rng" }

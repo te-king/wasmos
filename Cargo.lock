@@ -285,6 +285,7 @@ dependencies = [
 name = "kernel-devices"
 version = "0.1.0"
 dependencies = [
+ "driver-virtio-rng",
  "kernel-interrupts",
  "safe-mmio",
  "thiserror",
