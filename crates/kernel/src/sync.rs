@@ -2,4 +2,4 @@
 //!
 //! Re-exported from [`kernel_interrupts`].
 
-pub use kernel_interrupts::{IrqMutex, RawIrqMutex};
+pub use kernel_interrupts::IrqMutex;

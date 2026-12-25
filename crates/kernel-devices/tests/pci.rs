@@ -1,0 +1,418 @@
+//! Claims a fake PCI function, on the host.
+
+use std::{
+    ops::Range,
+    pin::pin,
+    ptr::NonNull,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
+
+use kernel_devices::{
+    Dma, Platform, Timer,
+    pci::{self, Address, Function, Message, PciRoot, Registers},
+    virtio,
+};
+use kernel_interrupts::IrqSignal;
+use safe_mmio::{field, fields::ReadPureWrite};
+
+const COMMAND: usize = 0x04;
+const MEMORY_SPACE: u32 = 1 << 1;
+const BUS_MASTER: u32 = 1 << 2;
+const HAS_CAPABILITIES: u32 = 1 << 20;
+
+/// What the 64-bit BAR 0 covers. Its upper half, 0x10, would pass for a
+/// 32-bit BAR.
+const MEMORY: u64 = 0x10_0000_0000;
+const MEMORY_LEN: u64 = 0x1000;
+
+const MESSAGE: Message = Message {
+    address: 0x1_FEE0_1000,
+    data: 48,
+};
+
+/// A machine with one function, 00:00.0.
+struct Fake {
+    config: Mutex<[u32; 64]>,
+    memory: [AtomicU32; MEMORY_LEN as usize / 4],
+    signal: &'static IrqSignal,
+    reset_pending: AtomicBool,
+}
+
+impl Fake {
+    /// The function's configuration: BAR 0, and then `extra` registers, by
+    /// offset.
+    fn new(extra: &[(usize, u32)]) -> &'static Self {
+        let mut config = [0; 64];
+        config[0] = 0x1044_1AF4;
+        // As the firmware may leave it: running.
+        config[COMMAND / 4] = HAS_CAPABILITIES | MEMORY_SPACE | BUS_MASTER;
+        config[0x10 / 4] = MEMORY as u32 | 0b1100;
+        config[0x14 / 4] = (MEMORY >> 32) as u32;
+        for &(offset, value) in extra {
+            config[offset / 4] = value;
+        }
+        Box::leak(Box::new(Fake {
+            config: Mutex::new(config),
+            memory: [const { AtomicU32::new(0) }; _],
+            signal: Box::leak(Box::new(IrqSignal::new())),
+            reset_pending: AtomicBool::new(false),
+        }))
+    }
+
+    fn claim(&'static self) -> Function {
+        // SAFETY: Each test makes one root for its own machine.
+        let root = unsafe { PciRoot::new(self) };
+        pci::enumerate(root).next().unwrap().claim()
+    }
+
+    fn config(&self, offset: usize) -> u32 {
+        self.config.lock().unwrap()[offset / 4]
+    }
+
+    fn word(&self, index: usize) -> u32 {
+        self.memory[index].load(Ordering::Relaxed)
+    }
+}
+
+// SAFETY: The one function's registers are `memory`, which is leaked. It
+// uses process addresses for DMA and signals only its own interrupt.
+unsafe impl Platform for Fake {
+    fn config_read(&self, address: Address, offset: u8) -> u32 {
+        match (address.bus, address.device, address.function) {
+            (0, 0, 0) => self.config(offset.into()),
+            _ => u32::MAX,
+        }
+    }
+
+    unsafe fn config_write(&self, _: Address, offset: u8, value: u32) {
+        let mut config = self.config.lock().unwrap();
+        let index = usize::from(offset / 4);
+        let is_bar = (0x10..0x28).contains(&offset);
+        assert!(
+            !is_bar || config[COMMAND / 4] & MEMORY_SPACE == 0,
+            "a BAR changed while the function was in memory"
+        );
+        if offset == 0x88 && value & (1 << 31) != 0 {
+            assert_eq!(config[0x98 / 4] & (1 << 16), 0, "MSI still enabled");
+            assert_ne!(config[index] & (1 << 30), 0, "table was never masked");
+        }
+        if offset == 0x04 && value & BUS_MASTER == 0 && self.reset_pending.load(Ordering::Relaxed) {
+            // Emulate a device still reporting DRIVER_OK at the final check.
+            self.memory[5].store(4, Ordering::Relaxed);
+        }
+        config[index] = match offset {
+            0x04 => (config[index] & 0xFFFF_0000) | (value & 0xFFFF),
+            0x10 => (value & !(MEMORY_LEN as u32 - 1)) | 0b1100,
+            _ => value,
+        };
+    }
+
+    fn map(&self, physical: Range<u64>) -> Option<NonNull<u8>> {
+        let inside = MEMORY <= physical.start && physical.end <= MEMORY + MEMORY_LEN;
+        assert!(inside, "mapped {physical:#x?}, which isn't the function's");
+        let offset = (physical.start - MEMORY) as usize;
+        NonNull::new(
+            self.memory
+                .as_ptr()
+                .cast_mut()
+                .cast::<u8>()
+                .wrapping_add(offset),
+        )
+    }
+
+    fn dma(&self) -> Dma {
+        // SAFETY: The fake uses process addresses only while the queue owns them.
+        unsafe { Dma::new(|start, _| Some(start.expose_provenance() as u64)) }
+    }
+
+    fn interrupt(&self) -> Option<(Message, &'static IrqSignal)> {
+        Some((MESSAGE, self.signal))
+    }
+}
+
+struct Now;
+
+impl Timer for Now {
+    async fn within(&self, _: u64, done: impl Fn() -> bool) -> bool {
+        done()
+    }
+}
+
+#[repr(C)]
+struct Word {
+    value: ReadPureWrite<u32>,
+}
+
+// SAFETY: It's an integer.
+unsafe impl Registers for Word {}
+
+#[test]
+fn claiming_stops_dma_and_leaves_the_bars_as_they_were() {
+    let fake = Fake::new(&[]);
+    // SAFETY: This is the only root for this machine.
+    let root = unsafe { PciRoot::new(fake) };
+    let mut found = pci::enumerate(root);
+    let _function = found.next().unwrap().claim();
+    assert!(found.next().is_none());
+    assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+    assert_ne!(fake.config(COMMAND) & MEMORY_SPACE, 0);
+    assert_eq!(fake.config(0x10), MEMORY as u32 | 0b1100);
+    assert_eq!(fake.config(0x14), (MEMORY >> 32) as u32);
+}
+
+#[test]
+fn registers_are_the_functions_own_and_taken_once() {
+    let fake = Fake::new(&[]);
+    let mut function = fake.claim();
+    // SAFETY: This fake exposes plain storage and is never handed off.
+    let mut last = unsafe { function.registers::<Word>(0, MEMORY_LEN - 4) }.unwrap();
+    field!(last, value).write(7);
+    assert_eq!(fake.word(MEMORY_LEN as usize / 4 - 1), 7);
+
+    // Taken, past the end, overflowing, misaligned, the upper half of BAR 0,
+    // and no BAR at all.
+    for (bar, offset) in [
+        (0, MEMORY_LEN - 4),
+        (0, MEMORY_LEN),
+        (0, u64::MAX),
+        (0, 2),
+        (1, 0),
+        (2, 0),
+        (6, 0),
+    ] {
+        assert!(
+            // SAFETY: No returned handle is accessed or retained.
+            unsafe { function.registers::<Word>(bar, offset) }.is_err(),
+            "BAR {bar}, offset {offset:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_looping_capability_list_ends() {
+    let fake = Fake::new(&[(0x34, 0x40), (0x40, 0x4005)]);
+    assert!(fake.claim().capabilities().count() < 256);
+}
+
+#[test]
+fn only_the_first_msix_entry_is_unmasked() {
+    // Three entries, at the start of BAR 0.
+    let fake = Fake::new(&[(0x34, 0x40), (0x40, (2 << 16) | 0x11), (0x44, 0)]);
+    let mut function = fake.claim();
+    let _interrupt = function.interrupt().unwrap();
+    let entry = [0, 1, 2, 3].map(|index| fake.word(index));
+    assert_eq!(entry, [0xFEE0_1000, 1, MESSAGE.data, 0]);
+    assert_eq!([fake.word(7), fake.word(11)], [1, 1]);
+    assert_eq!(fake.config(0x40) >> 30, 0b10, "enabled, and not all masked");
+    // The device has no use for the table, and a driver could redirect it.
+    // SAFETY: Only test for rejection, without accessing the table.
+    assert!(unsafe { function.registers::<Word>(0, 0) }.is_err());
+}
+
+#[test]
+fn a_virtio_capability_must_hold_its_registers() {
+    let reset = |capability: u32, len: u32| {
+        let fake = Fake::new(&[(0x34, 0x40), (0x40, capability), (0x4C, len)]);
+        let reset = pin!(virtio::Reset::new(fake.claim(), &Now));
+        match reset.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.map(drop),
+            Poll::Pending => unreachable!("nothing waits"),
+        }
+    };
+    // The common registers' capability, with its own length in its third
+    // byte. They're 56 bytes long.
+    assert!(reset(0x0110_0009, 56).is_ok());
+    assert!(matches!(
+        reset(0x010F_0009, 56),
+        Err(virtio::Error::Capability)
+    ));
+    assert!(matches!(
+        reset(0x0110_0009, 55),
+        Err(virtio::Error::Capability)
+    ));
+}
+
+/// One descriptor, with unusable alternatives before both usable capabilities.
+fn rng() -> &'static Fake {
+    let fake = Fake::new(&[
+        (0x34, 0x40),
+        (0x40, 0x0110_5009),
+        (0x44, 1),
+        (0x4C, 56),
+        (0x50, 0x0110_6009),
+        (0x5C, 56),
+        (0x60, 0x0214_7409),
+        (0x68, 0x100),
+        (0x6C, 2),
+        (0x70, 4),
+        (0x74, 0x0214_8809),
+        (0x7C, 0x100),
+        (0x80, 8),
+        (0x84, 4),
+        (0x88, 0x9811),
+        (0x8C, 0x200),
+        (0x98, 0x0001_0005),
+    ]);
+    fake.memory[1].store(1, Ordering::Relaxed); // VERSION_1
+    fake.memory[4].store(0xFFFF, Ordering::Relaxed); // no config vector yet
+    fake.memory[6].store(1, Ordering::Relaxed); // queue size
+    fake.memory[7].store(1 << 16, Ordering::Relaxed); // notify index
+    fake.memory[0x104 / 4].store(1, Ordering::Relaxed);
+    fake
+}
+
+#[test]
+fn a_timer_cannot_certify_reset() {
+    struct Early(&'static Fake);
+    impl Timer for Early {
+        async fn within(&self, _: u64, _: impl Fn() -> bool) -> bool {
+            self.0.memory[5].store(4, Ordering::Relaxed);
+            true
+        }
+    }
+    let fake = rng();
+    let timer = Early(fake);
+    let reset = pin!(virtio::Reset::new(fake.claim(), &timer));
+    assert!(matches!(
+        reset.poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(virtio::Error::ResetTimeout))
+    ));
+    assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+}
+
+#[test]
+fn transport_rejects_unrelated_and_legacy_ids_before_reset() {
+    // All have plausible virtio capabilities. Call the transport directly
+    // so the RNG driver's stricter device check cannot mask a failure.
+    for id in [0x1044_1234, 0x1005_1AF4, 0x103F_1AF4, 0x1080_1AF4] {
+        let fake = rng();
+        fake.config.lock().unwrap()[0] = id;
+        fake.memory[5].store(0x55, Ordering::Relaxed);
+        let reset = pin!(virtio::Reset::new(fake.claim(), &Now));
+        assert!(matches!(
+            reset.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(virtio::Error::UnsupportedDevice))
+        ));
+        assert_eq!(fake.word(5), 0x55, "status changed for {id:#x}");
+        assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+    }
+}
+
+#[test]
+fn wrong_device_is_rejected_before_setup() {
+    let fake = rng();
+    fake.config.lock().unwrap()[0] = 0x1042_1AF4;
+    let run = pin!(driver_virtio_rng::serve(fake.claim(), &Now, async |_| ()));
+    assert!(matches!(
+        run.poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(driver_virtio_rng::Error::WrongDevice))
+    ));
+    assert_eq!(fake.word(4), 0xFFFF);
+}
+
+impl Fake {
+    fn address(&self, i: usize) -> usize {
+        (u64::from(self.word(i)) | (u64::from(self.word(i + 1)) << 32)) as usize
+    }
+
+    fn interrupt_driver(&self) {
+        // SAFETY: The test runs outside an interrupt handler.
+        self.signal
+            .raise(&unsafe { kernel_interrupts::TaskContext::new() });
+    }
+}
+
+#[test]
+fn config_interrupt_ends_pending_request_and_stops_dma() {
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |entropy| { entropy.random::<1>().await }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(fake.word(4) & 0xFFFF, 0);
+    assert_eq!(fake.config(0x98) & (1 << 16), 0);
+    assert_ne!(fake.config(COMMAND) & BUS_MASTER, 0);
+    assert_eq!(fake.word(0x104 / 4), 0);
+    fake.memory[5].fetch_or(1 << 6, Ordering::Relaxed);
+    fake.interrupt_driver();
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Err(driver_virtio_rng::Error::Broken(
+            virtqueue::Broken::NeedsReset
+        )))
+    ));
+    assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+    assert_eq!(fake.word(5), 0);
+}
+
+#[test]
+fn one_slot_reuses_the_buffer_and_truncates_the_last_completion() {
+    use std::ptr::with_exposed_provenance_mut as at;
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |entropy| {
+            assert_eq!(entropy.capacity(), 1);
+            assert_eq!(entropy.random::<0>().await.unwrap(), []);
+            entropy.random::<3>().await
+        }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    let address = |i| fake.address(i);
+    let desc = address(8);
+    let used = address(12);
+    let mut first = None;
+    for (index, bytes) in [b"a".as_slice(), b"b", b"cde"].into_iter().enumerate() {
+        // SAFETY: A pending request owns the only descriptor and its three
+        // bytes. Return it via the sole used entry before polling the driver.
+        unsafe {
+            let buffer = at::<usize>(desc).read();
+            assert_eq!(*first.get_or_insert(buffer), buffer);
+            assert_eq!(at::<u32>(desc + 8).read(), 3);
+            at::<u8>(buffer).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            at::<u32>(used + 4).write(0);
+            at::<u32>(used + 8).write(bytes.len() as u32);
+            std::sync::atomic::AtomicU16::from_ptr(at(used + 2))
+                .store(index as u16 + 1, Ordering::Release);
+        }
+        fake.interrupt_driver();
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        if index < 2 {
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok(Ok([b'a', b'b', b'c'])))
+    ));
+}
+
+#[test]
+fn unconfirmed_reset_retains_the_rings_even_when_bus_mastering_stops() {
+    let fake = rng();
+    let reset = pin!(virtio::Reset::new(fake.claim(), &Now));
+    let Poll::Ready(Ok(reset)) = reset.poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("fake reset failed");
+    };
+    let (prepared, _interrupt) = reset.negotiate().unwrap().queue(8).unwrap();
+    let running = prepared.start();
+    let desc = fake.address(8);
+    fake.reset_pending.store(true, Ordering::Relaxed);
+    drop(running);
+    assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+    // SAFETY: With reset still pending the transport must retain the rings.
+    // Miri detects a premature free here.
+    assert_eq!(
+        unsafe { std::ptr::with_exposed_provenance::<u64>(desc).read() },
+        0
+    );
+}

@@ -6,6 +6,8 @@
 //! directly, so a new architecture must provide exactly these items:
 //!
 //! - `Console`: the serial port type the kernel log writes to.
+//! - `EmergencyConsole`: writes to the same port without the log's lock, for
+//!   a panic while it's held.
 //! - `Clock`: proof that the kernel's clock is running, so `timer::tick`
 //!   is being called. Only the boot sequence can make one.
 //! - `CpuId`: a processor's logical index, the bootstrap processor being
@@ -16,6 +18,9 @@
 //!   processor's interrupt masking, which `sync::IrqMutex` saves and
 //!   restores.
 //! - `wait_for_interrupt`: the executor's idle loop.
+//!
+//! The boot sequence must also implement `kernel_devices::Platform`, and pass
+//! `kernel_main` the `PciRoot` made from it.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]
@@ -24,4 +29,7 @@ mod imp;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
-pub use imp::{Clock, Console, CpuId, WakeTarget, disable_interrupts, wait_for_interrupt, wake};
+pub use imp::{
+    Clock, Console, CpuId, EmergencyConsole, WakeTarget, disable_interrupts, wait_for_interrupt,
+    wake,
+};

@@ -10,11 +10,13 @@ use crate::{executor::Executor, kernel_main, log, logln, timer, work};
 
 mod boot;
 mod cpu;
+mod emergency;
 mod exception;
 mod gdt;
 mod int;
 mod mem;
 mod panic;
+mod pci;
 mod qemu;
 mod smp;
 mod stack;
@@ -22,6 +24,7 @@ mod trampoline;
 
 pub use boot::Clock;
 pub use cpu::CpuId;
+pub use emergency::EmergencyConsole;
 pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::{disable_interrupts, wait_for_interrupt};
 
@@ -39,7 +42,7 @@ fn main() -> Status {
 
 /// Where the bootstrap processor goes once it has left the firmware.
 fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::PrepareError>) -> ! {
-    let mut clock = heap.init_cpu().start_clock();
+    let (mut clock, pci) = heap.init_cpu().start_clock();
     let local = clock.local();
     // SAFETY: The bootstrap processor has left firmware startup and is
     // running in normal kernel task context.
@@ -53,7 +56,7 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
         &task_context,
         timer::serve(&mut clock, async |timer| {
             startup?.start(local, timer, ap_main).await?;
-            kernel_main(timer).await?;
+            kernel_main(timer, pci).await?;
             Ok::<_, KernelError>(())
         }),
     ))

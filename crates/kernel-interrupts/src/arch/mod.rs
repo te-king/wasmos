@@ -8,16 +8,7 @@ mod imp;
 #[path = "aarch64.rs"]
 mod imp;
 
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
-#[path = "riscv.rs"]
-mod imp;
-
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "riscv32"
-)))]
-compile_error!("kernel-interrupts only supports x86_64, aarch64, and riscv32/riscv64");
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("kernel-interrupts only supports x86_64 and aarch64");
 
 pub use imp::{disable_interrupts, enable_interrupts, interrupts_enabled, wait_for_interrupt};

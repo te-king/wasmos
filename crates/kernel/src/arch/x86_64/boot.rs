@@ -6,7 +6,7 @@
 //! ```text
 //! BootServices --exit(f)--> Heap<Bsp>, passed to f on a kernel stack
 //! Heap<R> --init_cpu()--> Interrupts<R>
-//! Interrupts<Bsp> --start_clock()--> Clock
+//! Interrupts<Bsp> --start_clock()--> Clock, and the PciRoot
 //! ```
 //!
 //! Code that needs a stage asks for its token. For example, `smp::discover`
@@ -17,15 +17,25 @@
 //! only started once it has a clock, so they begin at `Heap`, made by the
 //! trampoline with their id, and have no way to reach `Clock`.
 
+use alloc::boxed::Box;
+
+use kernel_devices::pci::PciRoot;
 use uart_16550::{Config, Uart16550Tty};
 use uefi::mem::memory_map::MemoryType;
 use x86_64::instructions::interrupts;
 
 use super::{
     cpu::{self, CpuId, Local},
-    gdt, int, mem, stack,
+    gdt,
+    int::{self, WakeTarget},
+    mem,
+    pci::Pci,
+    stack,
 };
 use crate::{log, logln};
+
+/// The standard serial port, which the kernel log writes to.
+pub const COM1: u16 = 0x3F8;
 
 /// Boot services are available.
 pub struct BootServices(());
@@ -99,8 +109,9 @@ impl BootServices {
         // SAFETY: With boot services gone, nothing else drives the PICs.
         unsafe { int::disable_legacy_pic() };
 
-        // SAFETY: COM1 is the standard serial port, and nothing else drives it.
-        let serial = unsafe { Uart16550Tty::new_port(0x03f8, Config::default()) }.unwrap();
+        // SAFETY: COM1 is the standard serial port, and nothing else drives it,
+        // short of an emergency.
+        let serial = unsafe { Uart16550Tty::new_port(COM1, Config::default()) }.unwrap();
         log::install(serial);
 
         // SAFETY: The memory map was just returned by exiting boot services,
@@ -161,11 +172,20 @@ impl Interrupts<Bsp> {
     /// Starts this processor's local APIC timer as the kernel's clock. Every
     /// timer interrupt counts as a tick, so only the bootstrap processor
     /// runs its timer.
-    pub fn start_clock(self) -> Clock {
+    ///
+    /// Since this happens once, it also gives out the only [`PciRoot`],
+    /// whose devices interrupt this processor.
+    pub fn start_clock(self) -> (Clock, PciRoot) {
         // SAFETY: Interrupts are set up on this processor, so the timer
         // handler has its interrupt table entry and per-CPU block.
         unsafe { int::start_timer(self.1) };
-        Clock(self.1)
+        let pci = Box::leak(Box::new(Pci {
+            target: WakeTarget::current(self.1),
+        }));
+        // SAFETY: Consuming the token means this runs once. The firmware has
+        // placed the devices, and left them alone since `exit`.
+        let root = unsafe { PciRoot::new(pci) };
+        (Clock(self.1), root)
     }
 }
 

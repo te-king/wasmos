@@ -1,0 +1,442 @@
+//! PCI devices: finding them, claiming them, and what a claimed one gives
+//! its driver.
+//!
+//! Each step hands over something that can't be had otherwise. The one
+//! [`PciRoot`] finds each device once, claiming one consumes it, and a
+//! claimed [`Function`] hands out each of its registers once. A function
+//! can't access memory until its driver has answered for the addresses it
+//! was given.
+
+use alloc::vec::Vec;
+use core::{array, fmt, iter, ops::Range, ptr::NonNull};
+
+use kernel_interrupts::IrqSignal;
+use safe_mmio::{UniqueMmioPointer, field, fields::ReadPureWrite};
+use thiserror::Error;
+
+use crate::{Dma, Platform};
+
+/// The right to look for PCI devices. There's only one per platform, so each
+/// device is only found once.
+pub struct PciRoot(&'static dyn Platform);
+
+impl PciRoot {
+    /// # Safety
+    /// Must be called at most once for the platform's devices, and nothing
+    /// else may drive them or move them in memory. The firmware's BARs are
+    /// trusted: each must cover that device's registers and nothing else.
+    pub unsafe fn new(platform: &'static dyn Platform) -> Self {
+        PciRoot(platform)
+    }
+}
+
+// Offsets of configuration registers.
+const ID: u8 = 0x00;
+const COMMAND: u8 = 0x04;
+const HEADER: u8 = 0x0C;
+const FIRST_BAR: u8 = 0x10;
+const CAPABILITIES: u8 = 0x34;
+
+// Bits of `COMMAND`, whose upper half is the status.
+const MEMORY_SPACE: u32 = 1 << 1;
+const BUS_MASTER: u32 = 1 << 2;
+const NO_LEGACY_INTERRUPT: u32 = 1 << 10;
+const HAS_CAPABILITIES: u32 = 1 << 20;
+
+// Fields of `HEADER`.
+const HEADER_TYPE: u32 = 0x7F << 16;
+const MULTIPLE_FUNCTIONS: u32 = 1 << 23;
+
+// The lowest bits of a BAR. Without `BAR_PREFETCH`, they're `BAR_32` or
+// `BAR_64` for memory; anything else is I/O ports, or reserved.
+const BAR_FLAGS: u32 = 0xF;
+const BAR_PREFETCH: u32 = 0b1000;
+const BAR_32: u32 = 0b000;
+const BAR_64: u32 = 0b100;
+
+const MSI: u8 = 0x05;
+const MSI_ENABLE: u32 = 1 << 16;
+
+/// The MSI-X capability.
+const MSIX: u8 = 0x11;
+// Bits of its first register.
+const MSIX_ENABLE: u32 = 1 << 31;
+const MSIX_MASK_ALL: u32 = 1 << 30;
+
+/// Capabilities come after the 64-byte header and are at least 4 bytes each,
+/// so a longer list must be a loop.
+const MAX_CAPABILITIES: usize = (256 - 64) / 4;
+
+/// Why a device can't be used.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("the registers at {offset:#x} in BAR {bar} are missing, misaligned or already taken")]
+    Registers { bar: u8, offset: u64 },
+    #[error("no MSI-X support")]
+    NoMsix,
+    #[error("no interrupt vector left")]
+    NoVector,
+}
+
+/// Where a function is.
+#[derive(Clone, Copy, Debug)]
+pub struct Address {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02x}:{:02x}.{}", self.bus, self.device, self.function)
+    }
+}
+
+/// What a device writes to memory, and where, to raise an interrupt.
+#[derive(Clone, Copy, Debug)]
+pub struct Message {
+    pub address: u64,
+    pub data: u32,
+}
+
+/// A function that no driver has claimed.
+pub struct Found {
+    address: Address,
+    platform: &'static dyn Platform,
+    vendor: u16,
+    device: u16,
+}
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (address, vendor, device) = (self.address, self.vendor, self.device);
+        write!(f, "{address} {vendor:04x}:{device:04x}")
+    }
+}
+
+/// Finds every function on every bus.
+pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
+    let PciRoot(platform) = root;
+    (0..=u8::MAX)
+        .flat_map(|bus| (0..32).map(move |device| (bus, device)))
+        .flat_map(move |(bus, device)| {
+            let at = move |function| Address {
+                bus,
+                device,
+                function,
+            };
+            // Every device has a function 0.
+            let functions = if platform.config_read(at(0), ID) == u32::MAX {
+                0
+            } else if platform.config_read(at(0), HEADER) & MULTIPLE_FUNCTIONS != 0 {
+                8
+            } else {
+                1
+            };
+            (0..functions).map(at)
+        })
+        .filter_map(move |address| {
+            let id = platform.config_read(address, ID);
+            (id != u32::MAX).then_some(Found {
+                address,
+                platform,
+                vendor: id as u16,
+                device: (id >> 16) as u16,
+            })
+        })
+}
+
+impl Found {
+    /// The vendor's and device's numbers.
+    pub fn id(&self) -> (u16, u16) {
+        (self.vendor, self.device)
+    }
+
+    /// Claims the function for a driver. Whatever the firmware had it doing,
+    /// it can't access memory from here on, nor raise legacy interrupts.
+    pub fn claim(self) -> Function {
+        let mut function = Function {
+            address: self.address,
+            platform: self.platform,
+            bars: [const { None }; 6],
+            taken: Vec::new(),
+        };
+        // Finding out the BARs' sizes changes them for a moment, so the
+        // function can't be in memory meanwhile.
+        function.change_command(|command| {
+            (command & !(BUS_MASTER | MEMORY_SPACE)) | NO_LEGACY_INTERRUPT
+        });
+        // Bridges have other registers in most BARs' places.
+        if function.config(HEADER) & HEADER_TYPE == 0 {
+            // The upper half of a 64-bit BAR takes the next one's place, and
+            // could pass for a BAR over the kernel's own memory.
+            let mut is_upper_half = false;
+            function.bars = array::from_fn(|index| {
+                let at = FIRST_BAR + index as u8 * 4;
+                let is_bar = !is_upper_half;
+                is_upper_half = is_bar && function.config(at) & BAR_FLAGS & !BAR_PREFETCH == BAR_64;
+                is_bar.then(|| function.probe_bar(index as u8)).flatten()
+            });
+        }
+        function.change_command(|command| command | MEMORY_SPACE);
+        function
+    }
+}
+
+/// A function that belongs to a driver.
+pub struct Function {
+    address: Address,
+    platform: &'static dyn Platform,
+    /// The memory each BAR covers.
+    bars: [Option<Range<u64>>; 6],
+    /// The registers handed out.
+    taken: Vec<Range<u64>>,
+}
+
+/// An entry of the MSI-X table.
+#[repr(C)]
+struct MsixEntry {
+    address: [ReadPureWrite<u32>; 2],
+    data: ReadPureWrite<u32>,
+    /// Bit 0 masks the entry.
+    control: ReadPureWrite<u32>,
+}
+
+impl Function {
+    /// The claimed function's vendor and device numbers.
+    pub fn id(&self) -> (u16, u16) {
+        let id = self.config(ID);
+        (id as u16, (id >> 16) as u16)
+    }
+
+    /// Reads the 32-bit configuration register at `offset`.
+    pub fn config(&self, offset: u8) -> u32 {
+        self.platform.config_read(self.address, offset)
+    }
+
+    /// The function's capabilities: each one's id and offset.
+    pub fn capabilities(&self) -> impl Iterator<Item = (u8, u8)> {
+        // A pointer's two lowest bits are reserved.
+        let offset = |pointer: u32| Some(pointer as u8 & !3).filter(|&offset| offset >= 0x40);
+        let first = (self.config(COMMAND) & HAS_CAPABILITIES != 0)
+            .then(|| offset(self.config(CAPABILITIES)))
+            .flatten();
+        iter::successors(first, move |&at| offset(self.config(at) >> 8))
+            .take(MAX_CAPABILITIES)
+            .map(|at| (self.config(at) as u8, at))
+    }
+
+    /// Takes the registers laid out as `T` at `offset` in BAR `bar`. They
+    /// can only be taken once by physical range. Different ranges can
+    /// still control the same device state.
+    ///
+    /// # Safety
+    /// The caller must ensure that accesses have the intended register
+    /// semantics and cannot redirect DMA or interrupts to unrelated memory.
+    /// Keep exclusive control of any aliases, including alternative PCI
+    /// capabilities. Do not retain a handle that can interfere with a
+    /// subsequent driver when handing off the function.
+    ///
+    /// ```compile_fail,E0133
+    /// use kernel_devices::pci::{Function, Registers};
+    /// fn raw<T: Registers>(function: &mut Function) {
+    ///     let _ = function.registers::<T>(0, 0);
+    /// }
+    /// ```
+    pub unsafe fn registers<T: Registers>(
+        &mut self,
+        bar: u8,
+        offset: u64,
+    ) -> Result<UniqueMmioPointer<'static, T>, Error> {
+        let (range, registers) = self
+            .find_registers(bar, offset)
+            .ok_or(Error::Registers { bar, offset })?;
+        self.taken.push(range);
+        // SAFETY: `find_registers` checked that they're mapped, aligned and
+        // in this function's memory, which nothing moves. `Found` is unique
+        // and `taken` rules out overlaps, so nothing else accesses them.
+        // Being `Registers`, `T` is valid whatever they hold.
+        Ok(unsafe { UniqueMmioPointer::new(registers) })
+    }
+
+    fn find_registers<T>(&self, bar: u8, offset: u64) -> Option<(Range<u64>, NonNull<T>)> {
+        let memory = self.bars.get(usize::from(bar))?.as_ref()?;
+        let start = memory.start.checked_add(offset)?;
+        let end = start.checked_add(size_of::<T>() as u64)?;
+        let free = self
+            .taken
+            .iter()
+            .all(|taken| end <= taken.start || taken.end <= start);
+        (end <= memory.end && free)
+            .then(|| self.platform.map(start..end))
+            .flatten()
+            .map(NonNull::cast::<T>)
+            .filter(|registers| registers.is_aligned())
+            .map(|registers| (start..end, registers))
+    }
+
+    /// The memory that BAR `index` covers, or `None` if it's not a memory
+    /// BAR, or has no address. Only for `claim`, with the function out of
+    /// memory.
+    fn probe_bar(&self, index: u8) -> Option<Range<u64>> {
+        let at = FIRST_BAR + index * 4;
+        let low = self.config(at);
+        let has_high = match low & BAR_FLAGS & !BAR_PREFETCH {
+            BAR_32 => false,
+            BAR_64 if index < 5 => true,
+            _ => return None,
+        };
+        let high = if has_high { self.config(at + 4) } else { 0 };
+
+        // Written with ones, a BAR reads back zeros in the bits below its
+        // size, apart from its flags.
+        let probe = |at, value| {
+            // SAFETY: The function isn't in memory until `claim` is done.
+            unsafe { self.platform.config_write(self.address, at, u32::MAX) };
+            let mask = self.config(at);
+            // SAFETY: As above, and this is the value it had.
+            unsafe { self.platform.config_write(self.address, at, value) };
+            mask
+        };
+        let low_mask = probe(at, low);
+        let high_mask = if has_high {
+            probe(at + 4, high)
+        } else {
+            u32::MAX
+        };
+
+        let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low & !BAR_FLAGS);
+        let start = join(high, low);
+        let size = (!join(high_mask, low_mask)).wrapping_add(1);
+        (start != 0)
+            .then(|| start.checked_add(size))
+            .flatten()
+            .map(|end| start..end)
+    }
+
+    /// Gives the function an interrupt: entry 0 of its MSI-X table, the
+    /// others being masked.
+    pub fn interrupt(&mut self) -> Result<Interrupt, Error> {
+        let (_, capability) = self
+            .capabilities()
+            // It's 12 bytes long.
+            .find(|&(id, at)| id == MSIX && at <= 0xFF - 11)
+            .ok_or(Error::NoMsix)?;
+        let control = self.config(capability);
+        // The table's offset, with its BAR in the lowest three bits.
+        let table = self.config(capability + 4);
+        let last = (control >> 16) & 0x7FF;
+        let mut entries = (0..=last)
+            // SAFETY: The MSI-X capability identifies the table. We only
+            // program the platform's interrupt and keep all handles local.
+            .map(|entry| unsafe {
+                self.registers::<MsixEntry>(
+                    (table & 7) as u8,
+                    u64::from(table & !7) + u64::from(entry) * size_of::<MsixEntry>() as u64,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (message, signal) = self.platform.interrupt().ok_or(Error::NoVector)?;
+
+        // Firmware may have left either mode enabled. Disable MSI first,
+        // then mask the whole table while changing message addresses.
+        if let Some((_, at)) = self.capabilities().find(|&(id, _)| id == MSI) {
+            let disabled = self.config(at) & !MSI_ENABLE;
+            // SAFETY: Only clears MSI Enable.
+            unsafe { self.platform.config_write(self.address, at, disabled) };
+        }
+        // SAFETY: Masking prevents delivery while we update the table.
+        unsafe {
+            self.platform
+                .config_write(self.address, capability, control | MSIX_MASK_ALL)
+        };
+        for entry in &mut entries {
+            field!(*entry, control).write(1);
+        }
+        let mut entry = entries[0].reborrow();
+        write_address(field!(entry, address), message.address);
+        field!(entry, data).write(message.data);
+        field!(entry, control).write(0);
+        let control = (control & !MSIX_MASK_ALL) | MSIX_ENABLE;
+        // SAFETY: This only turns on MSI-X. The one entry that isn't masked
+        // holds an interrupt's message, not the address of any memory.
+        unsafe {
+            self.platform
+                .config_write(self.address, capability, control)
+        };
+        Ok(Interrupt(signal))
+    }
+
+    /// Allocates memory that the function can reach.
+    pub fn dma(&self) -> Dma {
+        self.platform.dma()
+    }
+
+    /// Lets the function access memory, which it also needs to raise
+    /// interrupts.
+    ///
+    /// # Safety
+    /// Until [`Function::stop_dma`] returns true, every address the function
+    /// has been given, or will be, must be of memory it may access.
+    pub unsafe fn start_dma(&mut self) {
+        self.change_command(|command| command | BUS_MASTER);
+    }
+
+    /// Stops the function accessing memory, and returns whether it has.
+    pub fn stop_dma(&mut self) -> bool {
+        self.change_command(|command| command & !BUS_MASTER);
+        // On PCI, the answer to a read can't overtake what the function
+        // wrote before it, so once this returns, those writes have landed.
+        self.config(COMMAND) & BUS_MASTER == 0
+    }
+
+    /// Changes the command register. Private, since it can start DMA.
+    fn change_command(&mut self, change: impl FnOnce(u32) -> u32) {
+        // Writing zeros to the status, the upper half, leaves it alone.
+        let command = change(self.config(COMMAND)) & 0xFFFF;
+        // SAFETY: This doesn't move the function in memory, and only
+        // `start_dma`, whose caller has answered for it, turns on DMA.
+        unsafe { self.platform.config_write(self.address, COMMAND, command) };
+    }
+}
+
+/// Register layouts.
+///
+/// # Safety
+/// Every value of the registers must be a valid one of the type.
+pub unsafe trait Registers {}
+
+// SAFETY: It's all integers.
+unsafe impl Registers for MsixEntry {}
+
+/// Writes a 64-bit address to a pair of 32-bit registers, the lower half
+/// first. Not every device takes it in one access.
+pub fn write_address(registers: UniqueMmioPointer<'_, [ReadPureWrite<u32>; 2]>, address: u64) {
+    let [mut low, mut high] = registers.split();
+    low.write(address as u32);
+    high.write((address >> 32) as u32);
+}
+
+/// A function's interrupt.
+pub struct Interrupt(&'static IrqSignal);
+
+impl Interrupt {
+    /// Runs `service` now, and again after every interrupt, until it fails.
+    ///
+    /// An interrupt that comes while `service` runs makes it run again, so
+    /// whatever the interrupt was about can't be missed.
+    pub async fn serve<E>(&mut self, mut service: impl FnMut() -> Result<(), E>) -> E {
+        loop {
+            if let Err(error) = service() {
+                return error;
+            }
+            self.0.wait().await;
+        }
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        self.0.clear_waker();
+    }
+}

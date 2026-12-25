@@ -3,6 +3,11 @@ name = "kernel"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["virtio-rng"]
+# Device drivers.
+virtio-rng = ["dep:driver-virtio-rng"]
+
 [dependencies]
 # validate: check guest modules before running them.
 # auto-dispatch: fall back to loop dispatch in unoptimised builds, where
@@ -14,12 +19,15 @@ wasmi = { version = "2.0.0", default-features = false, features = [
 uefi = "0.41.0"
 talc = "5.1.1"
 spin = "0.12.3"
-lock_api = "0.4.14"
 thiserror = { version = "2.0.21", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
+kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
 wasmos-abi = { path = "../abi" }
 uart_16550 = "0.8.1"
+
+# device drivers
+driver-virtio-rng = { path = "../driver-virtio-rng", optional = true }
 
 # os applications
 wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknown" }

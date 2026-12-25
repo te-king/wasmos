@@ -6,84 +6,78 @@
 //! on, and their handlers just wait their turn.
 
 use core::{
+    cell::UnsafeCell,
     hint,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use lock_api::{GuardNoSend, RawMutex};
-
-use crate::arch;
+use crate::critical::without_interrupts;
 
 /// A spin lock that disables this processor's interrupts while it's held,
 /// and restores them once it's released.
 ///
-/// Guards restore the interrupt state from when they locked, so they must
-/// be released in the reverse order they were taken, as scoped guards are.
-pub type IrqMutex<T> = lock_api::Mutex<RawIrqMutex, T>;
-
-/// The lock behind [`IrqMutex`].
-pub struct RawIrqMutex {
+/// The data is only reachable inside a closure, rather than through a guard.
+/// A guard could be dropped after one taken later, or inside a critical
+/// section that began after it, and would turn interrupts back on under
+/// either. Closures can only end in the reverse order they began.
+#[derive(Default)]
+pub struct IrqMutex<T> {
     locked: AtomicBool,
-    /// Whether the holder's interrupts were enabled when it locked. Only
-    /// the holder touches it.
-    enable_on_unlock: AtomicBool,
+    value: UnsafeCell<T>,
 }
 
-impl RawIrqMutex {
+// SAFETY: `locked` lets one processor at a time reach the value, so sharing
+// the lock only ever moves access to it between processors.
+unsafe impl<T: Send> Sync for IrqMutex<T> {}
+
+impl<T> IrqMutex<T> {
+    /// Creates an unlocked mutex holding `value`.
+    pub const fn new(value: T) -> Self {
+        IrqMutex {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Runs `f` with the value, once no one else has it.
+    ///
+    /// `f` must not lock the same mutex again: it would wait for itself
+    /// forever.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        without_interrupts(|_| {
+            while !self.acquire() {
+                hint::spin_loop();
+            }
+            let _unlock = Unlock(&self.locked);
+            // SAFETY: `acquire` succeeded, so nothing else has the value
+            // until `_unlock` is dropped, after `f` has returned.
+            f(unsafe { &mut *self.value.get() })
+        })
+    }
+
+    /// Runs `f` with the value, or returns `None` if something has it.
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        without_interrupts(|_| {
+            self.acquire().then(|| {
+                let _unlock = Unlock(&self.locked);
+                // SAFETY: As in `with`.
+                f(unsafe { &mut *self.value.get() })
+            })
+        })
+    }
+
     fn acquire(&self) -> bool {
         self.locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
     }
 }
 
-// SAFETY: `locked` is only set by a successful compare-exchange, so one
-// holder at a time has the data, and its Acquire and the Release in
-// `unlock` order the holders' accesses.
-unsafe impl RawMutex for RawIrqMutex {
-    // How a lock starts out: each use is a fresh copy, never shared.
-    #[allow(clippy::declare_interior_mutable_const)]
-    const INIT: Self = RawIrqMutex {
-        locked: AtomicBool::new(false),
-        enable_on_unlock: AtomicBool::new(false),
-    };
+/// Releases a mutex when dropped.
+struct Unlock<'a>(&'a AtomicBool);
 
-    // A guard holds off interrupts on the processor that took it, so it has
-    // to be released there.
-    type GuardMarker = GuardNoSend;
-
-    fn lock(&self) {
-        let enabled = arch::interrupts_enabled();
-        arch::disable_interrupts();
-        while !self.acquire() {
-            hint::spin_loop();
-        }
-        self.enable_on_unlock.store(enabled, Ordering::Relaxed);
-    }
-
-    fn try_lock(&self) -> bool {
-        let enabled = arch::interrupts_enabled();
-        arch::disable_interrupts();
-        let locked = self.acquire();
-        if locked {
-            self.enable_on_unlock.store(enabled, Ordering::Relaxed);
-        } else if enabled {
-            // SAFETY: No lock was acquired and the saved state was enabled.
-            unsafe { arch::enable_interrupts() };
-        }
-        locked
-    }
-
-    unsafe fn unlock(&self) {
-        let enable = self.enable_on_unlock.load(Ordering::Relaxed);
-        self.locked.store(false, Ordering::Release);
-        if enable {
-            // SAFETY: The guard released the lock and restores its saved state.
-            unsafe { arch::enable_interrupts() };
-        }
-    }
-
-    fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Relaxed)
+impl Drop for Unlock<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }

@@ -8,12 +8,14 @@ use alloc::vec::Vec;
 
 use futures_util::{
     StreamExt,
-    future::{OptionFuture, join3},
+    future::{OptionFuture, join4},
     stream,
 };
+use kernel_devices::pci::PciRoot;
 use thiserror::Error;
 
 mod arch;
+mod drivers;
 mod executor;
 mod guest;
 mod host;
@@ -36,14 +38,23 @@ pub enum Error {
     /// A guest failed, trapping or failing to load.
     #[error("cpu {cpu}: guest: {error}")]
     Guest { cpu: CpuId, error: wasmi::Error },
+    #[error(transparent)]
+    Driver(#[from] drivers::Error),
 }
 
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
-pub async fn kernel_main(timer: &'static Timer) -> Result<(), Error> {
+pub async fn kernel_main(timer: &'static Timer, pci: PciRoot) -> Result<(), Error> {
     // A second shell on another processor shows guests running there too.
     let there: OptionFuture<_> = work::spawn_on(SECOND_SHELL, guest::run(WSHELL, timer)).into();
-    let (here, (), there) = join3(guest::run(WSHELL, timer), tick_task(timer), there).await;
+    let (here, (), drivers, there) = join4(
+        guest::run(WSHELL, timer),
+        tick_task(timer),
+        drivers::run(timer, pci),
+        there,
+    )
+    .await;
+    drivers?;
     here.map_err(|error| Error::Guest {
         cpu: CpuId::BSP,
         error,
