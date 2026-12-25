@@ -21,6 +21,8 @@ const QUEUE_SIZE: u16 = 8;
 /// Why there are no random numbers.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("not a modern virtio entropy device")]
+    WrongDevice,
     #[error(transparent)]
     Virtio(#[from] virtio::Error),
     #[error(transparent)]
@@ -39,18 +41,21 @@ pub fn supports(found: &Found) -> bool {
 }
 
 /// Runs `work` with the entropy device `function`, serving its interrupts
-/// meanwhile, and returns what `work` returns. However this ends, the device
-/// has been stopped by then.
+/// meanwhile, and returns what `work` returns. On exit the driver attempts
+/// to stop the device, retaining DMA memory if shutdown cannot be confirmed.
 pub async fn serve<T>(
     function: Function,
     timer: &impl Timer,
     work: impl AsyncFnOnce(&Entropy) -> T,
 ) -> Result<T, Error> {
-    let (device, queue, mut interrupt) = virtio::Reset::new(function, timer)
+    if !virtio::is_claimed(&function, KIND) {
+        return Err(Error::WrongDevice);
+    }
+    let (prepared, mut interrupt) = virtio::Reset::new(function, timer)
         .await?
         .negotiate()?
         .queue(QUEUE_SIZE)?;
-    let entropy = Entropy(Running::start(device, queue));
+    let entropy = Entropy(prepared.start());
     let work = pin!(work(&entropy));
     let service = pin!(interrupt.serve(|| entropy.0.finish()));
     match select(work, service).await {
@@ -63,20 +68,32 @@ pub async fn serve<T>(
 pub struct Entropy(Running<virtio::Stopped>);
 
 impl Entropy {
+    /// The maximum number of simultaneous requests.
+    pub fn capacity(&self) -> u16 {
+        self.0.capacity()
+    }
+
     /// Returns `N` random bytes. It fails with [`Error::Full`] rather than
     /// wait if the device already has as many requests as it can take.
     pub async fn random<const N: usize>(&self) -> Result<[u8; N], Error> {
         let mut random = [0; N];
         let mut rest = &mut random[..];
-        // The device may return fewer than it's asked for.
+        if N == 0 {
+            return Ok(random);
+        }
+        // Reuse a bounded allocation across short completions. The last
+        // completion can contain more bytes than the caller still needs.
+        let mut buffer = self.0.buffer(N.min(4096))?;
         while !rest.is_empty() {
-            let filled = self.0.fill(self.0.buffer(rest.len())?)?.await;
+            let filled = self.0.fill(buffer)?.await;
             let bytes = filled.bytes();
             if bytes.is_empty() {
                 return Err(Error::Empty);
             }
-            let (now, later) = rest.split_at_mut(bytes.len());
-            now.copy_from_slice(bytes);
+            let count = bytes.len().min(rest.len());
+            let (now, later) = rest.split_at_mut(count);
+            now.copy_from_slice(&bytes[..count]);
+            buffer = filled.into_buffer();
             rest = later;
         }
         Ok(random)

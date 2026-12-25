@@ -27,8 +27,8 @@ pub async fn run(timer: &Timer, root: PciRoot) -> Result<(), Error> {
     entropy(timer, found).await
 }
 
-/// Makes two requests at once of the entropy device. It has to be there, so
-/// that a boot always tests the driver.
+/// Makes two entropy requests, concurrently when the queue permits.
+/// Require the device so that a boot always tests the driver.
 #[cfg(feature = "virtio-rng")]
 async fn entropy(timer: &Timer, found: Vec<Found>) -> Result<(), Error> {
     use driver_virtio_rng::{serve, supports};
@@ -40,7 +40,11 @@ async fn entropy(timer: &Timer, found: Vec<Found>) -> Result<(), Error> {
         .ok_or(Error::NoEntropy)?
         .claim();
     let (a, b) = serve(function, timer, async |entropy| {
-        join(entropy.random(), entropy.random()).await
+        if entropy.capacity() == 1 {
+            (entropy.random().await, entropy.random().await)
+        } else {
+            join(entropy.random(), entropy.random()).await
+        }
     })
     .await?;
     let (a, b) = (u128::from_le_bytes(a?), u128::from_le_bytes(b?));

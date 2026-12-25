@@ -1,8 +1,8 @@
 //! Virtio devices on PCI, up to the point where a queue is running.
 //!
 //! Setting one up is a chain of stages, each of which only allows what comes
-//! next: [`Reset`], then [`Negotiated`], then a [`Stopped`] device for
-//! `virtqueue::Running` to start. Only that last step gives the device any
+//! next: [`Reset`], then [`Negotiated`], then a [`Prepared`] device with
+//! its own queue to start. Only that last step gives the device any
 //! address and lets it access memory.
 
 use safe_mmio::{
@@ -10,7 +10,7 @@ use safe_mmio::{
     fields::{ReadPure, ReadPureWrite, WriteOnly},
 };
 use thiserror::Error;
-use virtqueue::{Device, DmaError, Queue, Rings};
+use virtqueue::{Device, DmaError, Queue, Rings, Running};
 
 use crate::{
     Timer,
@@ -30,13 +30,11 @@ const ACKNOWLEDGE: u8 = 1;
 const DRIVER: u8 = 2;
 const DRIVER_OK: u8 = 4;
 const FEATURES_OK: u8 = 8;
+const DEVICE_NEEDS_RESET: u8 = 1 << 6;
 
 /// The upper half of the only feature the kernel uses, `VERSION_1`, which
 /// every device offers unless it's a legacy one.
 const VERSION_1_HIGH: u32 = 1;
-
-/// Stands for no interrupt.
-const NO_VECTOR: u16 = 0xFFFF;
 
 /// How long a device may take to reset, in timer periods: about a second.
 const RESET_TIMEOUT: u64 = 100;
@@ -48,7 +46,7 @@ pub enum Error {
     Pci(#[from] pci::Error),
     #[error(transparent)]
     Dma(#[from] DmaError),
-    #[error("one of its capabilities is too short")]
+    #[error("no usable capability for these registers")]
     Capability,
     #[error("it's a legacy virtio device")]
     Legacy,
@@ -101,33 +99,51 @@ pub fn is(found: &Found, kind: u16) -> bool {
     found.id() == (VENDOR, 0x1040 + kind)
 }
 
-/// Where a capability says a set of registers is.
-struct Location {
-    bar: u8,
-    offset: u64,
-    len: u64,
-    /// Where the capability itself is.
-    capability: u8,
+/// Check the PCI identity again when accepting a claimed function.
+pub fn is_claimed(function: &Function, kind: u16) -> bool {
+    function.id() == (VENDOR, 0x1040 + kind)
 }
 
-/// Finds the capability for a set of registers, which must be at least
-/// `size` bytes long.
-fn locate(function: &Function, set: u8, size: u8) -> Result<Location, Error> {
-    let (capability, len) = function
+/// Try capabilities in device preference order. Only a successful mapping
+/// reserves registers. A later capability may use a different BAR.
+fn locate<T: Registers>(
+    function: &mut Function,
+    set: u8,
+    index: u16,
+) -> Result<UniqueMmioPointer<'static, T>, Error> {
+    let size = if set == NOTIFY { 20 } else { 16 };
+    let mut error = Error::Legacy;
+    // Detach the offsets before mutably borrowing the function to map them.
+    let candidates: alloc::vec::Vec<_> = function
         .capabilities()
         .filter(|&(id, _)| id == VENDOR_CAPABILITY)
-        .map(|(_, at)| (at, function.config(at).to_le_bytes()))
-        .find_map(|(at, [_, _, len, kind])| (kind == set).then_some((at, len)))
-        .ok_or(Error::Legacy)?;
-    if len < size || capability.checked_add(size - 1).is_none() {
-        return Err(Error::Capability);
+        .collect();
+    for (_, at) in candidates {
+        let [_, _, len, kind] = function.config(at).to_le_bytes();
+        if kind != set {
+            continue;
+        }
+        error = Error::Capability;
+        if len < size || at.checked_add(len - 1).is_none() {
+            continue;
+        }
+        let bar = function.config(at + 4) as u8;
+        let base = u64::from(function.config(at + 8));
+        let length = u64::from(function.config(at + 12));
+        let offset = if set == NOTIFY {
+            u64::from(index) * u64::from(function.config(at + 16))
+        } else {
+            0
+        };
+        if offset + size_of::<T>() as u64 > length {
+            continue;
+        }
+        match function.registers(bar, base + offset) {
+            Ok(registers) => return Ok(registers),
+            Err(e) => error = e.into(),
+        }
     }
-    Ok(Location {
-        bar: function.config(capability + 4) as u8,
-        offset: function.config(capability + 8).into(),
-        len: function.config(capability + 12).into(),
-        capability,
-    })
+    Err(error)
 }
 
 /// A device's registers, and the function they belong to.
@@ -153,14 +169,11 @@ pub struct Reset(Transport);
 impl Reset {
     /// Resets the device, whatever state it was in.
     pub async fn new(mut function: Function, timer: &impl Timer) -> Result<Self, Error> {
-        let location = locate(&function, COMMON, 16)?;
-        if location.len < size_of::<Common>() as u64 {
-            return Err(Error::Capability);
-        }
-        let common = function.registers(location.bar, location.offset)?;
+        let common = locate(&mut function, COMMON, 0)?;
         let mut device = Transport { function, common };
         field!(device.common, device_status).write(0);
-        if !timer.within(RESET_TIMEOUT, || device.status() == 0).await {
+        // A safe timer implementation cannot establish that DMA state was reset.
+        if !timer.within(RESET_TIMEOUT, || device.status() == 0).await || device.status() != 0 {
             return Err(Error::ResetTimeout);
         }
         device.add_status(ACKNOWLEDGE);
@@ -195,12 +208,17 @@ pub struct Negotiated(Transport);
 impl Negotiated {
     /// Makes a queue for the device's queue 0, with at most `max_size`
     /// descriptors, and gives it an interrupt.
-    pub fn queue(self, max_size: u16) -> Result<(Stopped, Queue, Interrupt), Error> {
+    pub fn queue(self, max_size: u16) -> Result<(Prepared, Interrupt), Error> {
         let Negotiated(mut device) = self;
         let interrupt = device.function.interrupt()?;
 
         let mut common = device.common.reborrow();
-        field!(common, config_msix_vector).write(NO_VECTOR);
+        // Share entry zero with queue completions so a failed device can
+        // wake the driver even if it never returns another buffer.
+        field!(common, config_msix_vector).write(0);
+        if field!(common, config_msix_vector).read() != 0 {
+            return Err(Error::Interrupt);
+        }
         field!(common, queue_select).write(0);
         // A device's size should be a power of two already.
         let size = field!(common, queue_size)
@@ -215,17 +233,27 @@ impl Negotiated {
         }
         let index = field!(common, queue_notify_off).read();
 
-        let location = locate(&device.function, NOTIFY, 20)?;
-        let multiplier = device.function.config(location.capability + 16);
-        let offset = u64::from(index) * u64::from(multiplier);
-        if offset + size_of::<Notify>() as u64 > location.len {
-            return Err(Error::NoQueue);
-        }
-        let notify = device
-            .function
-            .registers(location.bar, location.offset + offset)?;
+        let notify = locate(&mut device.function, NOTIFY, index)?;
         let queue = Queue::new(device.function.dma(), size)?;
-        Ok((Stopped { device, notify }, queue, interrupt))
+        Ok((
+            Prepared {
+                device: Stopped { device, notify },
+                queue,
+            },
+            interrupt,
+        ))
+    }
+}
+
+/// The only way to start this device is with the queue negotiated for it.
+pub struct Prepared {
+    device: Stopped,
+    queue: Queue,
+}
+
+impl Prepared {
+    pub fn start(self) -> Running<Stopped> {
+        Running::start(self.device, self.queue)
     }
 }
 
@@ -257,9 +285,20 @@ unsafe impl Device for Stopped {
         self.notify.write(0);
     }
 
+    fn needs_reset(&self) -> bool {
+        self.device.status() & DEVICE_NEEDS_RESET != 0
+    }
+
     fn stop(&mut self) -> bool {
-        let stopped = self.device.function.stop_dma();
+        // Drop cannot await a timer. Bound the wait, disable bus mastering
+        // even on timeout, and retain the queue unless both checks succeed.
         field!(self.device.common, device_status).write(0);
-        stopped
+        for _ in 0..1024 {
+            if self.device.status() == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.device.function.stop_dma() && self.device.status() == 0
     }
 }

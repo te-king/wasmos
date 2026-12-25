@@ -126,9 +126,9 @@ The rule is that whoever can stop a device owns all the memory it can reach. A b
 - **Finding and claiming:** `start_clock` makes the only `PciRoot` (`unsafe`, which is also where the firmware's BAR addresses are taken on trust). `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
 - **Registers:** `Function::registers` hands out each range of a BAR once, as a `safe-mmio` `UniqueMmioPointer`, after checking its bounds, alignment and mapping. Everything a device says about itself (offsets, lengths, indices) is checked before use. Registers that hold addresses stay private to the transport.
 - **DMA:** `Function::start_dma` is `unsafe`, and only `virtio::Stopped` calls it. Drivers use `virtqueue`, whose `Running` owns the rings and every buffer in flight, stops the device when dropped, and leaks the memory if the device won't stop. Buffers go in whole and come back in a `Filled`, so dropping a request is always safe: the queue keeps the buffer until the device returns it.
-- **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, `Stopped`, then `Running::start`.
+- **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, then `Prepared`. Only `Prepared::start` can pair the stopped transport with its negotiated queue.
 - **Interrupts** are MSI-X only, on vectors 48 to 63, which are never reused, so a late interrupt can't reach another driver. The handler only raises the vector's `IrqSignal`. `Interrupt::serve` runs a driver's service function first and then after every interrupt, so an event can't be missed.
-- **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `timer::serve`: it serves the interrupts while the work runs, and the device has been stopped once it returns.
+- **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `timer::serve`: it serves the interrupts while the work runs, and retains DMA memory if shutdown cannot be confirmed.
 - **Limits so far:** one queue per device, of single device-writable buffers; modern virtio devices only; no IOMMU. Shared driver traits should wait for a second driver to show what's common.
 
 ### Dependency notes
