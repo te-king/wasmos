@@ -155,33 +155,18 @@ fn is_identity_mapped(physical: &Range<u64>) -> bool {
 /// The physical address that `address` is mapped to, and the size of the
 /// page it's in.
 fn translate(address: u64) -> Option<(u64, u64)> {
-    const PRESENT: u64 = 1;
-    const LARGE: u64 = 1 << 7;
-    const FRAME: u64 = 0x000F_FFFF_FFFF_F000;
-
     VirtAddr::try_new(address).ok()?;
     let levels = if Cr4::read().contains(Cr4Flags::L5_PAGING) {
         5
     } else {
         4
     };
-    let mut table = Cr3::read_raw().0.start_address().as_u64();
-    for level in (0..levels).rev() {
-        let shift = 12 + 9 * level;
-        let index = (address >> shift) & 0x1FF;
-        // SAFETY: `table` is one of the live page tables, which the firmware
-        // identity maps and nothing changes. The processor may set their
-        // accessed and dirty bits, hence the volatile read.
-        let entry = unsafe { ((table + index * 8) as *const u64).read_volatile() };
-        if entry & PRESENT == 0 {
-            return None;
-        }
-        if level == 0 || (level <= 2 && entry & LARGE != 0) {
-            let page_size = 1 << shift;
-            let page = entry & FRAME & !(page_size - 1);
-            return Some((page | (address & (page_size - 1)), page_size));
-        }
-        table = entry & FRAME;
-    }
-    None
+    let table = Cr3::read_raw().0.start_address().as_u64();
+    paging::translate_writable(address, levels, table, |entry| {
+        // SAFETY: The firmware identity maps the live page tables. The CPU
+        // may set accessed and dirty bits, hence the volatile read.
+        unsafe { (entry as *const u64).read_volatile() }
+    })
 }
+
+mod paging;

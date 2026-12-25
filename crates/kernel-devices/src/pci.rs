@@ -54,6 +54,9 @@ const BAR_PREFETCH: u32 = 0b1000;
 const BAR_32: u32 = 0b000;
 const BAR_64: u32 = 0b100;
 
+const MSI: u8 = 0x05;
+const MSI_ENABLE: u32 = 1 << 16;
+
 /// The MSI-X capability.
 const MSIX: u8 = 0x11;
 // Bits of its first register.
@@ -200,6 +203,12 @@ struct MsixEntry {
 }
 
 impl Function {
+    /// The claimed function's vendor and device numbers.
+    pub fn id(&self) -> (u16, u16) {
+        let id = self.config(ID);
+        (id as u16, (id >> 16) as u16)
+    }
+
     /// Reads the 32-bit configuration register at `offset`.
     pub fn config(&self, offset: u8) -> u32 {
         self.platform.config_read(self.address, offset)
@@ -312,6 +321,18 @@ impl Function {
             .collect::<Result<Vec<_>, _>>()?;
         let (message, signal) = self.platform.interrupt().ok_or(Error::NoVector)?;
 
+        // Firmware may have left either mode enabled. Disable MSI first,
+        // then mask the whole table while changing message addresses.
+        if let Some((_, at)) = self.capabilities().find(|&(id, _)| id == MSI) {
+            let disabled = self.config(at) & !MSI_ENABLE;
+            // SAFETY: Only clears MSI Enable.
+            unsafe { self.platform.config_write(self.address, at, disabled) };
+        }
+        // SAFETY: Masking prevents delivery while we update the table.
+        unsafe {
+            self.platform
+                .config_write(self.address, capability, control | MSIX_MASK_ALL)
+        };
         for entry in &mut entries {
             field!(*entry, control).write(1);
         }
