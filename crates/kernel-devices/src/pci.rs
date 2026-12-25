@@ -37,10 +37,16 @@ const HEADER: u8 = 0x0C;
 const FIRST_BAR: u8 = 0x10;
 const CAPABILITIES: u8 = 0x34;
 
-// Bits of `COMMAND`, whose upper half is the status.
-const MEMORY_SPACE: u32 = 1 << 1;
-const BUS_MASTER: u32 = 1 << 2;
-const NO_LEGACY_INTERRUPT: u32 = 1 << 10;
+bitflags::bitflags! {
+    // The low half of COMMAND. Preserve all other command bits on update.
+    struct Command: u16 {
+        const MEMORY_SPACE = 1 << 1;
+        const BUS_MASTER = 1 << 2;
+        const NO_LEGACY_INTERRUPT = 1 << 10;
+    }
+}
+
+// The high half is PCI status.
 const HAS_CAPABILITIES: u32 = 1 << 20;
 
 // Fields of `HEADER`.
@@ -164,7 +170,8 @@ impl Found {
         // Finding out the BARs' sizes changes them for a moment, so the
         // function can't be in memory meanwhile.
         function.change_command(|command| {
-            (command & !(BUS_MASTER | MEMORY_SPACE)) | NO_LEGACY_INTERRUPT
+            command.difference(Command::BUS_MASTER | Command::MEMORY_SPACE)
+                | Command::NO_LEGACY_INTERRUPT
         });
         // Bridges have other registers in most BARs' places.
         if function.config(HEADER) & HEADER_TYPE == 0 {
@@ -178,7 +185,7 @@ impl Found {
                 is_bar.then(|| function.probe_bar(index as u8)).flatten()
             });
         }
-        function.change_command(|command| command | MEMORY_SPACE);
+        function.change_command(|command| command | Command::MEMORY_SPACE);
         function
     }
 }
@@ -379,21 +386,25 @@ impl Function {
     /// Until [`Function::stop_dma`] returns true, every address the function
     /// has been given, or will be, must be of memory it may access.
     pub unsafe fn start_dma(&mut self) {
-        self.change_command(|command| command | BUS_MASTER);
+        self.change_command(|command| command | Command::BUS_MASTER);
     }
 
     /// Stops the function accessing memory, and returns whether it has.
     pub fn stop_dma(&mut self) -> bool {
-        self.change_command(|command| command & !BUS_MASTER);
+        self.change_command(|command| command.difference(Command::BUS_MASTER));
         // On PCI, the answer to a read can't overtake what the function
         // wrote before it, so once this returns, those writes have landed.
-        self.config(COMMAND) & BUS_MASTER == 0
+        !self.command().contains(Command::BUS_MASTER)
+    }
+
+    fn command(&self) -> Command {
+        Command::from_bits_retain(self.config(COMMAND) as u16)
     }
 
     /// Changes the command register. Private, since it can start DMA.
-    fn change_command(&mut self, change: impl FnOnce(u32) -> u32) {
+    fn change_command(&mut self, change: impl FnOnce(Command) -> Command) {
         // Writing zeros to the status, the upper half, leaves it alone.
-        let command = change(self.config(COMMAND)) & 0xFFFF;
+        let command = u32::from(change(self.command()).bits());
         // SAFETY: This doesn't move the function in memory, and only
         // `start_dma`, whose caller has answered for it, turns on DMA.
         unsafe { self.platform.config_write(self.address, COMMAND, command) };

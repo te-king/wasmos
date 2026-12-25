@@ -32,10 +32,10 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virti
 
 ### Testing
 
-The kernel itself has no unit-test harness. Only `crates/virtqueue` and `crates/kernel-devices`, which reach hardware through traits, are tested on the host, against fakes:
+The kernel itself has no unit-test harness. The queue, PCI transport and entropy reader are tested on the host against fake devices:
 
 ```sh
-cargo test -p virtqueue -p kernel-devices
+cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
@@ -126,6 +126,8 @@ The rule is that whoever can stop a device owns all the memory it can reach. A b
 - **Finding and claiming:** `start_clock` makes the only `PciRoot` (`unsafe`, which is also where the firmware's BAR addresses are taken on trust). `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
 - **Registers:** The unsafe `Function::registers` requires control of logical aliases across capabilities. It hands out each range of a BAR once, as a `safe-mmio` `UniqueMmioPointer`, after checking its bounds, alignment and mapping. Everything a device says about itself (offsets, lengths, indices) is checked before use. Registers that hold addresses stay private to the transport.
 - **DMA:** `Function::start_dma` is `unsafe`, and only `virtio::Stopped` calls it. Drivers use `virtqueue`, whose `Running` owns the rings and every buffer in flight, stops the device when dropped, and leaks the memory if the device won't stop. Buffers go in whole and come back in a `Filled`, so dropping a request is always safe: the queue keeps the buffer until the device returns it.
+- **Protocol types:** `virtio-spec` supplies device IDs, status flags, PCI capabilities and split-ring entries. `zerocopy` decodes bounded configuration snapshots. Live registers use `safe-mmio` and the rings retain their volatile accesses and atomic indices.
+- **Entropy:** `&Entropy` implements `embedded_io_async::Read`. A nonempty read completes after one device response. Exact reads and `random::<N>()` reuse a bounded DMA allocation across short responses. The device never sees the caller's slice.
 - **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, then `Prepared`. `Prepared::start` safely pairs the stopped transport with its negotiated queue. The low-level `Running::start` is unsafe because the caller must establish queue size and DMA compatibility.
 - **Interrupts** are MSI-X only, on vectors 48 to 63, which are never reused, so a late interrupt can't reach another driver. The handler only raises the vector's `IrqSignal`. `Interrupt::serve` runs a driver's service function first and then after every interrupt, so an event can't be missed.
 - **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `timer::serve`: it serves the interrupts while the work runs, and retains DMA memory if shutdown cannot be confirmed.

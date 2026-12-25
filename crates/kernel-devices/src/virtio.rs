@@ -10,6 +10,11 @@ use safe_mmio::{
     fields::{ReadPure, ReadPureWrite, WriteOnly},
 };
 use thiserror::Error;
+pub use virtio_spec::Id;
+use virtio_spec::{
+    DeviceStatus, F,
+    pci::{Cap, CapCfgType, NotifyCap},
+};
 use virtqueue::{Device, DmaError, Queue, Rings, Running};
 
 use crate::{
@@ -21,20 +26,10 @@ const VENDOR: u16 = 0x1AF4;
 
 /// The PCI capability that says where a set of registers is.
 const VENDOR_CAPABILITY: u8 = 0x09;
-// The sets, by the fourth byte of the capability.
-const COMMON: u8 = 1;
-const NOTIFY: u8 = 2;
-
-// Bits of the device status.
-const ACKNOWLEDGE: u8 = 1;
-const DRIVER: u8 = 2;
-const DRIVER_OK: u8 = 4;
-const FEATURES_OK: u8 = 8;
-const DEVICE_NEEDS_RESET: u8 = 1 << 6;
 
 /// The upper half of the only feature the kernel uses, `VERSION_1`, which
 /// every device offers unless it's a legacy one.
-const VERSION_1_HIGH: u32 = 1;
+const VERSION_1_HIGH: u32 = (F::VERSION_1.bits().to_ne() >> 32) as u32;
 
 /// How long a device may take to reset, in timer periods: about a second.
 const RESET_TIMEOUT: u64 = 100;
@@ -96,21 +91,21 @@ type Notify = WriteOnly<u16>;
 unsafe impl Registers for Notify {}
 
 /// Modern PCI device IDs encode the virtio device kind in the low six bits.
-fn modern_kind(id: (u16, u16)) -> Option<u16> {
+fn modern_kind(id: (u16, u16)) -> Option<Id> {
     match id {
-        (VENDOR, device @ 0x1040..=0x107F) => Some(device - 0x1040),
+        (VENDOR, device @ 0x1040..=0x107F) => Some(Id::from((device - 0x1040) as u8)),
         _ => None,
     }
 }
 
 /// Whether `found` is the kind of virtio device numbered `kind`. Those that
 /// can also act as legacy devices have other numbers, and aren't supported.
-pub fn is(found: &Found, kind: u16) -> bool {
+pub fn is(found: &Found, kind: Id) -> bool {
     modern_kind(found.id()) == Some(kind)
 }
 
 /// Check the PCI identity again when accepting a claimed function.
-pub fn is_claimed(function: &Function, kind: u16) -> bool {
+pub fn is_claimed(function: &Function, kind: Id) -> bool {
     modern_kind(function.id()) == Some(kind)
 }
 
@@ -118,10 +113,14 @@ pub fn is_claimed(function: &Function, kind: u16) -> bool {
 /// reserves registers. A later capability may use a different BAR.
 fn locate<T: Registers>(
     function: &mut Function,
-    set: u8,
+    set: CapCfgType,
     index: u16,
 ) -> Result<UniqueMmioPointer<'static, T>, Error> {
-    let size = if set == NOTIFY { 20 } else { 16 };
+    let size = if set == CapCfgType::Notify {
+        size_of::<NotifyCap>()
+    } else {
+        size_of::<Cap>()
+    };
     let mut error = Error::Legacy;
     // Detach the offsets before mutably borrowing the function to map them.
     let candidates: alloc::vec::Vec<_> = function
@@ -129,29 +128,36 @@ fn locate<T: Registers>(
         .filter(|&(id, _)| id == VENDOR_CAPABILITY)
         .collect();
     for (_, at) in candidates {
-        let [_, _, len, kind] = function.config(at).to_le_bytes();
-        if kind != set {
+        let header = function.config(at);
+        let [_, _, len, kind] = header.to_le_bytes();
+        if CapCfgType::from(kind) != set {
             continue;
         }
         error = Error::Capability;
-        if len < size || at.checked_add(len - 1).is_none() {
+        if usize::from(len) < size || at.checked_add(len - 1).is_none() {
             continue;
         }
-        let bar = function.config(at + 4) as u8;
-        let base = u64::from(function.config(at + 8));
-        let length = u64::from(function.config(at + 12));
-        let offset = if set == NOTIFY {
+        // Decode only a bounded snapshot of PCI configuration words. Live
+        // registers still require volatile access through safe-mmio.
+        let words = [
+            header,
+            function.config(at + 4),
+            function.config(at + 8),
+            function.config(at + 12),
+        ];
+        let cap: Cap = zerocopy::transmute!(words.map(u32::to_le));
+        let offset = if set == CapCfgType::Notify {
             u64::from(index) * u64::from(function.config(at + 16))
         } else {
             0
         };
-        if offset + size_of::<T>() as u64 > length {
+        if offset + size_of::<T>() as u64 > u64::from(cap.length.to_ne()) {
             continue;
         }
         // SAFETY: Only the verified virtio transport calls this helper.
         // It maps Common or Notify once and keeps the handles private
         // alongside the function throughout negotiation and DMA.
-        match unsafe { function.registers(bar, base + offset) } {
+        match unsafe { function.registers(cap.bar, u64::from(cap.offset.to_ne()) + offset) } {
             Ok(registers) => return Ok(registers),
             Err(e) => error = e.into(),
         }
@@ -166,13 +172,13 @@ struct Transport {
 }
 
 impl Transport {
-    fn status(&self) -> u8 {
-        field_shared!(self.common, device_status).read()
+    fn status(&self) -> DeviceStatus {
+        DeviceStatus::from_bits_retain(field_shared!(self.common, device_status).read())
     }
 
-    fn add_status(&mut self, bits: u8) {
+    fn add_status(&mut self, bits: DeviceStatus) {
         let status = self.status();
-        field!(self.common, device_status).write(status | bits);
+        field!(self.common, device_status).write((status | bits).bits());
     }
 }
 
@@ -187,15 +193,19 @@ impl Reset {
         if modern_kind(function.id()).is_none() {
             return Err(Error::UnsupportedDevice);
         }
-        let common = locate(&mut function, COMMON, 0)?;
+        let common = locate(&mut function, CapCfgType::Common, 0)?;
         let mut device = Transport { function, common };
         field!(device.common, device_status).write(0);
         // A safe timer implementation cannot establish that DMA state was reset.
-        if !timer.within(RESET_TIMEOUT, || device.status() == 0).await || device.status() != 0 {
+        if !timer
+            .within(RESET_TIMEOUT, || device.status().is_empty())
+            .await
+            || !device.status().is_empty()
+        {
             return Err(Error::ResetTimeout);
         }
-        device.add_status(ACKNOWLEDGE);
-        device.add_status(DRIVER);
+        device.add_status(DeviceStatus::ACKNOWLEDGE);
+        device.add_status(DeviceStatus::DRIVER);
         Ok(Reset(device))
     }
 
@@ -211,9 +221,9 @@ impl Reset {
             field!(common, driver_feature_select).write(half);
             field!(common, driver_feature).write(features);
         }
-        device.add_status(FEATURES_OK);
+        device.add_status(DeviceStatus::FEATURES_OK);
         // The device clears it again if it can't work with them.
-        if device.status() & FEATURES_OK == 0 {
+        if !device.status().contains(DeviceStatus::FEATURES_OK) {
             return Err(Error::Features);
         }
         Ok(Negotiated(device))
@@ -251,7 +261,7 @@ impl Negotiated {
         }
         let index = field!(common, queue_notify_off).read();
 
-        let notify = locate(&mut device.function, NOTIFY, index)?;
+        let notify = locate(&mut device.function, CapCfgType::Notify, index)?;
         let queue = Queue::new(device.function.dma(), size)?;
         Ok((
             Prepared {
@@ -299,7 +309,7 @@ unsafe impl Device for Stopped {
         // SAFETY: The device only has the addresses of the rings, which the
         // caller keeps, with the buffers in them, until `stop`.
         unsafe { self.device.function.start_dma() };
-        self.device.add_status(DRIVER_OK);
+        self.device.add_status(DeviceStatus::DRIVER_OK);
     }
 
     fn notify(&mut self) {
@@ -308,7 +318,9 @@ unsafe impl Device for Stopped {
     }
 
     fn needs_reset(&self) -> bool {
-        self.device.status() & DEVICE_NEEDS_RESET != 0
+        self.device
+            .status()
+            .contains(DeviceStatus::DEVICE_NEEDS_RESET)
     }
 
     fn stop(&mut self) -> bool {
@@ -316,11 +328,11 @@ unsafe impl Device for Stopped {
         // even on timeout, and retain the queue unless both checks succeed.
         field!(self.device.common, device_status).write(0);
         for _ in 0..1024 {
-            if self.device.status() == 0 {
+            if self.device.status().is_empty() {
                 break;
             }
             core::hint::spin_loop();
         }
-        self.device.function.stop_dma() && self.device.status() == 0
+        self.device.function.stop_dma() && self.device.status().is_empty()
     }
 }
