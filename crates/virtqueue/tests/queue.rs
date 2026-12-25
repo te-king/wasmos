@@ -12,7 +12,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use virtqueue::{Broken, Device, Dma, DmaError, Full, Queue, Rings, Running};
+use virtqueue::{Broken, Device, Dma, DmaError, FillError, Queue, Rings, Running};
 
 const SIZE: u16 = 4;
 
@@ -173,7 +173,7 @@ fn a_dropped_request_keeps_its_buffer_until_the_device_is_done() {
     let others: Vec<_> = (1..SIZE)
         .map(|_| running.fill(dma().buffer(8).unwrap()).unwrap())
         .collect();
-    let Err(Full(buffer)) = running.fill(dma().buffer(8).unwrap()) else {
+    let Err(FillError::Full(buffer)) = running.fill(dma().buffer(8).unwrap()) else {
         panic!("the abandoned descriptor was reused");
     };
 
@@ -296,4 +296,67 @@ fn waker_callbacks_can_reenter_the_queue() {
     assert!(request.as_mut().poll(&mut cx).is_pending());
     drop(request);
     assert_eq!(probe.calls.load(Ordering::Relaxed), 4);
+}
+
+fn restricted_queue() -> (Fake, Running<Fake>) {
+    // SAFETY: Identity mapping for the rings and all buffers except those
+    // of length 17. Checking the length catches partial-range validation.
+    let restricted =
+        unsafe { Dma::new(|start, len| (len != 17).then(|| start.expose_provenance() as u64)) };
+    let fake = Fake::default();
+    let queue = Queue::new(restricted, 1).unwrap();
+    (fake.clone(), Running::start(fake, queue))
+}
+
+#[test]
+fn unreachable_foreign_buffer_is_returned_to_the_caller() {
+    let (_, running) = restricted_queue();
+    let buffer = dma().buffer(17).unwrap();
+    let original = buffer.bytes().as_ptr();
+    let Err(FillError::Unreachable(returned)) = running.fill(buffer) else {
+        panic!("the receiving device cannot reach this buffer");
+    };
+    assert_eq!(returned.bytes().as_ptr(), original);
+    assert_eq!(returned.bytes().len(), 17);
+}
+
+#[test]
+fn rejected_mapping_leaves_the_queue_idle_and_reusable() {
+    let (fake, running) = restricted_queue();
+    assert!(matches!(
+        running.fill(dma().buffer(17).unwrap()),
+        Err(FillError::Unreachable(_))
+    ));
+    assert_eq!(fake.0.notified.load(Ordering::Relaxed), 0);
+    assert!(fake.take().is_none());
+
+    let _request = running.fill(dma().buffer(16).unwrap()).unwrap();
+    assert_eq!(fake.0.notified.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.take().unwrap().id, 0);
+}
+
+#[test]
+fn descriptor_uses_the_receivers_address_space() {
+    // SAFETY: The source device sees process memory through a window
+    // starting at 4 GiB. Only the identity-mapped receiver performs DMA.
+    let source = unsafe {
+        Dma::new(|start, len| {
+            let bus = (start.expose_provenance() as u64).checked_add(1 << 32)?;
+            bus.checked_add(len as u64)?;
+            Some(bus)
+        })
+    };
+    let buffer = source.buffer(8).unwrap();
+    let expected = buffer.bytes().as_ptr().addr() as u64;
+    let (fake, running) = start();
+    let request = pin!(running.fill(buffer).unwrap());
+    let taken = fake.take().unwrap();
+    assert_eq!(taken.address, expected);
+    taken.write(b"mapped");
+    fake.give_back(taken.id.into(), 6);
+    running.finish().unwrap();
+    let Poll::Ready(filled) = request.poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("request still pending");
+    };
+    assert_eq!(filled.bytes(), b"mapped");
 }

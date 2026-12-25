@@ -11,7 +11,7 @@ use kernel_devices::{
     virtio,
 };
 use thiserror::Error;
-use virtqueue::{Broken, DmaError, Full, Running};
+use virtqueue::{Broken, Buffer, DmaError, FillError, Running};
 
 /// Virtio's number for entropy devices.
 const KIND: u16 = 4;
@@ -29,10 +29,19 @@ pub enum Error {
     Dma(#[from] DmaError),
     #[error(transparent)]
     Broken(#[from] Broken),
-    #[error(transparent)]
-    Full(#[from] Full),
+    #[error("the queue is full")]
+    Full(Buffer),
     #[error("the device returned an empty buffer")]
     Empty,
+}
+
+impl From<FillError> for Error {
+    fn from(error: FillError) -> Self {
+        match error {
+            FillError::Full(buffer) => Self::Full(buffer),
+            FillError::Unreachable(_) => Self::Dma(DmaError::Unreachable),
+        }
+    }
 }
 
 /// Whether this driver is for `found`.

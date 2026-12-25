@@ -19,4 +19,4 @@ mod running;
 
 pub use dma::{Buffer, Dma, DmaError, Filled};
 pub use queue::{Broken, Queue, Rings};
-pub use running::{Device, Full, Request, Running};
+pub use running::{Device, FillError, Request, Running};

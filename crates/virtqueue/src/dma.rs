@@ -36,11 +36,11 @@ impl Dma {
     pub fn buffer(self, len: usize) -> Result<Buffer, DmaError> {
         u32::try_from(len).map_err(|_| DmaError::Length)?;
         let layout = Layout::array::<u8>(len).map_err(|_| DmaError::Length)?;
-        self.allocate(layout).map(Buffer)
+        self.allocate(layout).map(|(region, _)| Buffer(region))
     }
 
     /// A zeroed region of `layout`, which must not be empty.
-    pub(crate) fn allocate(self, layout: Layout) -> Result<Region, DmaError> {
+    pub(crate) fn allocate(self, layout: Layout) -> Result<(Region, u64), DmaError> {
         if layout.size() == 0 {
             return Err(DmaError::Length);
         }
@@ -48,22 +48,22 @@ impl Dma {
         let start = NonNull::new(unsafe { alloc_zeroed(layout) })
             .unwrap_or_else(|| handle_alloc_error(layout));
         // Made before the address is checked, so it's freed if that fails.
-        let mut region = Region {
-            start,
-            layout,
-            address: 0,
-        };
-        region.address =
-            (self.bus_address)(start.as_ptr(), layout.size()).ok_or(DmaError::Unreachable)?;
-        Ok(region)
+        let region = Region { start, layout };
+        let address = self.address(&region).ok_or(DmaError::Unreachable)?;
+        Ok((region, address))
+    }
+
+    /// Translate the entire allocation for this device, regardless of
+    /// which device originally allocated it.
+    pub(crate) fn address(self, region: &Region) -> Option<u64> {
+        (self.bus_address)(region.start.as_ptr(), region.len())
     }
 }
 
-/// An allocation, with the address devices know it by.
+/// An allocation whose bus address depends on the receiving device.
 pub(crate) struct Region {
     start: NonNull<u8>,
     layout: Layout,
-    address: u64,
 }
 
 // SAFETY: It owns its allocation, like a `Box<[u8]>`.
@@ -78,10 +78,6 @@ impl Region {
 
     pub(crate) fn len(&self) -> usize {
         self.layout.size()
-    }
-
-    pub(crate) fn address(&self) -> u64 {
-        self.address
     }
 }
 

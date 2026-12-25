@@ -12,7 +12,7 @@ use spin::Mutex;
 use thiserror::Error;
 
 use crate::{
-    dma::{Buffer, DmaError, Filled},
+    dma::{Buffer, Dma, DmaError, Filled},
     queue::{Broken, Queue, Rings},
 };
 
@@ -43,6 +43,7 @@ pub unsafe trait Device {
 
 /// A queue that a device is running on. Dropping it stops the device.
 pub struct Running<D: Device> {
+    dma: Dma,
     // Interrupt handlers never touch this, only the tasks they wake, so it
     // doesn't need to hold interrupts off.
     state: Mutex<State<D>>,
@@ -54,16 +55,21 @@ struct State<D> {
     queue: ManuallyDrop<Queue>,
 }
 
-/// Every descriptor is in use. Holds the buffer that didn't fit.
+/// A rejected submission returns the original buffer to the caller.
 #[derive(Debug, Error)]
-#[error("the queue is full")]
-pub struct Full(pub Buffer);
+pub enum FillError {
+    #[error("the queue is full")]
+    Full(Buffer),
+    #[error("the device cannot reach the whole buffer")]
+    Unreachable(Buffer),
+}
 
 impl<D: Device> Running<D> {
     /// Starts `device` on `queue`.
     pub fn start(device: D, queue: Queue) -> Self {
         // Made first, so that the device is stopped if `start` panics.
         let mut running = Running {
+            dma: queue.dma(),
             state: Mutex::new(State {
                 device,
                 queue: ManuallyDrop::new(queue),
@@ -83,15 +89,22 @@ impl<D: Device> Running<D> {
 
     /// A zeroed buffer of `len` bytes, which the device can reach.
     pub fn buffer(&self, len: usize) -> Result<Buffer, DmaError> {
-        let dma = self.state.lock().queue.dma();
-        dma.buffer(len)
+        self.dma.buffer(len)
     }
 
     /// Asks the device to fill `buffer`. It's asked straight away, whether
     /// or not the request is polled.
-    pub fn fill(&self, buffer: Buffer) -> Result<Request<'_, D>, Full> {
+    pub fn fill(&self, buffer: Buffer) -> Result<Request<'_, D>, FillError> {
+        // A buffer can come from another device. Run our mapper before
+        // locking or publishing anything to the device.
+        let Some(address) = self.dma.address(buffer.region()) else {
+            return Err(FillError::Unreachable(buffer));
+        };
         let mut state = self.state.lock();
-        let id = state.queue.submit(buffer).map_err(Full)?;
+        let id = state
+            .queue
+            .submit(buffer, address)
+            .map_err(FillError::Full)?;
         state.device.notify();
         Ok(Request {
             running: self,

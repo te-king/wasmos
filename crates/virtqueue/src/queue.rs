@@ -103,6 +103,7 @@ enum Slot {
 pub struct Queue {
     dma: Dma,
     memory: Region,
+    ring_address: u64,
     offsets: Offsets,
     /// One per descriptor, so a slot's index is its descriptor's id.
     slots: Box<[Slot]>,
@@ -125,9 +126,11 @@ impl Queue {
         let offsets = Offsets::new(size);
         let layout = Layout::from_size_align(offsets.end, align_of::<Descriptor>().max(16))
             .map_err(|_| DmaError::Length)?;
+        let (memory, ring_address) = dma.allocate(layout)?;
         Ok(Queue {
             dma,
-            memory: dma.allocate(layout)?,
+            memory,
+            ring_address,
             offsets,
             slots: (0..size).map(|_| Slot::Free).collect::<Vec<_>>().into(),
             available: 0,
@@ -142,7 +145,7 @@ impl Queue {
 
     /// Where the device finds the rings.
     pub(crate) fn rings(&self) -> Rings {
-        let start = self.memory.address();
+        let start = self.ring_address;
         Rings {
             size: self.slots.len() as u16,
             descriptors: start,
@@ -153,7 +156,7 @@ impl Queue {
 
     /// Makes `buffer` available to the device, and returns the descriptor
     /// it's in, or gives it back if there are none left.
-    pub(crate) fn submit(&mut self, buffer: Buffer) -> Result<u16, Buffer> {
+    pub(crate) fn submit(&mut self, buffer: Buffer, address: u64) -> Result<u16, Buffer> {
         let Some(id) = self
             .slots
             .iter()
@@ -162,7 +165,7 @@ impl Queue {
             return Err(buffer);
         };
         let descriptor = Descriptor {
-            address: buffer.region().address(),
+            address,
             len: buffer.region().len() as u32,
             flags: DEVICE_WRITES,
             next: 0,
