@@ -118,7 +118,9 @@ impl Fake {
 
 fn start() -> (Fake, Running<Fake>) {
     let fake = Fake::default();
-    let running = Running::start(fake.clone(), Queue::new(dma(), SIZE).unwrap());
+    let queue = Queue::new(dma(), SIZE).unwrap();
+    // SAFETY: Fake accepts this size and uses process addresses for all DMA.
+    let running = unsafe { Running::start(fake.clone(), queue) };
     (fake, running)
 }
 
@@ -305,7 +307,9 @@ fn restricted_queue() -> (Fake, Running<Fake>) {
         unsafe { Dma::new(|start, len| (len != 17).then(|| start.expose_provenance() as u64)) };
     let fake = Fake::default();
     let queue = Queue::new(restricted, 1).unwrap();
-    (fake.clone(), Running::start(fake, queue))
+    // SAFETY: Fake supports one slot. Every address the restricted mapper
+    // accepts is a process address, just as for the unrestricted fake.
+    (fake.clone(), unsafe { Running::start(fake, queue) })
 }
 
 #[test]

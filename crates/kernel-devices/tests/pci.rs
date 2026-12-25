@@ -168,7 +168,8 @@ fn claiming_stops_dma_and_leaves_the_bars_as_they_were() {
 fn registers_are_the_functions_own_and_taken_once() {
     let fake = Fake::new(&[]);
     let mut function = fake.claim();
-    let mut last = function.registers::<Word>(0, MEMORY_LEN - 4).unwrap();
+    // SAFETY: This fake exposes plain storage and is never handed off.
+    let mut last = unsafe { function.registers::<Word>(0, MEMORY_LEN - 4) }.unwrap();
     field!(last, value).write(7);
     assert_eq!(fake.word(MEMORY_LEN as usize / 4 - 1), 7);
 
@@ -184,7 +185,8 @@ fn registers_are_the_functions_own_and_taken_once() {
         (6, 0),
     ] {
         assert!(
-            function.registers::<Word>(bar, offset).is_err(),
+            // SAFETY: No returned handle is accessed or retained.
+            unsafe { function.registers::<Word>(bar, offset) }.is_err(),
             "BAR {bar}, offset {offset:#x}"
         );
     }
@@ -207,7 +209,8 @@ fn only_the_first_msix_entry_is_unmasked() {
     assert_eq!([fake.word(7), fake.word(11)], [1, 1]);
     assert_eq!(fake.config(0x40) >> 30, 0b10, "enabled, and not all masked");
     // The device has no use for the table, and a driver could redirect it.
-    assert!(function.registers::<Word>(0, 0).is_err());
+    // SAFETY: Only test for rejection, without accessing the table.
+    assert!(unsafe { function.registers::<Word>(0, 0) }.is_err());
 }
 
 #[test]
@@ -279,6 +282,24 @@ fn a_timer_cannot_certify_reset() {
         Poll::Ready(Err(virtio::Error::ResetTimeout))
     ));
     assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+}
+
+#[test]
+fn transport_rejects_unrelated_and_legacy_ids_before_reset() {
+    // All have plausible virtio capabilities. Call the transport directly
+    // so the RNG driver's stricter device check cannot mask a failure.
+    for id in [0x1044_1234, 0x1005_1AF4, 0x103F_1AF4, 0x1080_1AF4] {
+        let fake = rng();
+        fake.config.lock().unwrap()[0] = id;
+        fake.memory[5].store(0x55, Ordering::Relaxed);
+        let reset = pin!(virtio::Reset::new(fake.claim(), &Now));
+        assert!(matches!(
+            reset.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(virtio::Error::UnsupportedDevice))
+        ));
+        assert_eq!(fake.word(5), 0x55, "status changed for {id:#x}");
+        assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+    }
 }
 
 #[test]

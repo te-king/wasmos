@@ -227,8 +227,23 @@ impl Function {
     }
 
     /// Takes the registers laid out as `T` at `offset` in BAR `bar`. They
-    /// can only be taken once.
-    pub fn registers<T: Registers>(
+    /// can only be taken once by physical range. Different ranges can
+    /// still control the same device state.
+    ///
+    /// # Safety
+    /// The caller must ensure that accesses have the intended register
+    /// semantics and cannot redirect DMA or interrupts to unrelated memory.
+    /// Keep exclusive control of any aliases, including alternative PCI
+    /// capabilities. Do not retain a handle that can interfere with a
+    /// subsequent driver when handing off the function.
+    ///
+    /// ```compile_fail,E0133
+    /// use kernel_devices::pci::{Function, Registers};
+    /// fn raw<T: Registers>(function: &mut Function) {
+    ///     let _ = function.registers::<T>(0, 0);
+    /// }
+    /// ```
+    pub unsafe fn registers<T: Registers>(
         &mut self,
         bar: u8,
         offset: u64,
@@ -312,7 +327,9 @@ impl Function {
         let table = self.config(capability + 4);
         let last = (control >> 16) & 0x7FF;
         let mut entries = (0..=last)
-            .map(|entry| {
+            // SAFETY: The MSI-X capability identifies the table. We only
+            // program the platform's interrupt and keep all handles local.
+            .map(|entry| unsafe {
                 self.registers::<MsixEntry>(
                     (table & 7) as u8,
                     u64::from(table & !7) + u64::from(entry) * size_of::<MsixEntry>() as u64,

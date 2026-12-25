@@ -66,7 +66,20 @@ pub enum FillError {
 
 impl<D: Device> Running<D> {
     /// Starts `device` on `queue`.
-    pub fn start(device: D, queue: Queue) -> Self {
+    ///
+    /// # Safety
+    /// The queue must be configured for this device. Its size must be
+    /// supported, and the queue's DMA mapper must translate both the rings
+    /// and all submitted buffers into this device's address space for the
+    /// lifetime of each allocation.
+    ///
+    /// ```compile_fail,E0133
+    /// use virtqueue::{Device, Queue, Running};
+    /// fn unpaired<D: Device>(device: D, queue: Queue) {
+    ///     Running::start(device, queue);
+    /// }
+    /// ```
+    pub unsafe fn start(device: D, queue: Queue) -> Self {
         // Made first, so that the device is stopped if `start` panics.
         let mut running = Running {
             dma: queue.dma(),

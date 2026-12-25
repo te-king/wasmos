@@ -46,6 +46,8 @@ pub enum Error {
     Pci(#[from] pci::Error),
     #[error(transparent)]
     Dma(#[from] DmaError),
+    #[error("not a modern virtio PCI function")]
+    UnsupportedDevice,
     #[error("no usable capability for these registers")]
     Capability,
     #[error("it's a legacy virtio device")]
@@ -93,15 +95,23 @@ type Notify = WriteOnly<u16>;
 // SAFETY: It's an integer.
 unsafe impl Registers for Notify {}
 
+/// Modern PCI device IDs encode the virtio device kind in the low six bits.
+fn modern_kind(id: (u16, u16)) -> Option<u16> {
+    match id {
+        (VENDOR, device @ 0x1040..=0x107F) => Some(device - 0x1040),
+        _ => None,
+    }
+}
+
 /// Whether `found` is the kind of virtio device numbered `kind`. Those that
 /// can also act as legacy devices have other numbers, and aren't supported.
 pub fn is(found: &Found, kind: u16) -> bool {
-    found.id() == (VENDOR, 0x1040 + kind)
+    modern_kind(found.id()) == Some(kind)
 }
 
 /// Check the PCI identity again when accepting a claimed function.
 pub fn is_claimed(function: &Function, kind: u16) -> bool {
-    function.id() == (VENDOR, 0x1040 + kind)
+    modern_kind(function.id()) == Some(kind)
 }
 
 /// Try capabilities in device preference order. Only a successful mapping
@@ -138,7 +148,10 @@ fn locate<T: Registers>(
         if offset + size_of::<T>() as u64 > length {
             continue;
         }
-        match function.registers(bar, base + offset) {
+        // SAFETY: Only the verified virtio transport calls this helper.
+        // It maps Common or Notify once and keeps the handles private
+        // alongside the function throughout negotiation and DMA.
+        match unsafe { function.registers(bar, base + offset) } {
             Ok(registers) => return Ok(registers),
             Err(e) => error = e.into(),
         }
@@ -169,6 +182,11 @@ pub struct Reset(Transport);
 impl Reset {
     /// Resets the device, whatever state it was in.
     pub async fn new(mut function: Function, timer: &impl Timer) -> Result<Self, Error> {
+        // Capability 0x09 is vendor-specific. Establish its meaning before
+        // interpreting even the first register as virtio configuration.
+        if modern_kind(function.id()).is_none() {
+            return Err(Error::UnsupportedDevice);
+        }
         let common = locate(&mut function, COMMON, 0)?;
         let mut device = Transport { function, common };
         field!(device.common, device_status).write(0);
@@ -252,8 +270,12 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Start the queue negotiated for this device.
     pub fn start(self) -> Running<Stopped> {
-        Running::start(self.device, self.queue)
+        // SAFETY: Negotiated::queue used this function's DMA mapper and
+        // bounded the size by queue zero's maximum. The private fields
+        // prevent substitution of another device or queue.
+        unsafe { Running::start(self.device, self.queue) }
     }
 }
 
