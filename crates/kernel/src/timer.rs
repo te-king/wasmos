@@ -5,7 +5,7 @@
 //! of the kernel, owns the ticks and wakes each [`Sleep`] once its deadline
 //! has passed. Everything else happens in async code.
 
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::{
     convert::Infallible,
     future::Future,
@@ -110,31 +110,37 @@ impl Timer {
         }
     }
 
-    /// Wakes each sleeper whose deadline has passed, on every tick.
+    /// Take expired registrations once, then wake them outside the lock.
     async fn wake_sleepers(&self, mut ticks: Ticks) -> Infallible {
+        let mut ready = Vec::new();
         loop {
             let now = ticks.next().await;
             self.sleepers.with(|sleepers| {
-                sleepers
-                    .waiting
-                    .values()
-                    .filter(|&&(deadline, _)| deadline <= now)
-                    .for_each(|(_, waker)| waker.wake_by_ref());
+                ready.extend(
+                    sleepers
+                        .waiting
+                        .extract_if(.., |_, (deadline, _)| *deadline <= now),
+                );
             });
+            for (_, (_, waker)) in ready.drain(..) {
+                waker.wake();
+            }
         }
     }
 
     /// Records that the sleeper under `key` (a new one, if `None`) waits for
     /// `deadline` with `waker`, and returns its key.
     fn register(&self, key: Option<u64>, deadline: u64, waker: &Waker) -> u64 {
-        self.sleepers.with(|sleepers| {
+        let waker = waker.clone();
+        let (key, _retired) = self.sleepers.with(|sleepers| {
             let key = key.unwrap_or_else(|| {
                 sleepers.last_key += 1;
                 sleepers.last_key
             });
-            sleepers.waiting.insert(key, (deadline, waker.clone()));
-            key
-        })
+            let previous = sleepers.waiting.insert(key, (deadline, waker));
+            (key, previous)
+        });
+        key
     }
 
     fn forget(&self, key: u64) {

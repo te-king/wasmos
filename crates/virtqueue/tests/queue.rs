@@ -261,3 +261,39 @@ fn unusable_memory_is_an_error() {
     assert_eq!(unreachable.buffer(8).unwrap_err(), DmaError::Unreachable);
     assert_eq!(dma().buffer(0).unwrap_err(), DmaError::Length);
 }
+
+#[test]
+fn waker_callbacks_can_reenter_the_queue() {
+    use std::task::{RawWaker, RawWakerVTable};
+
+    struct Probe {
+        queue: Running<Fake>,
+        calls: AtomicUsize,
+    }
+
+    fn check(data: *const ()) {
+        // SAFETY: Every waker points to the same leaked, thread-safe probe.
+        let probe = unsafe { &*data.cast::<Probe>() };
+        assert_eq!(probe.queue.capacity(), SIZE);
+        probe.calls.fetch_add(1, Ordering::Relaxed);
+    }
+    fn clone(data: *const ()) -> RawWaker {
+        check(data);
+        RawWaker::new(data, &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, check, check, check);
+
+    let probe: &'static Probe = Box::leak(Box::new(Probe {
+        queue: start().1,
+        calls: AtomicUsize::new(0),
+    }));
+    // SAFETY: The probe lives forever, so all callbacks may use it without
+    // reference counting. No callback mutates non-synchronised state.
+    let waker = unsafe { Waker::new(ptr::from_ref(probe).cast(), &VTABLE) };
+    let mut cx = Context::from_waker(&waker);
+    let mut request = Box::pin(probe.queue.fill(dma().buffer(1).unwrap()).unwrap());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    drop(request);
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 4);
+}

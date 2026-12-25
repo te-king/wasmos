@@ -24,6 +24,8 @@ const MAX_SIZE: u16 = 1 << 15;
 /// The device broke the protocol, so nothing else it says can be trusted.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum Broken {
+    #[error("the device needs a reset")]
+    NeedsReset,
     #[error("the device returned more buffers than it was given")]
     TooMany,
     #[error("the device returned buffer {0}, which it doesn't have")]
@@ -227,11 +229,11 @@ impl Queue {
 
     /// Takes the result of the request in descriptor `id`, freeing it, or
     /// leaves `waker` to be woken once there is one.
-    pub(crate) fn poll(&mut self, id: u16, waker: &Waker) -> Poll<Filled> {
+    pub(crate) fn poll(&mut self, id: u16, waker: &mut Option<Waker>) -> Poll<Filled> {
         let slot = &mut self.slots[usize::from(id)];
-        // In place: cloning a waker can panic, which mustn't free the buffer.
+        // Return the old waker to the caller to drop outside the lock.
         if let Slot::Waiting(_, waiting) = slot {
-            *waiting = Some(waker.clone());
+            mem::swap(waiting, waker);
             return Poll::Pending;
         }
         match mem::replace(slot, Slot::Free) {
@@ -242,10 +244,13 @@ impl Queue {
 
     /// Gives up on the request in descriptor `id`. If the device still has
     /// the buffer, it's kept until the device gives it back.
-    pub(crate) fn abandon(&mut self, id: u16) {
+    pub(crate) fn abandon(&mut self, id: u16) -> Option<Waker> {
         let slot = &mut self.slots[usize::from(id)];
-        if let Slot::Waiting(buffer, _) = mem::replace(slot, Slot::Free) {
+        if let Slot::Waiting(buffer, waker) = mem::replace(slot, Slot::Free) {
             *slot = Slot::Abandoned(buffer);
+            waker
+        } else {
+            None
         }
     }
 

@@ -31,6 +31,11 @@ pub unsafe trait Device {
     unsafe fn start(&mut self, rings: Rings);
     /// Tells the device that buffers are available.
     fn notify(&mut self);
+
+    /// Whether the device has reported a failure instead of completing requests.
+    fn needs_reset(&self) -> bool {
+        false
+    }
     /// Stops the device for good. Returns whether it's certain to have
     /// stopped: if not, the memory it might still access is never freed.
     fn stop(&mut self) -> bool;
@@ -71,6 +76,11 @@ impl<D: Device> Running<D> {
         running
     }
 
+    /// The number of descriptors negotiated for this queue.
+    pub fn capacity(&self) -> u16 {
+        self.state.lock().queue.rings().size
+    }
+
     /// A zeroed buffer of `len` bytes, which the device can reach.
     pub fn buffer(&self, len: usize) -> Result<Buffer, DmaError> {
         let dma = self.state.lock().queue.dma();
@@ -92,6 +102,9 @@ impl<D: Device> Running<D> {
     /// Finishes the requests whose buffers the device has given back. Call
     /// it whenever the device says it has.
     pub fn finish(&self) -> Result<(), Broken> {
+        if self.state.lock().device.needs_reset() {
+            return Err(Broken::NeedsReset);
+        }
         loop {
             // Its own statement, so the lock is released before waking.
             let used = self.state.lock().queue.take_used()?;
@@ -131,7 +144,9 @@ impl<D: Device> Future for Request<'_, D> {
     /// If polled again after it was ready.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Filled> {
         let id = self.id.expect("request polled after it finished");
-        let result = self.running.state.lock().queue.poll(id, cx.waker());
+        // Both cloning and dropping a waker may call back into this queue.
+        let mut waker = Some(cx.waker().clone());
+        let result = self.running.state.lock().queue.poll(id, &mut waker);
         if result.is_ready() {
             self.id = None;
         }
@@ -142,7 +157,8 @@ impl<D: Device> Future for Request<'_, D> {
 impl<D: Device> Drop for Request<'_, D> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            self.running.state.lock().queue.abandon(id);
+            let retired = self.running.state.lock().queue.abandon(id);
+            drop(retired);
         }
     }
 }
