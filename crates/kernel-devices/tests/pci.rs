@@ -23,6 +23,7 @@ use safe_mmio::{field, fields::ReadPureWrite};
 const COMMAND: usize = 0x04;
 const MEMORY_SPACE: u32 = 1 << 1;
 const BUS_MASTER: u32 = 1 << 2;
+const INTERRUPT_DISABLE: u32 = 1 << 10;
 const HAS_CAPABILITIES: u32 = 1 << 20;
 
 /// What the 64-bit BAR 0 covers. Its upper half, 0x10, would pass for a
@@ -156,10 +157,27 @@ unsafe impl Registers for Word {}
 
 #[test]
 fn claiming_preserves_other_command_bits_and_never_writes_status_ones() {
-    let other = 1 << 6;
-    let fake = Fake::new(&[(COMMAND, HAS_CAPABILITIES | BUS_MASTER | other)]);
+    // Include an unnamed command bit and a write-one-to-clear status bit.
+    let preserved = (1 << 15) | (1 << 6) | HAS_CAPABILITIES | (1 << 31);
+    let fake = Fake::new(&[(COMMAND, preserved | BUS_MASTER)]);
     let _function = fake.claim();
-    assert_eq!(fake.config(COMMAND) & other, other);
+    assert_eq!(
+        fake.config(COMMAND),
+        preserved | MEMORY_SPACE | INTERRUPT_DISABLE
+    );
+}
+
+#[test]
+fn toggling_dma_changes_only_the_bus_master_bit() {
+    let fake = Fake::new(&[(COMMAND, HAS_CAPABILITIES | (1 << 6) | (1 << 31))]);
+    let mut function = fake.claim();
+    let before = fake.config(COMMAND);
+    assert_eq!(before & BUS_MASTER, 0);
+    // SAFETY: The fake has no DMA addresses and never initiates a transfer.
+    unsafe { function.start_dma() };
+    assert_eq!(fake.config(COMMAND), before | BUS_MASTER);
+    assert!(function.stop_dma());
+    assert_eq!(fake.config(COMMAND), before);
 }
 
 #[test]
@@ -201,6 +219,18 @@ fn registers_are_the_functions_own_and_taken_once() {
             unsafe { function.registers::<Word>(bar, offset) }.is_err(),
             "BAR {bar}, offset {offset:#x}"
         );
+    }
+}
+
+#[test]
+fn only_the_status_capability_bit_enables_the_list() {
+    // Command bit 4 and neighboring status bits must not enable the pointer.
+    let other = (1 << 4) | (1 << 19) | (1 << 21);
+    for status in [0, HAS_CAPABILITIES] {
+        let fake = Fake::new(&[(COMMAND, other | status), (0x34, 0x43), (0x40, 0x11)]);
+        let function = fake.claim();
+        let expected = (status != 0).then_some((0x11, 0x40));
+        assert_eq!(function.capabilities().next(), expected);
     }
 }
 
