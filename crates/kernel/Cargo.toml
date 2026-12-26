@@ -10,13 +10,6 @@ qemu-exit = ["dep:driver-qemu-exit"]
 virtio-rng = ["dep:driver-virtio-rng"]
 
 [dependencies]
-# validate: check guest modules before running them.
-# auto-dispatch: fall back to loop dispatch in unoptimised builds, where
-# tail-call dispatch would grow the kernel stack on every instruction.
-wasmi = { version = "2.0.0", default-features = false, features = [
-    "validate",
-    "auto-dispatch",
-] }
 uefi = "0.41.0"
 talc = "5.1.1"
 spin = "0.12.3"
@@ -26,7 +19,7 @@ kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
 kernel-runtime = { path = "../kernel-runtime" }
 kernel-time = { path = "../kernel-time" }
-wasmos-abi = { path = "../abi" }
+kernel-wasm = { path = "../kernel-wasm" }
 
 # device drivers
 driver-virtio-rng = { path = "../driver-virtio-rng", optional = true }

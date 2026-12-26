@@ -1,34 +1,35 @@
-//! Host functions: the kernel's side of the guest ABI (see `wasmos_abi`).
-//!
-//! A host function returns an `Err` in two cases. Bad input from a guest
-//! traps the guest rather than panicking the kernel. And a [`Request`]
-//! suspends the guest while the kernel does something that takes time,
-//! then resumes it (see `guest::run`).
+//! Guest ABI imports. Validate guest memory before passing text to the host.
+//! An asynchronous call returns a private request for [`crate::run`] to resume.
 
 use core::{fmt, iter};
 
 use wasmi::{Caller, Engine, Error, Extern, Linker, TrapCode, errors::HostError};
 use wasmos_abi as abi;
 
-use crate::log;
+use crate::Host;
 
 /// The most text logged under one hold of the log's lock, which also holds
 /// off interrupts. At least 4 bytes, so a piece always fits a character.
 const PIECE: usize = 256;
 
 /// A linker with every host function defined.
-pub fn linker(engine: &Engine) -> Result<Linker<()>, Error> {
+pub(super) fn linker<'h, H: Host>(engine: &Engine) -> Result<Linker<&'h H>, Error> {
     let mut linker = Linker::new(engine);
-    linker.func_wrap(abi::MODULE, abi::PRINT, print)?;
+    // Wasmi stores a 'static callback. The non-capturing closure gets
+    // the borrowed host from the store, so H can borrow kernel services.
+    linker.func_wrap(
+        abi::MODULE,
+        abi::PRINT,
+        |caller: Caller<'_, &H>, ptr, len| print(caller, ptr, len),
+    )?;
     linker.func_wrap(abi::MODULE, abi::SLEEP, sleep)?;
     Ok(linker)
 }
 
 /// Something a guest asked for that takes time. A host function returns it
-/// as its error, which suspends the guest; the kernel does the waiting, and
-/// resumes the guest with the host function's results.
+/// as its error so the runtime can await it and resume the guest.
 #[derive(Clone, Copy, Debug)]
-pub enum Request {
+pub(super) enum Request {
     /// Wait for at least this many full timer periods. No results.
     Sleep(u64),
 }
@@ -44,12 +45,12 @@ impl fmt::Display for Request {
 impl HostError for Request {}
 
 /// Suspends the guest for at least `ticks` full timer periods.
-fn sleep(_: Caller<'_, ()>, ticks: u64) -> Result<(), Error> {
+fn sleep(ticks: u64) -> Result<(), Error> {
     Err(Error::host(Request::Sleep(ticks)))
 }
 
-/// Writes UTF-8 text from guest memory to the kernel log.
-fn print(caller: Caller<'_, ()>, ptr: u32, len: u32) -> Result<(), Error> {
+/// Writes validated UTF-8 text from guest memory to the host.
+fn print<H: Host>(caller: Caller<'_, &H>, ptr: u32, len: u32) -> Result<(), Error> {
     let memory = caller
         .get_export("memory")
         .and_then(Extern::into_memory)
@@ -63,7 +64,7 @@ fn print(caller: Caller<'_, ()>, ptr: u32, len: u32) -> Result<(), Error> {
     let text = core::str::from_utf8(bytes)
         .map_err(|_| Error::new("wasmos_print: text is not valid UTF-8"))?;
 
-    pieces(text, PIECE).for_each(|piece| log!("{piece}"));
+    pieces(text, PIECE).for_each(|piece| caller.data().print(piece));
     Ok(())
 }
 

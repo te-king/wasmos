@@ -27,15 +27,15 @@ cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime --all-targets -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
 ```
 
 ### Testing
 
-The kernel itself has no unit-test harness. The queue, PCI transport and entropy reader are tested on the host against fake devices:
+The kernel binary has no unit-test harness. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
 
 ```sh
-cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime
+cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
@@ -52,8 +52,8 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). The runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash.
 - `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
-- **Guests** (`guest.rs`) run as futures: `guest::run` meters fuel (wasmi's `consume_fuel`) and, each time a slice runs out, yields to the executor (`embassy_futures::yield_now`) before resuming the call. A host `Request` suspends the call the same way, until the kernel has fulfilled it. A request from the start function can't be suspended, so it fails the guest. So a guest stuck in a loop can't stall the kernel, only a host function or a start function (which gets a fixed budget, then traps) runs without yielding. `kernel_main` joins the shell with the other smoke-test futures, and runs a second shell on CPU 1 (`work::spawn_on`), if it has started. Its `Error` names the processor whose guest failed.
-- **Guest ABI:** `crates/abi` (`wasmos-abi`) holds the import module name, host function names and guest entry point as constants. The kernel defines host functions in `crates/kernel/src/host.rs` using them. `wlib` must use string literals in its import and export attributes, so it checks them against the constants with compile-time `assert!`s: renaming one side without the other fails the build. Host functions must turn bad guest input into a wasm trap (`Err(wasmi::Error)`), never a kernel panic. A host function that has to wait returns `Err(Error::host(host::Request::...))` instead, which suspends the guest: `guest::run` awaits the request (`fulfil`) and resumes the call with the host function's results. `wasmos_sleep` works this way, and so should anything else that waits. They run without yielding, so anything unbounded must be split up: `wasmos_print` logs in pieces of at most 256 bytes, since the log holds off interrupts while it writes.
+- **Guests** run as futures in `crates/kernel-wasm`. Each `kernel_wasm::run` creates a fresh Wasmi store, validates the module and checks its exported `main() -> ()`. Fuel exhaustion in the entry point yields through `embassy_futures::yield_now` before resuming. The start function has a fixed budget and cannot suspend. The kernel supplies logging and tick sleeps through `kernel_wasm::Host` in `crates/kernel/src/main.rs`. It embeds the shell and schedules an additional instance on CPU 1 when available.
+- **Guest ABI** constants live in `crates/abi`. The guest library `wlib` checks its import and export literals against these constants at compile time. `crates/kernel-wasm/src/host.rs` validates guest memory and UTF-8 before passing chunks of at most 256 bytes to the host, limiting time spent with interrupts masked during logging. Invalid input traps the guest. Asynchronous calls such as `wasmos_sleep` return a private `Request` that the runtime awaits before resuming the guest.
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
