@@ -1,11 +1,13 @@
-//! FIFO jobs for a processor and completion handles for their submitters.
+//! Per-processor Embassy executors, FIFO jobs and completion handles.
 //!
-//! These are task-context primitives. No interrupt handler takes a mailbox
-//! lock. Embassy clones the worker's waker under its signal lock, so use
-//! executor wakers whose clone cannot re-enter the signal.
+//! Mailboxes are task-context primitives. Interrupt handlers only need
+//! the lock-free wake path through [`Runtime::pend`].
 #![no_std]
 
 extern crate alloc;
+
+mod executor;
+pub use executor::{Executor, Runtime};
 
 use alloc::{boxed::Box, collections::VecDeque};
 use core::{

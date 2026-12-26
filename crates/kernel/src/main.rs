@@ -10,7 +10,6 @@ use thiserror::Error;
 
 mod arch;
 mod drivers;
-mod executor;
 mod log;
 mod sync;
 mod work;
