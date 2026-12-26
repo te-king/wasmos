@@ -20,8 +20,8 @@ use wasmi::{
 use crate::{
     executor,
     host::{self, Request},
-    timer::Timer,
 };
+use kernel_time::Timer;
 
 /// The fuel a guest runs on between yields. Under QEMU without KVM, wasmi
 /// gets through about 300,000 a second, so this is about 35 ms; on hardware

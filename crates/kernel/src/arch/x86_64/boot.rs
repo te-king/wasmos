@@ -69,8 +69,11 @@ impl Role for Ap {
 }
 
 /// This processor's local APIC timer drives the kernel's clock
-/// ([`crate::timer`]). Only the bootstrap processor gets here.
-pub struct Clock(Local);
+/// ([`kernel_time`]). Only the bootstrap processor gets here.
+pub struct Clock {
+    local: Local,
+    pub(super) service: kernel_time::Clock,
+}
 
 impl BootServices {
     /// The first stage.
@@ -182,13 +185,19 @@ impl Interrupts<Bsp> {
         // SAFETY: Consuming the token means this runs once. The firmware has
         // placed the devices, and left them alone since `exit`.
         let root = unsafe { PciRoot::new(pci) };
-        (Clock(self.1), root)
+        (
+            Clock {
+                local: self.1,
+                service: kernel_time::Clock::take().expect("only the BSP starts the clock"),
+            },
+            root,
+        )
     }
 }
 
 impl Clock {
     /// This processor's proof of its per-CPU block.
     pub(super) fn local(&self) -> Local {
-        self.0
+        self.local
     }
 }

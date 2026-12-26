@@ -21,7 +21,8 @@ use super::{
     int::{self, Ipi, IpiDestination},
     trampoline::{Armed, Trampoline},
 };
-use crate::{timer::Timer, work};
+use crate::work;
+use kernel_time::Timer;
 
 /// How long to wait for a processor to enter the kernel, in timer periods.
 /// It takes well under one; this is about a second.
