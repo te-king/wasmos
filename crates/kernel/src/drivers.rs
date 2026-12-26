@@ -33,7 +33,7 @@ pub async fn run(timer: &Timer, root: PciRoot) -> Result<(), Error> {
 #[cfg(feature = "virtio-rng")]
 async fn entropy(timer: &Timer, found: Vec<Found>) -> Result<(), Error> {
     use driver_virtio_rng::{serve, supports};
-    use futures_util::future::join;
+    use embassy_futures::join::join;
 
     let function = found
         .into_iter()

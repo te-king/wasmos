@@ -2,10 +2,8 @@
 
 #![no_std]
 
-use core::pin::pin;
-
+use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Read, ReadExactError};
-use futures_util::future::{Either, select};
 use kernel_devices::{
     Timer,
     pci::{Found, Function},
@@ -76,11 +74,9 @@ pub async fn serve<T>(
         .negotiate()?
         .queue(QUEUE_SIZE)?;
     let entropy = Entropy(prepared.start());
-    let work = pin!(work(&entropy));
-    let service = pin!(interrupt.serve(|| entropy.0.finish()));
-    match select(work, service).await {
-        Either::Left((output, _)) => Ok(output),
-        Either::Right((broken, _)) => Err(broken.into()),
+    match select(work(&entropy), interrupt.serve(|| entropy.0.finish())).await {
+        Either::First(output) => Ok(output),
+        Either::Second(broken) => Err(broken.into()),
     }
 }
 

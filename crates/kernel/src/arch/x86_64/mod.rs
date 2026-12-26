@@ -11,6 +11,7 @@ use crate::{executor::Executor, kernel_main, log, logln, work};
 
 mod boot;
 mod cpu;
+mod critical;
 mod exception;
 mod gdt;
 mod int;

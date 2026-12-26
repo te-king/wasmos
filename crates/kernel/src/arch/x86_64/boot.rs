@@ -156,6 +156,8 @@ impl<R: Role> Heap<R> {
         // interrupts is enabled.
         unsafe { int::install_local_apic(local) };
         interrupts::enable();
+        #[cfg(debug_assertions)]
+        super::critical::check();
         logln!("cpu {id}: online");
         Interrupts(self.0, local)
     }

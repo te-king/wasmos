@@ -37,12 +37,12 @@ jobs:
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi -- -D warnings
-          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time --all-targets -- -D warnings
+          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime --all-targets -- -D warnings
 
       # Drives the queue and claims a PCI function, both fake, on the host.
       - name: Test
         run: |
-          cargo test --locked -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time
+          cargo test --locked -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime
           # The kernel has no host test harness. Test its page walk separately.
           rustc --edition=2024 --test crates/kernel/src/arch/x86_64/pci/paging.rs -o target/test-paging
           target/test-paging

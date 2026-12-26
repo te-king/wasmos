@@ -211,6 +211,10 @@ impl Startup {
             trampoline = start_one(local, timer, trampoline, target).await?;
             work::open(target.id);
         }
+        #[cfg(debug_assertions)]
+        if let Some((ap, _)) = self.processors.startable().next() {
+            super::critical::check_contention(ap).await;
+        }
         Ok(())
     }
 }
