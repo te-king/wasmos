@@ -35,7 +35,7 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virti
 The kernel binary has no unit-test harness. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
 
 ```sh
-cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
+cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```

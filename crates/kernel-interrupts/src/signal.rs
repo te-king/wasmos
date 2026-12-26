@@ -1,13 +1,12 @@
 //! Lock-free bridge from interrupt handlers to async tasks.
 
 use core::{
-    future::Future,
-    pin::Pin,
+    future::poll_fn,
     sync::atomic::{AtomicBool, Ordering},
-    task::{Context as TaskPollContext, Poll},
+    task::Poll,
 };
 
-use futures_util::task::AtomicWaker;
+use atomic_waker::AtomicWaker;
 
 use crate::context::Context;
 
@@ -31,7 +30,8 @@ impl IrqSignal {
 
     /// Raises the signal and wakes any waiting task.
     ///
-    /// Safe to call from interrupt context: it never allocates or spins.
+    /// The signal itself never allocates or spins. A waiter must supply
+    /// a waker that is safe to run in interrupt context.
     #[inline]
     pub fn raise(&self, _ctx: &impl Context) {
         self.pending.store(true, Ordering::Release);
@@ -42,8 +42,20 @@ impl IrqSignal {
     ///
     /// Only one task may wait on a signal at a time; the signal has a single
     /// waker slot, so a later waiter would replace the earlier waiter's waker.
-    pub fn wait(&self) -> Wait<'_> {
-        Wait { signal: self }
+    pub fn wait(&self) -> impl Future<Output = ()> + '_ {
+        poll_fn(|cx| {
+            if self.pending.swap(false, Ordering::AcqRel) {
+                return Poll::Ready(());
+            }
+            self.waker.register(cx.waker());
+            // An interrupt can arrive after the first check and before
+            // the task's waker is registered.
+            if self.pending.swap(false, Ordering::AcqRel) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
     }
 
     /// Clears the registered waker, if any.
@@ -55,28 +67,5 @@ impl IrqSignal {
 impl Default for IrqSignal {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Future returned by [`IrqSignal::wait`].
-pub struct Wait<'a> {
-    signal: &'a IrqSignal,
-}
-
-impl Future for Wait<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskPollContext<'_>) -> Poll<()> {
-        if self.signal.pending.swap(false, Ordering::AcqRel) {
-            return Poll::Ready(());
-        }
-        self.signal.waker.register(cx.waker());
-        // Check again in case an interrupt raised the signal between the first
-        // swap and registering the waker.
-        if self.signal.pending.swap(false, Ordering::AcqRel) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
     }
 }

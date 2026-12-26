@@ -42,7 +42,7 @@ jobs:
       # Host tests include WebAssembly guests, driver fakes and runtime checks.
       - name: Test
         run: |
-          cargo test --locked -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
+          cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
           # The kernel has no host test harness. Test its page walk separately.
           rustc --edition=2024 --test crates/kernel/src/arch/x86_64/pci/paging.rs -o target/test-paging
           target/test-paging

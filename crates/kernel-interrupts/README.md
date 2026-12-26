@@ -77,6 +77,8 @@ async fn wait_for_ticks() {
 }
 ```
 
+The signal pairs a pending bit with `atomic_waker::AtomicWaker`. A waiter checks the bit again after registering to catch raises racing registration. Use an interrupt-safe waker and call `clear_waker` when the service stops. Clearing the waker preserves pending work.
+
 ### 4. Handling Interrupts (`handle`)
 
 Wrap each handler's body in `handle`. It passes the body an `IrqContext` that can't outlive the handler, then acknowledges the interrupt exactly once. Spurious interrupts must not be acknowledged, so their handlers don't use it:
