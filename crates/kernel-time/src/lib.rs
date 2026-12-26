@@ -2,14 +2,11 @@
 //! The nominal frequency is 100 Hz on QEMU, without hardware calibration.
 //! Use tick counts for deadlines, including the guest sleep ABI.
 //!
-//! Timer futures run in task context. The interrupt handler only advances
-//! the clock and signals its single consumer. That consumer wakes tasks on
-//! any CPU, outside the queue lock.
+//! Poll timers with Embassy executor wakers on any CPU. Each task provides
+//! storage for its earliest deadline. The interrupt handler only advances
+//! the clock and signals its single consumer, which dispatches due tasks.
 #![no_std]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
 use core::{
     convert::Infallible,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,14 +15,16 @@ use core::{
 use embassy_futures::select::{Either, select};
 use embassy_time::{Instant, Timer as Alarm};
 use embassy_time_driver::Driver;
+use embassy_time_queue_utils::queue_integrated::Queue;
 use kernel_interrupts::{IrqContext, IrqSignal};
 use spin::Mutex;
 
 struct TimeDriver {
     ticks: AtomicU64,
     signal: IrqSignal,
-    // Only tasks take this lock. Neither the IRQ nor its waker needs it.
-    waiting: Mutex<Vec<(u64, Waker)>>,
+    // A task's timer item can only belong to one integrated queue. All
+    // executors share this driver and only task code takes the lock.
+    waiting: Mutex<Queue>,
 }
 
 embassy_time_driver::time_driver_impl!(static DRIVER: TimeDriver = TimeDriver::new());
@@ -35,7 +34,7 @@ impl TimeDriver {
         Self {
             ticks: AtomicU64::new(0),
             signal: IrqSignal::new(),
-            waiting: Mutex::new(Vec::new()),
+            waiting: Mutex::new(Queue::new()),
         }
     }
 
@@ -45,14 +44,11 @@ impl TimeDriver {
     }
 
     async fn dispatch(&self) -> Infallible {
-        let mut ready = Vec::new();
         loop {
             self.signal.wait().await;
-            let now = self.now();
-            ready.extend(self.waiting.lock().extract_if(.., |(at, _)| *at <= now));
-            for (_, waker) in ready.drain(..) {
-                waker.wake();
-            }
+            // Embassy wakes tasks under the lock. The kernel's __pender
+            // only signals the owning CPU and must never poll inline.
+            self.waiting.lock().next_expiration(self.now());
         }
     }
 }
@@ -63,20 +59,14 @@ impl Driver for TimeDriver {
     }
 
     fn schedule_wake(&self, at: u64, waker: &Waker) {
-        // Cloning, dropping or waking a waker can re-enter the driver.
-        let wake = waker.clone();
         let mut waiting = self.waiting.lock();
         // Check under the lock so a tick served during registration isn't lost.
         if at <= self.now() {
             drop(waiting);
-            wake.wake();
-        } else if let Some((deadline, _)) = waiting.iter_mut().find(|(_, w)| w.will_wake(&wake)) {
-            // Embassy registers tasks, not individual sleeps. When the first
-            // expires, polling the task registers its remaining timers again.
-            // Cancellation can leave one harmless early wake for the task.
-            *deadline = (*deadline).min(at);
+            waker.wake_by_ref();
         } else {
-            waiting.push((at, wake));
+            // The periodic interrupt already supplies the next tick.
+            waiting.schedule_wake(at, waker);
         }
     }
 }
