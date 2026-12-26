@@ -31,6 +31,8 @@ pub enum Error {
     /// A guest failed, trapping or failing to load.
     #[error("cpu {cpu}: guest: {error}")]
     Guest { cpu: CpuId, error: wasmi::Error },
+    #[error("cpu {cpu}: guest job cancelled")]
+    Cancelled { cpu: CpuId },
     #[error(transparent)]
     Driver(#[from] drivers::Error),
 }
@@ -57,10 +59,14 @@ pub async fn kernel_main(timer: &'static Timer, pci: PciRoot) -> Result<(), Erro
         cpu: CpuId::BSP,
         error,
     })?;
-    there.transpose().map_err(|error| Error::Guest {
-        cpu: SECOND_SHELL,
-        error,
-    })?;
+    if let Some(result) = there {
+        result
+            .map_err(|_| Error::Cancelled { cpu: SECOND_SHELL })?
+            .map_err(|error| Error::Guest {
+                cpu: SECOND_SHELL,
+                error,
+            })?;
+    }
     Ok(())
 }
 

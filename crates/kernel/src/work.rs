@@ -30,7 +30,7 @@ pub fn open(cpu: CpuId) {
 }
 
 /// Runs `future` on processor `cpu`, after the jobs already handed to it.
-/// Returns a handle to await its output, or `None` if `cpu` hasn't started.
+/// Returns a handle to await its output, or `None` if the mailbox is closed.
 pub fn spawn_on<T: Send + 'static>(
     cpu: CpuId,
     future: impl Future<Output = T> + Send + 'static,
@@ -42,10 +42,12 @@ pub fn spawn_on<T: Send + 'static>(
 /// the root future of an application processor's executor.
 ///
 /// # Panics
-/// If [`init`] hasn't made a mailbox for `cpu`.
+/// If the mailbox is missing or its worker was already claimed.
 pub async fn serve(cpu: CpuId) -> Infallible {
     mailbox(cpu)
         .expect("no mailbox for this processor")
+        .take_worker()
+        .expect("only one worker per processor")
         .serve()
         .await
 }
