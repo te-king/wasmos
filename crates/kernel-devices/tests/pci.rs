@@ -36,8 +36,9 @@ const MESSAGE: Message = Message {
     data: 48,
 };
 
-/// A machine with one function, 00:00.0.
+/// A machine with one configurable PCI function.
 struct Fake {
+    location: Address,
     config: Mutex<[u32; 64]>,
     memory: [AtomicU32; MEMORY_LEN as usize / 4],
     signal: &'static IrqSignal,
@@ -48,6 +49,10 @@ impl Fake {
     /// The function's configuration: BAR 0, and then `extra` registers, by
     /// offset.
     fn new(extra: &[(usize, u32)]) -> &'static Self {
+        Self::at(Address::default(), extra)
+    }
+
+    fn at(location: Address, extra: &[(usize, u32)]) -> &'static Self {
         let mut config = [0; 64];
         config[0] = 0x1044_1AF4;
         // As the firmware may leave it: running.
@@ -58,6 +63,7 @@ impl Fake {
             config[offset / 4] = value;
         }
         Box::leak(Box::new(Fake {
+            location,
             config: Mutex::new(config),
             memory: [const { AtomicU32::new(0) }; _],
             signal: Box::leak(Box::new(IrqSignal::new())),
@@ -84,13 +90,24 @@ impl Fake {
 // uses process addresses for DMA and signals only its own interrupt.
 unsafe impl Platform for Fake {
     fn config_read(&self, address: Address, offset: u8) -> u32 {
-        match (address.bus, address.device, address.function) {
-            (0, 0, 0) => self.config(offset.into()),
-            _ => u32::MAX,
+        if address == self.location {
+            return self.config(offset.into());
         }
+        // A nonzero function needs a multifunction header at function zero.
+        if self.location.function() != 0
+            && address == Address::new(0, self.location.bus(), self.location.device(), 0)
+        {
+            return match offset {
+                0 => 0x1234_8086,
+                0x0c => 1 << 23,
+                _ => 0,
+            };
+        }
+        u32::MAX
     }
 
-    unsafe fn config_write(&self, _: Address, offset: u8, value: u32) {
+    unsafe fn config_write(&self, address: Address, offset: u8, value: u32) {
+        assert_eq!(address, self.location);
         let mut config = self.config.lock().unwrap();
         let index = usize::from(offset / 4);
         if offset == 0x04 {
@@ -154,6 +171,22 @@ struct Word {
 
 // SAFETY: It's an integer.
 unsafe impl Registers for Word {}
+
+#[test]
+fn enumeration_and_claim_preserve_the_last_multifunction_address() {
+    let fake = Fake::at(pci_types::PciAddress::new(0, 0xff, 31, 7), &[]);
+    // SAFETY: This is the only root for this machine.
+    let root = unsafe { PciRoot::new(fake) };
+    let mut found = pci::enumerate(root);
+    assert_eq!(found.next().unwrap().to_string(), "0000:ff:1f.0 8086:1234");
+    let last = found.next().unwrap();
+    assert_eq!(last.to_string(), "0000:ff:1f.7 1af4:1044");
+    assert!(found.next().is_none());
+
+    let function = last.claim();
+    assert_eq!(function.id(), (0x1af4, 0x1044));
+    assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+}
 
 #[test]
 fn claiming_preserves_other_command_bits_and_never_writes_status_ones() {

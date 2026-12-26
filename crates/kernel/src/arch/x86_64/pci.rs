@@ -37,19 +37,25 @@ pub struct Pci {
 // signal.
 unsafe impl Platform for Pci {
     fn config_read(&self, address: Address, offset: u8) -> u32 {
+        let Some(register) = selector(address, offset) else {
+            return u32::MAX;
+        };
         // SAFETY: These are the standard configuration ports, and reading a
         // configuration register has no effect on memory.
         CONFIG_PORTS.with(|(select, data)| unsafe {
-            select.write(selector(address, offset));
+            select.write(register);
             data.read()
         })
     }
 
     unsafe fn config_write(&self, address: Address, offset: u8, value: u32) {
+        let Some(register) = selector(address, offset) else {
+            return;
+        };
         // SAFETY: These are the standard configuration ports, and the caller
         // answers for what the write does.
         CONFIG_PORTS.with(|(select, data)| unsafe {
-            select.write(selector(address, offset));
+            select.write(register);
             data.write(value);
         });
     }
@@ -97,12 +103,19 @@ static CONFIG_PORTS: IrqMutex<(Port<u32>, Port<u32>)> =
     IrqMutex::new((Port::new(0xCF8), Port::new(0xCFC)));
 
 /// What selects the register at `offset`, rounded down to a multiple of 4.
-fn selector(address: Address, offset: u8) -> u32 {
-    (1 << 31)
-        | (u32::from(address.bus) << 16)
-        | (u32::from(address.device) << 11)
-        | (u32::from(address.function) << 8)
-        | u32::from(offset & !3)
+fn selector(address: Address, offset: u8) -> Option<u32> {
+    // The legacy ports can only address segment zero. Other segments
+    // must never alias a function on the same bus in segment zero.
+    if address.segment() != 0 {
+        return None;
+    }
+    Some(
+        (1 << 31)
+            | (u32::from(address.bus()) << 16)
+            | (u32::from(address.device()) << 11)
+            | (u32::from(address.function()) << 8)
+            | u32::from(offset & !3),
+    )
 }
 
 /// The first interrupt vector for devices.
