@@ -4,13 +4,7 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-
-use futures_util::{
-    StreamExt,
-    future::{OptionFuture, join4},
-    stream,
-};
+use embassy_futures::join::join4;
 use kernel_devices::pci::PciRoot;
 use thiserror::Error;
 
@@ -45,12 +39,17 @@ pub enum Error {
 /// has started the timer and the other processors.
 pub async fn kernel_main(timer: &'static Timer, pci: PciRoot) -> Result<(), Error> {
     // A second shell on another processor shows guests running there too.
-    let there: OptionFuture<_> = work::spawn_on(SECOND_SHELL, guest::run(WSHELL, timer)).into();
+    let there = work::spawn_on(SECOND_SHELL, guest::run(WSHELL, timer));
     let (here, (), drivers, there) = join4(
         guest::run(WSHELL, timer),
         tick_task(timer),
         drivers::run(timer, pci),
-        there,
+        async move {
+            match there {
+                Some(job) => Some(job.await),
+                None => None,
+            }
+        },
     )
     .await;
     drivers?;
@@ -66,12 +65,10 @@ pub async fn kernel_main(timer: &'static Timer, pci: PciRoot) -> Result<(), Erro
 }
 
 async fn tick_task(timer: &Timer) {
-    let seen: Vec<u64> = stream::iter(0..3)
-        .then(|_| async {
-            timer.next_tick().await;
-            kernel_time::now()
-        })
-        .collect()
-        .await;
+    let mut seen = [0; 3];
+    for tick in &mut seen {
+        timer.next_tick().await;
+        *tick = kernel_time::now();
+    }
     logln!("timer: ticks {seen:?}");
 }

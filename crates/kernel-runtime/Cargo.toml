@@ -1,0 +1,11 @@
+[package]
+name = "kernel-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+embassy-sync = { version = "0.9.0", default-features = false }
+maitake-sync = { version = "0.3.0", default-features = false }
+
+[dev-dependencies]
+embassy-futures = "0.1.2"

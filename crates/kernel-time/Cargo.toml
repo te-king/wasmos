@@ -7,7 +7,7 @@ edition = "2024"
 # Nominal QEMU rate only. Kernel and guest deadlines use raw ticks.
 embassy-time = { version = "0.5.2", default-features = false, features = ["tick-hz-100"] }
 embassy-time-driver = "0.2.3"
-futures-util = { version = "0.3.34", default-features = false }
+embassy-futures = "0.1.2"
 kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
 spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }

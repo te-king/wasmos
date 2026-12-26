@@ -8,7 +8,6 @@
 
 use alloc::boxed::Box;
 use core::{
-    future::{self, Future},
     pin::pin,
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
@@ -70,22 +69,6 @@ impl Executor {
             };
         }
     }
-}
-
-/// Lets the rest of the root future run before carrying on: pending once,
-/// having woken itself, so the executor polls again straight away.
-pub async fn yield_now() {
-    let mut yielded = false;
-    future::poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await
 }
 
 /// A waker that sets the executor's flag, then makes sure its processor

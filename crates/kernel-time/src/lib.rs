@@ -12,13 +12,12 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::{
     convert::Infallible,
-    pin::pin,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Waker,
 };
+use embassy_futures::select::{Either, select};
 use embassy_time::{Instant, Timer as Alarm};
 use embassy_time_driver::Driver;
-use futures_util::future::{Either, select};
 use kernel_interrupts::{IrqContext, IrqSignal};
 use spin::Mutex;
 
@@ -106,9 +105,9 @@ impl Clock {
     /// lets work on other CPUs sleep while this service runs.
     pub async fn serve<T>(self, work: impl AsyncFnOnce(&'static Timer) -> T) -> T {
         static TIMER: Timer = Timer(());
-        match select(pin!(work(&TIMER)), pin!(DRIVER.dispatch())).await {
-            Either::Left((output, _)) => output,
-            Either::Right((never, _)) => match never {},
+        match select(work(&TIMER), DRIVER.dispatch()).await {
+            Either::First(output) => output,
+            Either::Second(never) => match never {},
         }
     }
 }

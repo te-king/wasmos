@@ -17,10 +17,7 @@ use wasmi::{
     ResumableCallOutOfFuel, Store, Val,
 };
 
-use crate::{
-    executor,
-    host::{self, Request},
-};
+use crate::host::{self, Request};
 use kernel_time::Timer;
 
 /// The fuel a guest runs on between yields. Under QEMU without KVM, wasmi
@@ -40,7 +37,7 @@ pub async fn run(wasm: &[u8], timer: &Timer) -> Result<(), Error> {
     while let Some(call) = suspended {
         let resumed = match call {
             Suspended::OutOfFuel(call) => {
-                executor::yield_now().await;
+                embassy_futures::yield_now().await;
                 store.set_fuel(refill(call.required_fuel()))?;
                 call.resume(&mut store, &mut [])?
             }

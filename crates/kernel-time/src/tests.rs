@@ -1,6 +1,6 @@
 use super::*;
 use alloc::{sync::Arc, task::Wake};
-use core::{cell::Cell, task::Context};
+use core::{cell::Cell, pin::pin, task::Context};
 use kernel_interrupts::TaskContext;
 
 // Embassy links one global clock. Serialize tests that use it, keeping

@@ -139,6 +139,8 @@ global_asm!(
     "mov ds, ax",
     "mov es, ax",
     "mov ss, ax",
+    // A zero GS base marks an AP before cpu::init assigns its unique block.
+    "mov gs, ax",
     // Long mode needs PAE and the page tables before it can be enabled, and
     // enabling paging with LME set is what activates it.
     "mov eax, [ebx + {cr4}]",
