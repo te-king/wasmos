@@ -34,7 +34,15 @@ unsafe impl critical_section::Impl for Global {
             match OWNER.compare_exchange(0, cpu, Ordering::Acquire, Ordering::Relaxed) {
                 Ok(_) => return if enabled { ENABLED } else { MASKED },
                 Err(owner) if owner == cpu => return NESTED,
-                Err(_) => spin_loop(),
+                Err(_) => {
+                    // During the debug boot test, acknowledge a real failed
+                    // acquisition before the AP is allowed to release.
+                    #[cfg(debug_assertions)]
+                    if PROBE_WAITER.load(Ordering::Acquire) == cpu {
+                        PROBE_WAITER.store(0, Ordering::Release);
+                    }
+                    spin_loop();
+                }
             }
         }
     }
@@ -68,4 +76,66 @@ pub(super) fn check() {
     });
     check_nested();
     assert!(interrupts::are_enabled());
+}
+
+// Only the BSP can acknowledge the probe. Another CPU contending during
+// startup must not accidentally end the test.
+#[cfg(debug_assertions)]
+static PROBE_WAITER: AtomicU64 = AtomicU64::new(0);
+
+/// Hold the global section on an AP until the BSP has actually contended.
+/// No future is polled or awaited under the lock.
+#[cfg(debug_assertions)]
+pub(super) async fn check_contention(ap: super::CpuId) {
+    use core::sync::atomic::AtomicBool;
+    static INSIDE: AtomicBool = AtomicBool::new(false);
+    // A broken handshake should fail the boot with a diagnostic. The BSP
+    // timer cannot tick while that processor is waiting for the lock.
+    const ATTEMPTS: usize = 10_000_000;
+
+    let bsp = GsBase::read().as_u64();
+    let job = crate::work::spawn_on(ap, async move {
+        let cpu = GsBase::read().as_u64();
+        assert_ne!(cpu, bsp);
+        critical_section::with(|_| {
+            INSIDE.store(true, Ordering::Release);
+            PROBE_WAITER.store(bsp, Ordering::Release);
+            for _ in 0..ATTEMPTS {
+                if PROBE_WAITER.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                spin_loop();
+            }
+            assert_eq!(
+                PROBE_WAITER.load(Ordering::Acquire),
+                0,
+                "BSP never contended"
+            );
+            critical_section::with(|_| assert_eq!(OWNER.load(Ordering::Relaxed), cpu));
+            assert!(!interrupts::are_enabled());
+            INSIDE.store(false, Ordering::Release);
+        });
+        assert!(interrupts::are_enabled());
+    })
+    .expect("the started processor has an open mailbox");
+
+    for _ in 0..ATTEMPTS {
+        if PROBE_WAITER.load(Ordering::Acquire) == bsp {
+            break;
+        }
+        embassy_futures::yield_now().await;
+    }
+    assert_eq!(
+        PROBE_WAITER.load(Ordering::Acquire),
+        bsp,
+        "AP never acquired"
+    );
+    critical_section::with(|_| {
+        assert!(!INSIDE.load(Ordering::Acquire));
+        assert_eq!(OWNER.load(Ordering::Relaxed), bsp);
+        assert!(!interrupts::are_enabled());
+    });
+    assert!(interrupts::are_enabled());
+    job.await.expect("critical-section test job cancelled");
+    crate::logln!("smp: critical-section contention passed on cpu {ap}");
 }
