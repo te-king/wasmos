@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-futures-util = { version = "0.3.34", default-features = false }
+atomic-waker = "1.1.2"
+embassy-sync = { version = "0.9.0", default-features = false }
+maitake-sync = { version = "0.3.0", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = "0.15.5"

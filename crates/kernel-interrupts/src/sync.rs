@@ -5,79 +5,41 @@
 //! interrupts for as long as it's held. Other processors' interrupts carry
 //! on, and their handlers just wait their turn.
 
-use core::{
-    cell::UnsafeCell,
-    hint,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use embassy_sync::blocking_mutex::Mutex;
+use maitake_sync::spin::Spinlock;
 
 use crate::critical::without_interrupts;
 
 /// A spin lock that disables this processor's interrupts while it's held,
 /// and restores them once it's released.
 ///
-/// The data is only reachable inside a closure, rather than through a guard.
-/// A guard could be dropped after one taken later, or inside a critical
-/// section that began after it, and would turn interrupts back on under
-/// either. Closures can only end in the reverse order they began.
-#[derive(Default)]
-pub struct IrqMutex<T> {
-    locked: AtomicBool,
-    value: UnsafeCell<T>,
-}
+/// Keeping the guard inside the closure ensures the lock is released
+/// before interrupts are restored, including when sections are nested.
+/// Each mutex uses its own spinlock so it also works during early boot,
+/// before the global critical-section implementation is available.
+pub struct IrqMutex<T>(Mutex<Spinlock, T>);
 
-// SAFETY: `locked` lets one processor at a time reach the value, so sharing
-// the lock only ever moves access to it between processors.
-unsafe impl<T: Send> Sync for IrqMutex<T> {}
+impl<T: Default> Default for IrqMutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
 
 impl<T> IrqMutex<T> {
     /// Creates an unlocked mutex holding `value`.
     pub const fn new(value: T) -> Self {
-        IrqMutex {
-            locked: AtomicBool::new(false),
-            value: UnsafeCell::new(value),
-        }
+        Self(Mutex::new(value))
     }
 
-    /// Runs `f` with the value, once no one else has it.
+    /// Runs `f` with exclusive access to the value.
     ///
-    /// `f` must not lock the same mutex again: it would wait for itself
-    /// forever.
+    /// Locking the same mutex again inside `f` would deadlock.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        without_interrupts(|_| {
-            while !self.acquire() {
-                hint::spin_loop();
-            }
-            let _unlock = Unlock(&self.locked);
-            // SAFETY: `acquire` succeeded, so nothing else has the value
-            // until `_unlock` is dropped, after `f` has returned.
-            f(unsafe { &mut *self.value.get() })
-        })
+        without_interrupts(|_| self.0.lock(f))
     }
 
     /// Runs `f` with the value, or returns `None` if something has it.
     pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        without_interrupts(|_| {
-            self.acquire().then(|| {
-                let _unlock = Unlock(&self.locked);
-                // SAFETY: As in `with`.
-                f(unsafe { &mut *self.value.get() })
-            })
-        })
-    }
-
-    fn acquire(&self) -> bool {
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-}
-
-/// Releases a mutex when dropped.
-struct Unlock<'a>(&'a AtomicBool);
-
-impl Drop for Unlock<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        without_interrupts(|_| self.0.try_lock(f))
     }
 }
