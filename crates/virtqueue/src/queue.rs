@@ -13,11 +13,10 @@ use core::{
 };
 
 use thiserror::Error;
+use virtio_spec::virtq::{Desc, DescF, UsedElem};
 
 use crate::dma::{Buffer, Dma, DmaError, Filled, Region};
 
-/// Descriptor flag: the device writes to the buffer, rather than reads it.
-const DEVICE_WRITES: u16 = 2;
 /// The largest size a split virtqueue can have.
 const MAX_SIZE: u16 = 1 << 15;
 
@@ -32,22 +31,6 @@ pub enum Broken {
     UnknownBuffer(u32),
     #[error("the device wrote {len} bytes into a buffer of {capacity}")]
     TooLong { len: u32, capacity: usize },
-}
-
-/// A buffer for the device, as the device reads it.
-#[repr(C)]
-struct Descriptor {
-    address: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
-
-/// A buffer the device has finished with, as the device writes it.
-#[repr(C)]
-struct Used {
-    id: u32,
-    len: u32,
 }
 
 /// Where a device finds a queue's rings.
@@ -75,11 +58,11 @@ const RING_ENTRIES: usize = 4;
 impl Offsets {
     fn new(size: u16) -> Self {
         let size = usize::from(size);
-        let available = size * size_of::<Descriptor>();
+        let available = size * size_of::<Desc>();
         // The entries are followed by a `u16` this driver doesn't use.
         let used = (available + RING_ENTRIES + size * size_of::<u16>() + 2)
-            .next_multiple_of(align_of::<Used>());
-        let end = used + RING_ENTRIES + size * size_of::<Used>() + 2;
+            .next_multiple_of(align_of::<UsedElem>());
+        let end = used + RING_ENTRIES + size * size_of::<UsedElem>() + 2;
         Offsets {
             available,
             used,
@@ -97,6 +80,13 @@ enum Slot {
     Abandoned(Buffer),
     /// The device has finished, but the request hasn't noticed yet.
     Done(Filled),
+}
+
+/// When either the device or the caller is done, the other may still
+/// own the slot. Return any registered waker for handling outside the lock.
+pub(crate) enum Release {
+    Free,
+    Retained(Option<Waker>),
 }
 
 /// A split virtqueue whose requests are single buffers the device fills.
@@ -124,7 +114,7 @@ impl Queue {
             "invalid virtqueue size {size}"
         );
         let offsets = Offsets::new(size);
-        let layout = Layout::from_size_align(offsets.end, align_of::<Descriptor>().max(16))
+        let layout = Layout::from_size_align(offsets.end, align_of::<Desc>().max(16))
             .map_err(|_| DmaError::Length)?;
         let (memory, ring_address) = dma.allocate(layout)?;
         Ok(Queue {
@@ -154,21 +144,18 @@ impl Queue {
         }
     }
 
-    /// Makes `buffer` available to the device, and returns the descriptor
-    /// it's in, or gives it back if there are none left.
-    pub(crate) fn submit(&mut self, buffer: Buffer, address: u64) -> Result<u16, Buffer> {
-        let Some(id) = self
+    /// The caller has reserved a free descriptor before taking the lock.
+    pub(crate) fn submit(&mut self, buffer: Buffer, address: u64) -> u16 {
+        let id = self
             .slots
             .iter()
             .position(|slot| matches!(slot, Slot::Free))
-        else {
-            return Err(buffer);
-        };
-        let descriptor = Descriptor {
-            address,
-            len: buffer.region().len() as u32,
-            flags: DEVICE_WRITES,
-            next: 0,
+            .expect("a descriptor permit guarantees a free slot");
+        let descriptor = Desc {
+            addr: address.into(),
+            len: (buffer.region().len() as u32).into(),
+            flags: DescF::WRITE,
+            next: 0u16.into(),
         };
         self.slots[id] = Slot::Waiting(buffer, None);
 
@@ -180,36 +167,37 @@ impl Queue {
         // only reads a free descriptor, or the entry past the index, once
         // the store below makes it available.
         unsafe {
-            self.at::<Descriptor>(usize::from(id) * size_of::<Descriptor>())
+            self.at::<Desc>(usize::from(id) * size_of::<Desc>())
                 .write_volatile(descriptor);
-            self.at::<u16>(entry).write_volatile(id);
+            self.at::<u16>(entry).write_volatile(id.to_le());
         }
         self.available = self.available.wrapping_add(1);
         // Release: the device must see the descriptor before the index.
         self.index(self.offsets.available)
-            .store(self.available, Ordering::Release);
-        Ok(id)
+            .store(self.available.to_le(), Ordering::Release);
+        id
     }
 
     /// Takes back one buffer the device has finished with, if there is one,
     /// and returns the waker of the request waiting for it, if there is one.
-    pub(crate) fn take_used(&mut self) -> Result<Option<Option<Waker>>, Broken> {
+    pub(crate) fn take_used(&mut self) -> Result<Option<Release>, Broken> {
         // Acquire: what the device wrote before the index must be visible.
-        let index = self.index(self.offsets.used).load(Ordering::Acquire);
+        let index = u16::from_le(self.index(self.offsets.used).load(Ordering::Acquire));
         match index.wrapping_sub(self.used) {
             0 => return Ok(None),
             count if usize::from(count) > self.slots.len() => return Err(Broken::TooMany),
             _ => {}
         }
-        let entry = self.offsets.used + RING_ENTRIES + self.position(self.used) * size_of::<Used>();
+        let entry =
+            self.offsets.used + RING_ENTRIES + self.position(self.used) * size_of::<UsedElem>();
         // SAFETY: In bounds and aligned, by `Offsets`. The index says the
         // device has finished writing it.
-        let Used { id, len } = unsafe { self.at::<Used>(entry).read_volatile() };
+        let UsedElem { id, len } = unsafe { self.at::<UsedElem>(entry).read_volatile() };
         self.used = self.used.wrapping_add(1);
-        self.complete(id, len).map(Some)
+        self.complete(id.to_ne(), len.to_ne()).map(Some)
     }
 
-    fn complete(&mut self, id: u32, len: u32) -> Result<Option<Waker>, Broken> {
+    fn complete(&mut self, id: u32, len: u32) -> Result<Release, Broken> {
         let slot = usize::try_from(id)
             .ok()
             .and_then(|id| self.slots.get_mut(id))
@@ -224,9 +212,10 @@ impl Queue {
         match mem::replace(slot, Slot::Free) {
             Slot::Waiting(buffer, waker) => {
                 *slot = Slot::Done(Filled::new(buffer, len as usize));
-                Ok(waker)
+                Ok(Release::Retained(waker))
             }
-            _ => Ok(None),
+            Slot::Abandoned(_) => Ok(Release::Free),
+            _ => unreachable!("validated above"),
         }
     }
 
@@ -247,13 +236,15 @@ impl Queue {
 
     /// Gives up on the request in descriptor `id`. If the device still has
     /// the buffer, it's kept until the device gives it back.
-    pub(crate) fn abandon(&mut self, id: u16) -> Option<Waker> {
+    pub(crate) fn abandon(&mut self, id: u16) -> Release {
         let slot = &mut self.slots[usize::from(id)];
-        if let Slot::Waiting(buffer, waker) = mem::replace(slot, Slot::Free) {
-            *slot = Slot::Abandoned(buffer);
-            waker
-        } else {
-            None
+        match mem::replace(slot, Slot::Free) {
+            Slot::Waiting(buffer, waker) => {
+                *slot = Slot::Abandoned(buffer);
+                Release::Retained(waker)
+            }
+            Slot::Done(_) => Release::Free,
+            _ => unreachable!("only live requests can be abandoned"),
         }
     }
 

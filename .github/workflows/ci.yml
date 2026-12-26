@@ -42,7 +42,7 @@ jobs:
       # Drives the queue and claims a PCI function, both fake, on the host.
       - name: Test
         run: |
-          cargo test --locked -p virtqueue -p kernel-devices
+          cargo test --locked -p virtqueue -p kernel-devices -p driver-virtio-rng
           # The kernel has no host test harness. Test its page walk separately.
           rustc --edition=2024 --test crates/kernel/src/arch/x86_64/pci/paging.rs -o target/test-paging
           target/test-paging

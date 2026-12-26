@@ -277,6 +277,7 @@ fn waker_callbacks_can_reenter_the_queue() {
         // SAFETY: Every waker points to the same leaked, thread-safe probe.
         let probe = unsafe { &*data.cast::<Probe>() };
         assert_eq!(probe.queue.capacity(), SIZE);
+        probe.queue.finish().unwrap();
         probe.calls.fetch_add(1, Ordering::Relaxed);
     }
     fn clone(data: *const ()) -> RawWaker {
@@ -285,8 +286,9 @@ fn waker_callbacks_can_reenter_the_queue() {
     }
     static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, check, check, check);
 
+    let (fake, queue) = start();
     let probe: &'static Probe = Box::leak(Box::new(Probe {
-        queue: start().1,
+        queue,
         calls: AtomicUsize::new(0),
     }));
     // SAFETY: The probe lives forever, so all callbacks may use it without
@@ -298,6 +300,17 @@ fn waker_callbacks_can_reenter_the_queue() {
     assert!(request.as_mut().poll(&mut cx).is_pending());
     drop(request);
     assert_eq!(probe.calls.load(Ordering::Relaxed), 4);
+
+    // Fill the rest of the queue. Cloning the waiter's waker calls finish
+    // just as the semaphore is about to register it. Returning the first
+    // abandoned slot must neither deadlock nor lose the wakeup.
+    for _ in 1..SIZE {
+        drop(probe.queue.fill(dma().buffer(1).unwrap()).unwrap());
+    }
+    let taken = fake.take().unwrap();
+    fake.give_back(taken.id.into(), 1);
+    let waiting = pin!(probe.queue.fill_wait(dma().buffer(1).unwrap()));
+    assert!(matches!(waiting.poll(&mut cx), Poll::Ready(Ok(_))));
 }
 
 fn restricted_queue() -> (Fake, Running<Fake>) {
@@ -363,4 +376,99 @@ fn descriptor_uses_the_receivers_address_space() {
         panic!("request still pending");
     };
     assert_eq!(filled.bytes(), b"mapped");
+}
+
+#[test]
+fn a_waiter_wakes_only_when_both_sides_release_the_slot() {
+    for release in ["consume", "drop done", "abandon"] {
+        let (fake, running) = restricted_queue();
+        let mut first = Some(Box::pin(running.fill(running.buffer(1).unwrap()).unwrap()));
+        let taken = fake.take().unwrap();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = pin!(running.fill_wait(running.buffer(1).unwrap()));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        if release == "abandon" {
+            drop(first.take());
+            assert!(!woken.0.load(Ordering::Relaxed));
+        }
+        taken.write(b"a");
+        fake.give_back(taken.id.into(), 1);
+        running.finish().unwrap();
+        if let Some(mut request) = first {
+            assert!(!woken.0.load(Ordering::Relaxed));
+            if release == "consume" {
+                assert!(request.as_mut().poll(&mut cx).is_ready());
+            }
+            drop(request);
+        }
+        assert!(woken.0.load(Ordering::Relaxed), "{release}");
+        assert_eq!(fake.0.notified.load(Ordering::Relaxed), 1);
+        assert!(matches!(waiting.poll(&mut cx), Poll::Ready(Ok(_))));
+        assert_eq!(fake.0.notified.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn cancelling_a_waiter_before_or_after_wakeup_passes_capacity_on() {
+    for cancel_after_wake in [false, true] {
+        let (fake, running) = restricted_queue();
+        drop(running.fill(running.buffer(1).unwrap()).unwrap());
+        let taken = fake.take().unwrap();
+        let mut waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let woken = Arc::new(Woken::default());
+                let mut wait = Box::pin(running.fill_wait(running.buffer(1).unwrap()));
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(&woken.clone().into()))
+                        .is_pending()
+                );
+                (wait, woken)
+            })
+            .collect();
+        let (first, flag) = waiters.remove(0);
+        let mut first = Some(first);
+        if !cancel_after_wake {
+            drop(first.take());
+        }
+        fake.give_back(taken.id.into(), 1);
+        running.finish().unwrap();
+        assert_eq!(flag.0.load(Ordering::Relaxed), cancel_after_wake);
+        drop(first);
+        assert!(!waiters[1].1.0.load(Ordering::Relaxed));
+        for (mut waiter, flag) in waiters {
+            assert!(flag.0.load(Ordering::Relaxed));
+            // A new nonblocking request cannot jump ahead of a notified waiter.
+            assert!(matches!(
+                running.fill(running.buffer(1).unwrap()),
+                Err(FillError::Full(_))
+            ));
+            let Poll::Ready(Ok(request)) = waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("notified waiter did not obtain its slot");
+            };
+            drop(request);
+            let taken = fake.take().unwrap();
+            fake.give_back(taken.id.into(), 1);
+            running.finish().unwrap();
+        }
+        assert_eq!(fake.0.notified.load(Ordering::Relaxed), 3);
+        assert!(running.fill(running.buffer(1).unwrap()).is_ok());
+    }
+}
+
+#[test]
+fn waiting_submission_rejects_unreachable_memory_even_when_full() {
+    let (fake, running) = restricted_queue();
+    let _busy = running.fill(running.buffer(1).unwrap()).unwrap();
+    let wait = pin!(running.fill_wait(dma().buffer(17).unwrap()));
+    assert!(matches!(
+        wait.poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(FillError::Unreachable(_)))
+    ));
+    assert_eq!(fake.0.notified.load(Ordering::Relaxed), 1);
 }

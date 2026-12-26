@@ -11,6 +11,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use embedded_io_async::{Error as _, ErrorKind, Read};
 use kernel_devices::{
     Dma, Platform, Timer,
     pci::{self, Address, Function, Message, PciRoot, Registers},
@@ -91,6 +92,9 @@ unsafe impl Platform for Fake {
     unsafe fn config_write(&self, _: Address, offset: u8, value: u32) {
         let mut config = self.config.lock().unwrap();
         let index = usize::from(offset / 4);
+        if offset == 0x04 {
+            assert_eq!(value >> 16, 0, "write-one-to-clear status bits");
+        }
         let is_bar = (0x10..0x28).contains(&offset);
         assert!(
             !is_bar || config[COMMAND / 4] & MEMORY_SPACE == 0,
@@ -149,6 +153,14 @@ struct Word {
 
 // SAFETY: It's an integer.
 unsafe impl Registers for Word {}
+
+#[test]
+fn claiming_preserves_other_command_bits_and_never_writes_status_ones() {
+    let other = 1 << 6;
+    let fake = Fake::new(&[(COMMAND, HAS_CAPABILITIES | BUS_MASTER | other)]);
+    let _function = fake.claim();
+    assert_eq!(fake.config(COMMAND) & other, other);
+}
 
 #[test]
 fn claiming_stops_dma_and_leaves_the_bars_as_they_were() {
@@ -352,9 +364,164 @@ fn config_interrupt_ends_pending_request_and_stops_dma() {
     assert_eq!(fake.word(5), 0);
 }
 
+/// Complete the only outstanding descriptor and signal its interrupt.
+///
+/// # Safety
+/// The fake must be running with one slot and a pending request.
+unsafe fn complete(fake: &Fake, bytes: &[u8], capacity: u32) -> usize {
+    use std::ptr::with_exposed_provenance_mut as at;
+    let desc = fake.address(8);
+    let used = fake.address(12);
+    // SAFETY: The pending request owns the descriptor, its buffer, and
+    // the sole used entry until the release store publishes completion.
+    let buffer = unsafe {
+        let buffer = at::<u64>(desc).read() as usize;
+        assert_eq!(at::<u32>(desc + 8).read(), capacity);
+        assert!(bytes.len() <= capacity as usize);
+        at::<u8>(buffer).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        at::<u32>(used + 4).write(0);
+        at::<u32>(used + 8).write(bytes.len() as u32);
+        std::sync::atomic::AtomicU16::from_ptr(at(used + 2)).fetch_add(1, Ordering::Release);
+        buffer
+    };
+    fake.interrupt_driver();
+    buffer
+}
+
+#[test]
+fn embedded_reader_returns_short_reads_and_reuses_dma_for_exact_reads() {
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |mut reader| {
+            assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+            reader.read_exact(&mut []).await.unwrap();
+            let mut dst = [0xFF; 4];
+            assert_eq!(reader.read(&mut dst).await.unwrap(), 1);
+            assert_eq!(dst, [b'a', 0xFF, 0xFF, 0xFF]);
+            reader.read_exact(&mut dst[1..]).await.unwrap();
+            dst
+        }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut previous = None;
+    for (bytes, capacity) in [(b"a".as_slice(), 4), (b"b", 3), (b"cd", 3)] {
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        // SAFETY: The pending read has the only slot.
+        let buffer = unsafe { complete(fake, bytes, capacity) };
+        if capacity == 3 {
+            assert_eq!(*previous.get_or_insert(buffer), buffer);
+        }
+        // Service the interrupt before polling the reader again.
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok([b'a', b'b', b'c', b'd']))
+    ));
+}
+
+#[test]
+fn read_waits_for_a_cancelled_request_without_exposing_the_callers_slice() {
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |mut reader| {
+            let mut dst = [0; 4];
+            {
+                let first = pin!(reader.read(&mut dst));
+                assert!(
+                    first
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            dst.fill(0xAB);
+            assert!(matches!(
+                reader.random::<1>().await,
+                Err(driver_virtio_rng::Error::Full(_))
+            ));
+            assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+            reader.read_exact(&mut []).await.unwrap();
+            let count = reader.read(&mut dst).await.unwrap();
+            (count, dst)
+        }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    // SAFETY: Cancelling did not release the device's only descriptor.
+    unsafe { complete(fake, b"late", 4) };
+    assert!(run.as_mut().poll(&mut cx).is_pending()); // service the interrupt
+    assert!(run.as_mut().poll(&mut cx).is_pending()); // submit the second read
+    // SAFETY: Only the second read is now in flight.
+    unsafe { complete(fake, b"ok", 4) };
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok((2, [b'o', b'k', 0xAB, 0xAB])))
+    ));
+}
+
+#[test]
+fn read_exact_waits_behind_another_reader_and_handles_short_completions() {
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |mut reader| {
+            let mut other = reader;
+            let mut a = [0; 1];
+            let mut b = [0; 2];
+            {
+                let mut first = pin!(reader.read(&mut a));
+                let mut second = pin!(other.read_exact(&mut b));
+                {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(first.as_mut().poll(&mut cx).is_pending());
+                    assert!(second.as_mut().poll(&mut cx).is_pending());
+                }
+                assert_eq!(first.await.unwrap(), 1);
+                second.await.unwrap();
+            }
+            (a, b)
+        }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    for (byte, capacity) in [(b'a', 1), (b'b', 2), (b'c', 2)] {
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        // SAFETY: Each poll submits the next read on the single-slot device.
+        unsafe { complete(fake, &[byte], capacity) };
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok(([b'a'], [b'b', b'c'])))
+    ));
+}
+
+#[test]
+fn empty_device_completion_is_an_error_not_end_of_stream() {
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |mut reader| { reader.read(&mut [0; 1]).await.unwrap_err().kind() }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    // SAFETY: The pending read has the only slot.
+    unsafe { complete(fake, &[], 1) };
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok(ErrorKind::InvalidData))
+    ));
+}
+
 #[test]
 fn one_slot_reuses_the_buffer_and_truncates_the_last_completion() {
-    use std::ptr::with_exposed_provenance_mut as at;
     let fake = rng();
     let mut run = pin!(driver_virtio_rng::serve(
         fake.claim(),
@@ -367,24 +534,11 @@ fn one_slot_reuses_the_buffer_and_truncates_the_last_completion() {
     ));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(run.as_mut().poll(&mut cx).is_pending());
-    let address = |i| fake.address(i);
-    let desc = address(8);
-    let used = address(12);
     let mut first = None;
     for (index, bytes) in [b"a".as_slice(), b"b", b"cde"].into_iter().enumerate() {
-        // SAFETY: A pending request owns the only descriptor and its three
-        // bytes. Return it via the sole used entry before polling the driver.
-        unsafe {
-            let buffer = at::<usize>(desc).read();
-            assert_eq!(*first.get_or_insert(buffer), buffer);
-            assert_eq!(at::<u32>(desc + 8).read(), 3);
-            at::<u8>(buffer).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            at::<u32>(used + 4).write(0);
-            at::<u32>(used + 8).write(bytes.len() as u32);
-            std::sync::atomic::AtomicU16::from_ptr(at(used + 2))
-                .store(index as u16 + 1, Ordering::Release);
-        }
-        fake.interrupt_driver();
+        // SAFETY: The pending request has the only slot.
+        let buffer = unsafe { complete(fake, bytes, 3) };
+        assert_eq!(*first.get_or_insert(buffer), buffer);
         assert!(run.as_mut().poll(&mut cx).is_pending());
         if index < 2 {
             assert!(run.as_mut().poll(&mut cx).is_pending());
