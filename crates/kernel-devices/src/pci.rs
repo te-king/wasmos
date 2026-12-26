@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::{array, fmt, iter, ops::Range, ptr::NonNull};
 
 use kernel_interrupts::IrqSignal;
+pub use pci_types::PciAddress as Address;
 use pci_types::{CommandRegister as Command, MAX_BARS, StatusRegister};
 use safe_mmio::{UniqueMmioPointer, field, fields::ReadPureWrite};
 use thiserror::Error;
@@ -73,20 +74,6 @@ pub enum Error {
     NoVector,
 }
 
-/// Where a function is.
-#[derive(Clone, Copy, Debug)]
-pub struct Address {
-    pub bus: u8,
-    pub device: u8,
-    pub function: u8,
-}
-
-impl fmt::Display for Address {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:02x}:{:02x}.{}", self.bus, self.device, self.function)
-    }
-}
-
 /// What a device writes to memory, and where, to raise an interrupt.
 #[derive(Clone, Copy, Debug)]
 pub struct Message {
@@ -109,17 +96,13 @@ impl fmt::Display for Found {
     }
 }
 
-/// Finds every function on every bus.
+/// Finds every function on every bus in PCI segment zero.
 pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
     let PciRoot(platform) = root;
     (0..=u8::MAX)
         .flat_map(|bus| (0..32).map(move |device| (bus, device)))
         .flat_map(move |(bus, device)| {
-            let at = move |function| Address {
-                bus,
-                device,
-                function,
-            };
+            let at = move |function| Address::new(0, bus, device, function);
             // Every device has a function 0.
             let functions = if platform.config_read(at(0), ID) == u32::MAX {
                 0
