@@ -11,12 +11,14 @@ The toolchain is a pinned nightly (`rust-toolchain.toml`); rustup installs it an
 ```sh
 cargo build                # builds the runner, which builds the kernel and wshell as artifact deps
 cargo run                  # boots the kernel in QEMU (needs qemu-system-x86_64)
+cargo run -- --help         # clap options for architecture, machine, firmware and timeout
+cargo run -- --cpus 1       # try the single-processor path
 cargo run --no-default-features  # without optional PCI drivers
 cargo run --release        # wasmi uses a different dispatch loop when optimised; check both
 WASMOS_TIMEOUT=10 cargo run  # QEMU is killed after N seconds (default 60, 0 = no limit)
 ```
 
-`cargo run` exits 0 only if the kernel wrote `driver_qemu_exit::ExitCode::Success` to the isa-debug-exit port. It fails if the kernel reports failure (including any panic), if QEMU exits some other way, or on timeout. QEMU runs with `-no-reboot`, so a triple fault on any processor ends the run straight away ("the machine reset or shut down") instead of rebooting in a loop until the timeout.
+For x86_64, `cargo run` exits 0 only if the kernel wrote `driver_qemu_exit::ExitCode::Success` to the isa-debug-exit port. It fails if the kernel reports failure (including any panic), if QEMU exits some other way, or on timeout. QEMU runs with `-no-reboot`, so a triple fault on any processor ends the run straight away ("the machine reset or shut down") instead of rebooting in a loop until the timeout.
 
 Lint and format. The kernel and the wasm crates must be checked against their own targets. CI runs all of these and fails on any warning:
 
@@ -26,7 +28,7 @@ cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
-cargo clippy -p wasmos -p wasmos-abi -- -D warnings
+cargo clippy -p wasmos -p wasmos-abi --all-targets -- -D warnings
 cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
 ```
 
@@ -35,6 +37,7 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virti
 The kernel binary has no unit-test harness. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
 
 ```sh
+cargo test -p wasmos  # run separately to avoid unifying critical-section restore types
 cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
@@ -42,14 +45,14 @@ MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p 
 
 For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. The futures `kernel_main` joins (e.g. `tick_task`, and `drivers::run`, which fails without a virtio-rng device if that driver is built in) act as boot-time smoke tests.
 
-To check a specific behaviour, temporarily inject code and boot, then revert. Examples used here: a `panic!` to test the failure path, a read from an unmapped address (e.g. `0x7000_0000_0000`) or `mov rsp, <unmapped>; push rax` to test fault reports and the double-fault stack, a `hlt` loop with a short `WASMOS_TIMEOUT` to test hangs, `asm!("int 32")` to fire the timer handler, a bad pointer passed to `wlib::sys::wasmos_print` from wshell to test guest traps, a `loop {}` in wshell to check that the other futures still finish while a guest runs, and not setting `arrived` in `trampoline::enter` to test the processor startup timeout. To try other processor counts or topologies (e.g. `-smp 1`, `-smp 8,sockets=2,cores=2,threads=2`), temporarily change the runner's QEMU arguments in `src/main.rs`.
+To check a specific behaviour, temporarily inject code and boot, then revert. Examples used here: a `panic!` to test the failure path, a read from an unmapped address (e.g. `0x7000_0000_0000`) or `mov rsp, <unmapped>; push rax` to test fault reports and the double-fault stack, a `hlt` loop with a short `WASMOS_TIMEOUT` to test hangs, `asm!("int 32")` to fire the timer handler, a bad pointer passed to `wlib::sys::wasmos_print` from wshell to test guest traps, a `loop {}` in wshell to check that the other futures still finish while a guest runs, and not setting `arrived` in `trampoline::enter` to test the processor startup timeout. Use `cargo run -- --cpus 1` to exercise the single-CPU path. See `README.md` for more runner configurations.
 
 The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `target/ovmf` on first run, so `cargo clean` forces a re-download. To use other images instead (a distribution's OVMF, or when the download can't work, e.g. behind a proxy that re-signs TLS, since `ovmf-prebuilt` only trusts its built-in roots), set both `WASMOS_OVMF_CODE` and `WASMOS_OVMF_VARS` to their paths.
 
 ## Architecture
 
 ### Workspace and build pipeline
-- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). The runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash.
+- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner also boots supplied AArch64 UEFI images on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. The kernel itself remains x86_64 only.
 - `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
 - **Guests** run as futures in `crates/kernel-wasm`. Each `kernel_wasm::run` creates a fresh Wasmi store, validates the module and checks its exported `main() -> ()`. Fuel exhaustion in the entry point yields through `embassy_futures::yield_now` before resuming. The start function has a fixed budget and cannot suspend. The kernel supplies logging and tick sleeps through `kernel_wasm::Host` in `crates/kernel/src/main.rs`. It embeds the shell and schedules an additional instance on CPU 1 when available.
