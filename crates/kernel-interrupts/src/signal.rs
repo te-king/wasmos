@@ -8,12 +8,11 @@ use core::{
 
 use atomic_waker::AtomicWaker;
 
-use crate::context::Context;
-
 /// A zero-allocation, lock-free signal that an interrupt handler can raise
 /// and an async task can `.await`.
 ///
 /// Multiple raises before the task polls are coalesced into a single wakeup.
+#[derive(Default)]
 pub struct IrqSignal {
     pending: AtomicBool,
     waker: AtomicWaker,
@@ -28,12 +27,12 @@ impl IrqSignal {
         }
     }
 
-    /// Raises the signal and wakes any waiting task.
+    /// Raises the signal from task or interrupt context and wakes the waiter.
     ///
     /// The signal itself never allocates or spins. A waiter must supply
     /// a waker that is safe to run in interrupt context.
     #[inline]
-    pub fn raise(&self, _ctx: &impl Context) {
+    pub fn raise(&self) {
         self.pending.store(true, Ordering::Release);
         self.waker.wake();
     }
@@ -61,11 +60,5 @@ impl IrqSignal {
     /// Clears the registered waker, if any.
     pub fn clear_waker(&self) {
         self.waker.take();
-    }
-}
-
-impl Default for IrqSignal {
-    fn default() -> Self {
-        Self::new()
     }
 }

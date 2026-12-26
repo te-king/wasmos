@@ -8,11 +8,16 @@ use std::{
     thread,
 };
 
-use kernel_interrupts::{IrqSignal, TaskContext};
+use kernel_interrupts::IrqSignal;
 
-fn raise(signal: &IrqSignal) {
-    // SAFETY: These tests run on ordinary host threads outside interrupt handlers.
-    signal.raise(&unsafe { TaskContext::new() });
+#[test]
+fn default_signal_starts_clear_and_can_be_raised_from_a_task() {
+    let signal = IrqSignal::default();
+    let mut wait = pin!(signal.wait());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    signal.raise();
+    assert!(wait.poll(&mut cx).is_ready());
 }
 
 #[derive(Default)]
@@ -28,12 +33,12 @@ impl Wake for Count {
 fn early_raises_coalesce_and_each_wait_consumes_one_signal() {
     let signal = IrqSignal::new();
     let mut cx = Context::from_waker(Waker::noop());
-    raise(&signal);
-    raise(&signal);
+    signal.raise();
+    signal.raise();
     assert!(pin!(signal.wait()).poll(&mut cx).is_ready());
     let mut next = pin!(signal.wait());
     assert!(next.as_mut().poll(&mut cx).is_pending());
-    raise(&signal);
+    signal.raise();
     assert!(next.poll(&mut cx).is_ready());
 }
 
@@ -53,8 +58,8 @@ fn remote_raises_wake_only_the_latest_waiter_once() {
     }
     thread::scope(|scope| {
         scope.spawn(|| {
-            raise(&signal);
-            raise(&signal);
+            signal.raise();
+            signal.raise();
         });
     });
     assert_eq!(old.0.load(SeqCst), 0);
@@ -78,7 +83,7 @@ fn clearing_a_cancelled_wait_releases_the_waker_and_preserves_pending_work() {
     }
     signal.clear_waker();
     assert_eq!(Arc::strong_count(&task), 1);
-    raise(&signal);
+    signal.raise();
     assert_eq!(task.0.load(SeqCst), 0);
     signal.clear_waker();
     assert!(
@@ -101,7 +106,7 @@ fn raise_during_registration_is_observed_in_the_same_poll() {
     impl Drop for RaiseOnDrop {
         fn drop(&mut self) {
             if let Some(signal) = self.0.upgrade() {
-                raise(&signal);
+                signal.raise();
             }
         }
     }

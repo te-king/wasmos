@@ -1,9 +1,7 @@
 //! Cross-platform `no_std` interrupt abstractions.
 //!
-//! This crate encodes interrupt safety in Rust's type system so that
-//! critical sections, interrupt-context-only operations, end-of-interrupt
-//! (EOI) completion, and lock-free async wakeups are checked at compile time
-//! on `x86_64` and `aarch64`.
+//! Context markers distinguish interrupt handlers, tasks and critical
+//! sections. Both tasks and handlers can raise lock-free signals.
 
 #![no_std]
 
@@ -14,7 +12,7 @@ pub mod signal;
 pub mod sync;
 
 pub use arch::{disable_interrupts, enable_interrupts, interrupts_enabled, wait_for_interrupt};
-pub use context::{Context, IrqContext, TaskContext, handle};
+pub use context::{IrqContext, TaskContext, handle};
 pub use critical::{CriticalSection, without_interrupts};
 pub use signal::IrqSignal;
 pub use sync::IrqMutex;

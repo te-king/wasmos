@@ -3,10 +3,9 @@ use core::{
     ptr::{self, NonNull},
 };
 
+use kernel_interrupts::IrqMutex;
 use talc::{DefaultBinning, base::Talc, source::Claim};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned, MemoryType};
-
-use crate::sync::IrqMutex;
 
 /// UEFI memory map pages are always 4 KiB, whatever the architecture.
 pub const PAGE_SIZE: usize = 4096;

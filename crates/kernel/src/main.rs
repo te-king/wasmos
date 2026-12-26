@@ -11,7 +11,6 @@ use thiserror::Error;
 mod arch;
 mod drivers;
 mod log;
-mod sync;
 mod work;
 
 use arch::CpuId;
