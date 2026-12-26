@@ -4,20 +4,36 @@
 //! runs one at a time ([`serve`]). [`spawn_on`] hands a future to one of
 //! them, and gives back a [`JoinHandle`] to await its output.
 
-use alloc::boxed::Box;
 use core::convert::Infallible;
 
-use kernel_runtime::{JoinHandle, Mailbox};
+use kernel_runtime::{Executor, JoinHandle, Mailbox, Runtime};
 use spin::Once;
 
-use crate::arch::CpuId;
+use crate::arch::{self, CpuId, WakeTarget};
 
-/// Every processor's mailbox, by id.
-static MAILBOXES: Once<Box<[Mailbox]>> = Once::new();
+static RUNTIME: Once<Runtime<WakeTarget>> = Once::new();
 
-/// Makes a closed mailbox for each of `count` processors.
+/// Set up wake routing and closed mailboxes before the BSP starts polling.
 pub fn init(count: usize) {
-    MAILBOXES.call_once(|| (0..count).map(|_| Mailbox::default()).collect());
+    RUNTIME.call_once(|| Runtime::new(count));
+}
+
+/// Install the root future on the current processor.
+pub fn start(cpu: CpuId, target: WakeTarget, root: impl Future<Output = ()> + 'static) -> Executor {
+    RUNTIME
+        .get()
+        .expect("runtime initialized")
+        .start(cpu.index(), target, root)
+}
+
+// SAFETY: This is the binary's only definition of Embassy's Rust ABI
+// callback. The opaque context is a logical CPU index, never a pointer
+// to dereference. Interrupts and remote CPUs can signal but never poll.
+#[unsafe(export_name = "__pender")]
+fn pend(context: *mut ()) {
+    if let Some(target) = RUNTIME.get().and_then(|runtime| runtime.pend(context)) {
+        arch::wake(target);
+    }
 }
 
 /// Opens `cpu`'s mailbox, once it has started: from then on, its jobs are
@@ -53,5 +69,5 @@ pub async fn serve(cpu: CpuId) -> Infallible {
 }
 
 fn mailbox(cpu: CpuId) -> Option<&'static Mailbox> {
-    MAILBOXES.get()?.get(cpu.index())
+    RUNTIME.get()?.mailbox(cpu.index())
 }

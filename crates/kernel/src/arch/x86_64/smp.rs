@@ -202,7 +202,6 @@ impl Startup {
         timer: &Timer,
         main: fn(Heap<Ap>) -> !,
     ) -> Result<(), Timeout> {
-        work::init(self.processors.iter().count());
         let Some((trampoline, targets)) = self.launch else {
             return Ok(());
         };

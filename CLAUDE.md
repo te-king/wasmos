@@ -57,7 +57,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
-- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), and `wait_for_interrupt` (the executor's idle). What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
+- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `disable_interrupts` for the log. What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
 - Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and shutdown policy.
 - aarch64 is planned: `arch/aarch64/mod.rs` is a placeholder. Building for another target currently stops at a `compile_error!` in `arch/mod.rs`, after all the portable dependencies have compiled.
@@ -75,11 +75,21 @@ let (clock, pci) = heap
     .init_cpu()           // own GDT + TSS, per-CPU block, then IDT, LAPIC (timer stopped), sti; logs "online"
     .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `kernel-time`; also makes the one PciRoot
 let local = clock.local();
-finish(Executor::new(WakeTarget::current(local)).block_on(clock.service.serve( async |timer| {
-    startup?.start(local, timer, ap_main).await?; // times IPIs in ticks
-    kernel_main(timer, pci).await?;
-    ..
-})))
+// SAFETY: The BSP is now in normal task context.
+let task_context = unsafe { TaskContext::new() };
+let startup = match startup {
+    Ok(startup) => startup,
+    Err(err) => finish(Err(KernelError::Prepare(err))),
+};
+work::init(startup.processors.iter().count());
+run(local, task_context, async move {
+    let result = clock.service.serve(async move |timer| {
+        startup.start(local, timer, ap_main).await?;
+        kernel_main(timer, pci).await?;
+        Ok::<_, KernelError>(())
+    }).await;
+    finish(result)
+})
 ```
 
 - Anything that needs a stage should take its token (as `smp::prepare` takes `&BootServices`) rather than rely on call order. The `unsafe` steps live inside the transitions, each with its own `SAFETY` comment.
@@ -91,7 +101,7 @@ finish(Executor::new(WakeTarget::current(local)).block_on(clock.service.serve( a
 - Tokens carry a role, `Bsp` or `Ap`. `exit()` gives `Heap<Bsp>`; application processors run the same chain from `Heap<Ap>` to `Interrupts<Ap>`, started after `exit()`, so `trampoline::enter` makes their token (`Heap::application_processor(id)`, unsafe) and passes it to `ap_main`. The role holds the processor's `CpuId` (the BSP is `CpuId::BSP`), so `init_cpu` takes no argument. BSP-only steps exist only for `Bsp`: `start_clock` on `Interrupts<Bsp>`, so an AP can't reach `Clock` at all.
 
 ### Application processors (`smp.rs`, `trampoline.rs`)
-- Every application processor joins an executor on startup: `ap_main` brings it online, then runs `work::serve(id)` as its root future. That runs the jobs in the processor's mailbox one at a time, and halts in between (its timer is stopped, so only a wake-up IPI ends the halt). `work::spawn_on(cpu, future)` hands a `Send` future to a processor and returns a `JoinHandle` for its output, or `None` if that processor hasn't started. `Startup::start` makes the mailboxes (`work::init`) and opens each once its processor has arrived (`work::open`), so jobs handed over early wait for it.
+- Every application processor joins an executor on startup: `ap_main` brings it online, then runs `work::serve(id)` as its root future. That runs the jobs in the processor's mailbox one at a time, and halts in between (its timer is stopped, so only a wake-up IPI ends the halt). `work::spawn_on(cpu, future)` hands a `Send` future to a processor and returns a `JoinHandle` for its output, or `None` if that processor hasn't started. `bsp_main` sets up the runtime and mailboxes with `work::init` before the first spawn. `Startup::start` opens each AP mailbox on arrival with `work::open`, so jobs can queue before the worker polls.
 - `kernel-runtime` owns the growable per-CPU FIFO. `Mailbox::take_worker` grants exactly one worker and `Worker::serve` consumes it. The worker can be claimed before the BSP opens the mailbox. Dropping the worker permanently closes the mailbox and cancels running and queued jobs. `JoinHandle` uses a no_std `futures_channel::oneshot` and returns `Err(JoinError::Cancelled)` on cancellation. Dropping the handle detaches its job.
 - Each mailbox uses an Embassy `Signal` to wake the worker. Notifications may coalesce. The queue and signal use Maitake spinlocks in task context. Interrupts keep using `IrqSignal`. Embassy clones wakers while holding a signal lock, so executor waker clones must remain free of callbacks into these signals.
 - UEFI MP Services only runs code on application processors until boot services are exited, after which the firmware parks them again. So it is only used for discovery. The kernel starts them itself with INIT and startup IPIs.
@@ -117,8 +127,9 @@ finish(Executor::new(WakeTarget::current(local)).block_on(clock.service.serve( a
 - Anything a handler wakes must be interrupt-safe (lock-free). Logic belongs in async tasks.
 - `kernel-time` provides the single Embassy time driver. Only the BSP runs its LAPIC timer. Each interrupt advances the atomic tick count and raises an `IrqSignal`. Boot takes the sole `kernel_time::Clock` and consumes it in `serve`, which dispatches alarms alongside kernel work. The static `Timer` handle can be shared across processors while the service runs.
 - The nominal 100 Hz rate is uncalibrated. Use ticks for guest sleeps and driver timeouts. `sleep(n)` waits until the next tick plus n full periods, `next_tick()` waits for one tick, and `within` checks through the deadline. The driver keeps the earliest deadline per equivalent waker. Cancellation may leave a registration until that deadline. Polling the task again schedules any remaining alarms. Only task code locks the growable list, and it wakes tasks after unlocking.
-- `Executor::block_on` runs one root future and halts the processor (`enable_and_hlt`) while it's pending. It takes `&mut self`, so it can't be re-entered on the same executor, whose wake-ups a nested call could swallow; each processor has its own executor (`Executor::new(WakeTarget::current(local))`). There is no task spawning within a processor: concurrency comes from composing futures with `embassy-futures` (`join`, `select`); across processors, from `work::spawn_on`.
-- Its waker points at a leaked `Wake` (a waker can outlive any one `block_on`: the timer keeps the last one): the executor's flag and its `WakeTarget`. Waking sets the flag, then calls `arch::wake`, which sends a wake-up IPI (vector 35, whose handler only acknowledges it) if the executor's processor isn't the current one, since it may be halted. The waker never allocates or frees, even when woken from an interrupt handler.
+- `kernel_runtime::Runtime` starts one `embassy_executor::raw::Executor` and one permanent root task per processor. Embassy owns the task wakers and runnable queue. The root can hold processor-local state. Futures within it use `embassy-futures` for concurrency. Dynamic jobs use `work::spawn_on` and share the mailbox worker's task storage.
+- Register the CPU's `WakeTarget` in an Embassy Sync `OnceLock` before spawning, since spawn immediately calls `__pender`. The callback in `work.rs` uses the logical CPU index to look up the target without locking, sets readiness and calls `arch::wake`. A remote wake sends an IPI on vector 35. The handler only acknowledges it.
+- Only the owning CPU polls the executor. `Executor::poll` clears readiness before polling so wakes during the poll survive. The platform loop checks `is_pending` with interrupts masked in `kernel_interrupts::wait_for_interrupt` before enabling interrupts and halting. Keep polling out of `__pender` and interrupt handlers.
 - `arch/x86_64/critical.rs` supplies the global `critical-section` hooks required when linking Embassy Sync on UEFI. They mask interrupts and use the unique GS base installed by `cpu::init` for nested ownership across CPUs. Keep them out of early startup, NMI and fault handlers. Debug boots exercise interrupt restoration on every processor. When an AP is available it holds the global section until the BSP observes contention, then both check ownership and interrupt restoration.
 - Data that interrupt handlers can reach and that more than one processor shares goes behind a `sync::IrqMutex`: a spin lock that disables this processor's interrupts while held, so a handler can never spin on a lock its own processor holds. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`mem.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
 

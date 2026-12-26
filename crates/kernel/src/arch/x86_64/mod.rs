@@ -1,4 +1,4 @@
-use core::fmt::Display;
+use core::{convert::Infallible, fmt::Display};
 
 #[cfg(feature = "qemu-exit")]
 use driver_qemu_exit::ExitCode;
@@ -7,7 +7,7 @@ use thiserror::Error;
 use uefi::{Status, entry, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
-use crate::{executor::Executor, kernel_main, log, logln, work};
+use crate::{kernel_main, log, logln, work};
 
 mod boot;
 mod cpu;
@@ -25,7 +25,7 @@ mod trampoline;
 pub use cpu::CpuId;
 pub use driver_uart16550::{Console, EmergencyConsole};
 pub use int::{WakeTarget, wake};
-pub use kernel_interrupts::{disable_interrupts, wait_for_interrupt};
+pub use kernel_interrupts::disable_interrupts;
 
 #[entry]
 fn main() -> Status {
@@ -44,18 +44,23 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
     // running in normal kernel task context.
     let task_context = unsafe { TaskContext::new() };
 
-    if let Ok(startup) = &startup {
-        log!("{}", startup.processors);
-    }
-
-    finish(Executor::new(WakeTarget::current(local)).block_on(
-        &task_context,
-        clock.service.serve(async |timer| {
-            startup?.start(local, timer, ap_main).await?;
-            kernel_main(timer, pci).await?;
-            Ok::<_, KernelError>(())
-        }),
-    ))
+    let startup = match startup {
+        Ok(startup) => startup,
+        Err(err) => finish(Err(KernelError::Prepare(err))),
+    };
+    log!("{}", startup.processors);
+    work::init(startup.processors.iter().count());
+    run(local, task_context, async move {
+        let result = clock
+            .service
+            .serve(async move |timer| {
+                startup.start(local, timer, ap_main).await?;
+                kernel_main(timer, pci).await?;
+                Ok::<_, KernelError>(())
+            })
+            .await;
+        finish(result)
+    })
 }
 
 /// Why the kernel failed.
@@ -77,7 +82,24 @@ fn ap_main(heap: boot::Heap<boot::Ap>) -> ! {
     // and is running in normal kernel task context.
     let task_context = unsafe { TaskContext::new() };
     // Its timer is stopped, so it sleeps until a job comes, with a wake-up.
-    match Executor::new(WakeTarget::current(local)).block_on(&task_context, work::serve(local.id())) {}
+    run(local, task_context, work::serve(local.id()))
+}
+
+/// Both entry points reach this loop in normal task context.
+fn run(
+    local: cpu::Local,
+    context: TaskContext,
+    root: impl Future<Output = Infallible> + 'static,
+) -> ! {
+    let mut executor = work::start(local.id(), WakeTarget::current(local), async move {
+        match root.await {}
+    });
+    loop {
+        executor.poll();
+        // SAFETY: This processor is in task context and holds no critical
+        // section across the wait. Check readiness with interrupts masked.
+        unsafe { kernel_interrupts::wait_for_interrupt(&context, || executor.is_pending()) };
+    }
 }
 
 /// Ends the kernel with its result. This is the only place that decides

@@ -12,10 +12,7 @@
 //!   `CpuId::BSP`, and `CpuId::index`, its position.
 //! - `WakeTarget`, `wake`: the processor an executor runs on, and making it
 //!   notice a wake-up even if it's halted.
-//! - `interrupts_enabled`, `enable_interrupts`, `disable_interrupts`: this
-//!   processor's interrupt masking, which `sync::IrqMutex` saves and
-//!   restores.
-//! - `wait_for_interrupt`: the executor's idle loop.
+//! - `disable_interrupts` masks interrupts on this processor.
 //!
 //! The boot sequence must also implement `kernel_devices::Platform`, and pass
 //! `kernel_main` the `PciRoot` made from it.
@@ -27,6 +24,4 @@ mod imp;
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
-pub use imp::{
-    Console, CpuId, EmergencyConsole, WakeTarget, disable_interrupts, wait_for_interrupt, wake,
-};
+pub use imp::{Console, CpuId, EmergencyConsole, WakeTarget, disable_interrupts, wake};
