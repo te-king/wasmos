@@ -1,8 +1,9 @@
 use core::fmt::Display;
 
+#[cfg(feature = "qemu-exit")]
+use driver_qemu_exit::ExitCode;
 use kernel_interrupts::TaskContext;
 use thiserror::Error;
-use uart_16550::{Uart16550Tty, backend::PioBackend};
 use uefi::{Status, entry, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
@@ -10,26 +11,21 @@ use crate::{executor::Executor, kernel_main, log, logln, timer, work};
 
 mod boot;
 mod cpu;
-mod emergency;
 mod exception;
 mod gdt;
 mod int;
 mod mem;
 mod panic;
 mod pci;
-mod qemu;
 mod smp;
 mod stack;
 mod trampoline;
 
 pub use boot::Clock;
 pub use cpu::CpuId;
-pub use emergency::EmergencyConsole;
+pub use driver_uart16550::{Console, EmergencyConsole};
 pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::{disable_interrupts, wait_for_interrupt};
-
-/// The kernel log's serial port: COM1, through port I/O.
-pub type Console = Uart16550Tty<PioBackend>;
 
 #[entry]
 fn main() -> Status {
@@ -93,7 +89,11 @@ fn ap_main(heap: boot::Heap<boot::Ap>) -> ! {
 fn finish(result: Result<(), impl Display>) -> ! {
     match result {
         Ok(()) => {
-            qemu::exit_qemu(qemu::QemuExitCode::Success);
+            #[cfg(feature = "qemu-exit")]
+            // SAFETY: The runner reserves the debug-exit port for this build.
+            unsafe {
+                ExitCode::Success.exit()
+            };
             uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
         }
         Err(err) => {
@@ -106,7 +106,11 @@ fn finish(result: Result<(), impl Display>) -> ! {
 /// Ends the kernel in failure, once the failure has been logged: under QEMU
 /// the debug-exit port ends the emulator, and elsewhere this processor halts.
 fn fail() -> ! {
-    qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    #[cfg(feature = "qemu-exit")]
+    // SAFETY: The runner reserves the debug-exit port for this build.
+    unsafe {
+        ExitCode::Failed.exit()
+    };
     halt()
 }
 

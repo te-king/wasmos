@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = ["virtio-rng"]
 # Device drivers.
+qemu-exit = ["dep:driver-qemu-exit"]
 virtio-rng = ["dep:driver-virtio-rng"]
 
 [dependencies]
@@ -24,7 +25,6 @@ futures-util = { version = "0.3.34", default-features = false }
 kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
 wasmos-abi = { path = "../abi" }
-uart_16550 = "0.8.1"
 
 # device drivers
 driver-virtio-rng = { path = "../driver-virtio-rng", optional = true }
@@ -33,5 +33,7 @@ driver-virtio-rng = { path = "../driver-virtio-rng", optional = true }
 wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknown" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+driver-uart16550 = { path = "../driver-uart16550" }
+driver-qemu-exit = { path = "../driver-qemu-exit", optional = true }
 x2apic = "0.5.0"
 x86_64 = "0.15.5"

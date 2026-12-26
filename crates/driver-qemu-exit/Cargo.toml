@@ -1,0 +1,7 @@
+[package]
+name = "driver-qemu-exit"
+version = "0.1.0"
+edition = "2024"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "uefi"))'.dependencies]
+x86_64 = "0.15.5"

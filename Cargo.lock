@@ -174,6 +174,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-qemu-exit"
+version = "0.1.0"
+dependencies = [
+ "x86_64",
+]
+
+[[package]]
+name = "driver-uart16550"
+version = "0.1.0"
+dependencies = [
+ "uart_16550",
+ "x86_64",
+]
+
+[[package]]
 name = "driver-virtio-rng"
 version = "0.1.0"
 dependencies = [
@@ -333,6 +348,8 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "driver-qemu-exit",
+ "driver-uart16550",
  "driver-virtio-rng",
  "futures-util",
  "kernel-devices",
@@ -340,7 +357,6 @@ dependencies = [
  "spin 0.12.3",
  "talc",
  "thiserror",
- "uart_16550",
  "uefi",
  "wasmi",
  "wasmos-abi",
@@ -950,6 +966,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1da273f7d8d9a37950980a0b75e680169c4cc47de6ed7dccf3749cbaf5976e2"
 dependencies = [
  "bitflags 2.13.2",
+ "embedded-io",
 ]
 
 [[package]]
@@ -1163,11 +1180,11 @@ name = "wasmos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "driver-qemu-exit",
  "kernel",
  "ovmf-prebuilt",
  "tempfile",
  "wait-timeout",
- "wasmos-abi",
 ]
 
 [[package]]

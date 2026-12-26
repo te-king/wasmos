@@ -7,6 +7,8 @@ edition = "2024"
 resolver = "3"
 members = [
     "crates/abi",
+    "crates/driver-qemu-exit",
+    "crates/driver-uart16550",
     "crates/driver-virtio-rng",
     "crates/kernel",
     "crates/kernel-devices",
@@ -18,15 +20,15 @@ members = [
 
 [features]
 default = ["virtio-rng"]
-# The kernel's device drivers. `--no-default-features` builds it without any.
+# Optional PCI drivers. The runner always uses serial output and debug-exit.
 virtio-rng = ["kernel/virtio-rng"]
 
 [dependencies]
 ovmf-prebuilt = "0.2.9"
 tempfile = "3.27"
 anyhow = "1"
-wasmos-abi = { path = "crates/abi" }
+driver-qemu-exit = { path = "crates/driver-qemu-exit" }
 wait-timeout = "0.2.1"
 
 [build-dependencies]
-kernel = { path = "crates/kernel", artifact = "bin", target = "x86_64-unknown-uefi", default-features = false }
+kernel = { path = "crates/kernel", artifact = "bin", target = "x86_64-unknown-uefi", default-features = false, features = ["qemu-exit"] }

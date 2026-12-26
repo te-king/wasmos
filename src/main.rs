@@ -5,14 +5,14 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use driver_qemu_exit::{ExitCode, PORT};
 use ovmf_prebuilt::{Arch, FileType, Prebuilt, Source};
 use tempfile::TempDir;
 use wait_timeout::ChildExt;
-use wasmos_abi::qemu;
 
 // What QEMU exits with once the kernel reports through the debug-exit device.
-const QEMU_EXIT_SUCCESS: i32 = qemu::status(qemu::SUCCESS);
-const QEMU_EXIT_FAILED: i32 = qemu::status(qemu::FAILURE);
+const QEMU_EXIT_SUCCESS: i32 = ExitCode::Success.status();
+const QEMU_EXIT_FAILED: i32 = ExitCode::Failed.status();
 
 // How long QEMU may run before it is killed. Override (in seconds) with
 // `WASMOS_TIMEOUT`; a value of 0 disables the timeout.
@@ -56,7 +56,7 @@ fn qemu_args(code: &Path, vars: &Path, drive: &Path) -> Vec<String> {
         "-nodefaults -display none -serial stdio -smp {CPUS} -no-reboot \
          -device isa-debug-exit,iobase={:#x},iosize=0x04 \
          -device virtio-rng-pci,disable-legacy=on",
-        qemu::PORT
+        PORT
     )
     .split_whitespace()
     .map(String::from)
