@@ -8,14 +8,10 @@ extern crate alloc;
 
 mod executor;
 pub use executor::{Executor, Runtime};
+pub use futures_channel::oneshot::{Canceled as JoinError, Receiver as JoinHandle};
 
 use alloc::{boxed::Box, collections::VecDeque};
-use core::{
-    convert::Infallible,
-    mem,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use core::{convert::Infallible, mem, pin::Pin};
 
 use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 use futures_channel::oneshot;
@@ -75,6 +71,10 @@ impl Mailbox {
     }
 
     /// Queue a future immediately, or return `None` if the mailbox is closed.
+    ///
+    /// Await the [`JoinHandle`] for the result. If the worker stops before
+    /// sending it, the handle returns `Err(JoinError)`. Dropping or closing
+    /// the handle leaves the job running.
     pub fn spawn<T: Send + 'static>(
         &self,
         future: impl Future<Output = T> + Send + 'static,
@@ -96,7 +96,7 @@ impl Mailbox {
             })
             .ok()?;
         self.ready.signal(());
-        Some(JoinHandle(result))
+        Some(result)
     }
 }
 
@@ -130,26 +130,5 @@ impl Drop for Worker<'_> {
         // outside the lock. The service future owns the in-flight sender.
         self.0.ready.signal(());
         drop(jobs);
-    }
-}
-
-/// Why a job couldn't return its result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JoinError {
-    /// The worker stopped before the job completed.
-    Cancelled,
-}
-
-/// Await a job's result. Dropping the handle leaves the job running.
-#[must_use = "dropping the handle detaches the job"]
-pub struct JoinHandle<T>(oneshot::Receiver<T>);
-
-impl<T> Future for JoinHandle<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().0)
-            .poll(cx)
-            .map_err(|_| JoinError::Cancelled)
     }
 }
