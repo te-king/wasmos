@@ -8,8 +8,6 @@
 //! - `Console`: the serial port type the kernel log writes to.
 //! - `EmergencyConsole`: writes to the same port without the log's lock, for
 //!   a panic while it's held.
-//! - `Clock`: proof that the kernel's clock is running, so `timer::tick`
-//!   is being called. Only the boot sequence can make one.
 //! - `CpuId`: a processor's logical index, the bootstrap processor being
 //!   `CpuId::BSP`, and `CpuId::index`, its position.
 //! - `WakeTarget`, `wake`: the processor an executor runs on, and making it
@@ -30,6 +28,5 @@ mod imp;
 compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
 
 pub use imp::{
-    Clock, Console, CpuId, EmergencyConsole, WakeTarget, disable_interrupts, wait_for_interrupt,
-    wake,
+    Console, CpuId, EmergencyConsole, WakeTarget, disable_interrupts, wait_for_interrupt, wake,
 };

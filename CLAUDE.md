@@ -27,7 +27,7 @@ cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit --all-targets -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time --all-targets -- -D warnings
 ```
 
 ### Testing
@@ -35,7 +35,7 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virti
 The kernel itself has no unit-test harness. The queue, PCI transport and entropy reader are tested on the host against fake devices:
 
 ```sh
-cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit
+cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
@@ -57,7 +57,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
-- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `Clock` (proof the kernel's clock is running), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), and `wait_for_interrupt` (the executor's idle). What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
+- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), and `wait_for_interrupt` (the executor's idle). What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
 - Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and shutdown policy.
 - aarch64 is planned: `arch/aarch64/mod.rs` is a placeholder. Building for another target currently stops at a `compile_error!` in `arch/mod.rs`, after all the portable dependencies have compiled.
@@ -71,11 +71,11 @@ let startup = smp::prepare(&firmware); // needs boot services: MP Services, and 
 firmware.exit(|heap| bsp_main(heap, startup)); // exit boot services, mask legacy PIC, serial log,
                                                 // memory map -> allocator, then leave the firmware's stack for good
 // in bsp_main:
-let (mut clock, pci) = heap
+let (clock, pci) = heap
     .init_cpu()           // own GDT + TSS, per-CPU block, then IDT, LAPIC (timer stopped), sti; logs "online"
-    .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `timer`; also makes the one PciRoot
+    .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `kernel-time`; also makes the one PciRoot
 let local = clock.local();
-finish(Executor::new(WakeTarget::current(local)).block_on(timer::serve(&mut clock, async |timer| {
+finish(Executor::new(WakeTarget::current(local)).block_on(clock.service.serve( async |timer| {
     startup?.start(local, timer, ap_main).await?; // times IPIs in ticks
     kernel_main(timer, pci).await?;
     ..
@@ -113,7 +113,8 @@ finish(Executor::new(WakeTarget::current(local)).block_on(timer::serve(&mut cloc
 ### Interrupts and async
 - Handlers (`int.rs`) do the minimum: record the event and wake a waker, inside `serve`, which sends the EOI afterwards. The spurious handler must not EOI, so it doesn't use it.
 - Anything a handler wakes must be interrupt-safe (lock-free). Logic belongs in async tasks.
-- Ticks are about 100 Hz under QEMU, not calibrated. `timer::serve(&mut clock, async |timer| ...)` runs the rest of the kernel with a `&Timer` (`sleep(periods)`, `next_tick()`, `within(periods, done)`), while a service future alongside it owns the ticks and wakes each sleeper whose deadline has passed. The `Clock` token (`arch::Clock`, made only by `start_clock`) proves ticks are coming, and `serve` borrows it mutably, so the service is the only consumer of ticks, checked at compile time (the waker slot holds one task). `serve` leaks the `Timer`, so work on other processors can sleep on it too (`&'static Timer`). It's only served while `serve` runs, which is until the kernel ends. Its sleepers are behind an `IrqMutex`, so it's `Sync`, and the service wakes sleepers on any processor. `kernel_main` and `Startup::start` take `&Timer`. Every timer interrupt counts as a tick, so only the BSP runs its LAPIC timer (`start_clock`). `install_local_apic` stops the timer that x2apic's `enable` starts, which it does on application processors too.
+- `kernel-time` provides the single Embassy time driver. Only the BSP runs its LAPIC timer. Each interrupt advances the atomic tick count and raises an `IrqSignal`. Boot takes the sole `kernel_time::Clock` and consumes it in `serve`, which dispatches alarms alongside kernel work. The static `Timer` handle can be shared across processors while the service runs.
+- The nominal 100 Hz rate is uncalibrated. Use ticks for guest sleeps and driver timeouts. `sleep(n)` waits until the next tick plus n full periods, `next_tick()` waits for one tick, and `within` checks through the deadline. The driver keeps the earliest deadline per equivalent waker. Cancellation may leave a registration until that deadline. Polling the task again schedules any remaining alarms. Only task code locks the growable list, and it wakes tasks after unlocking.
 - `Executor::block_on` runs one root future and halts the processor (`enable_and_hlt`) while it's pending. It takes `&mut self`, so it can't be re-entered on the same executor, whose wake-ups a nested call could swallow; each processor has its own executor (`Executor::new(WakeTarget::current(local))`). There is no task spawning within a processor: concurrency comes from composing futures (`join`, `select`); across processors, from `work::spawn_on`.
 - Its waker points at a leaked `Wake` (a waker can outlive any one `block_on`: the timer keeps the last one): the executor's flag and its `WakeTarget`. Waking sets the flag, then calls `arch::wake`, which sends a wake-up IPI (vector 35, whose handler only acknowledges it) if the executor's processor isn't the current one, since it may be halted. The waker never allocates or frees, even when woken from an interrupt handler.
 - Data that interrupt handlers can reach and that more than one processor shares goes behind a `sync::IrqMutex`: a spin lock that disables this processor's interrupts while held, so a handler can never spin on a lock its own processor holds. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`mem.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
@@ -131,7 +132,7 @@ The rule is that whoever can stop a device owns all the memory it can reach. A b
 - **Entropy:** `&Entropy` implements `embedded_io_async::Read`. Nonempty reads wait for capacity with the FIFO semaphore in `Running::fill_wait`. Each descriptor stays reserved until both the device and the caller release it. `Running::fill` and `random::<N>()` still report a full queue immediately. Exact reads and `random::<N>()` reuse a bounded DMA allocation across short responses. The device never sees the caller's slice.
 - **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, then `Prepared`. `Prepared::start` safely pairs the stopped transport with its negotiated queue. The low-level `Running::start` is unsafe because the caller must establish queue size and DMA compatibility.
 - **Interrupts** are MSI-X only, on vectors 48 to 63, which are never reused, so a late interrupt can't reach another driver. The handler only raises the vector's `IrqSignal`. `Interrupt::serve` runs a driver's service function first and then after every interrupt, so an event can't be missed.
-- **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `timer::serve`: it serves the interrupts while the work runs, and retains DMA memory if shutdown cannot be confirmed.
+- **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `kernel_time::Clock::serve`: it serves the interrupts while the work runs, and retains DMA memory if shutdown cannot be confirmed.
 - **Limits so far:** one queue per device, of single device-writable buffers; modern virtio devices only; no IOMMU. Shared driver traits should wait for a second driver to show what's common.
 
 ### Dependency notes

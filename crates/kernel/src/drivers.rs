@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use kernel_devices::pci::{self, Found, PciRoot};
 use thiserror::Error;
 
-use crate::{logln, timer::Timer};
+use crate::logln;
+use kernel_time::Timer;
 
 /// Why a driver failed.
 #[derive(Debug, Error)]

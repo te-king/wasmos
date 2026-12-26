@@ -7,7 +7,7 @@ use thiserror::Error;
 use uefi::{Status, entry, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
-use crate::{executor::Executor, kernel_main, log, logln, timer, work};
+use crate::{executor::Executor, kernel_main, log, logln, work};
 
 mod boot;
 mod cpu;
@@ -21,7 +21,6 @@ mod smp;
 mod stack;
 mod trampoline;
 
-pub use boot::Clock;
 pub use cpu::CpuId;
 pub use driver_uart16550::{Console, EmergencyConsole};
 pub use int::{WakeTarget, wake};
@@ -38,7 +37,7 @@ fn main() -> Status {
 
 /// Where the bootstrap processor goes once it has left the firmware.
 fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::PrepareError>) -> ! {
-    let (mut clock, pci) = heap.init_cpu().start_clock();
+    let (clock, pci) = heap.init_cpu().start_clock();
     let local = clock.local();
     // SAFETY: The bootstrap processor has left firmware startup and is
     // running in normal kernel task context.
@@ -50,7 +49,7 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
 
     finish(Executor::new(WakeTarget::current(local)).block_on(
         &task_context,
-        timer::serve(&mut clock, async |timer| {
+        clock.service.serve(async |timer| {
             startup?.start(local, timer, ap_main).await?;
             kernel_main(timer, pci).await?;
             Ok::<_, KernelError>(())

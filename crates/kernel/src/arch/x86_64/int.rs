@@ -243,7 +243,7 @@ pub unsafe fn serve(body: impl FnOnce(&IrqContext<'_>)) {
 
 extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
     // SAFETY: This is the timer's handler, and the local APIC delivers it.
-    unsafe { serve(crate::timer::tick) };
+    unsafe { serve(kernel_time::tick) };
 }
 
 extern "x86-interrupt" fn error_handler(stack_frame: InterruptStackFrame) {

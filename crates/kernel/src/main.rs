@@ -21,11 +21,10 @@ mod guest;
 mod host;
 mod log;
 mod sync;
-mod timer;
 mod work;
 
 use arch::CpuId;
-use timer::Timer;
+use kernel_time::Timer;
 
 const WSHELL: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_WSHELL"));
 
@@ -70,7 +69,7 @@ async fn tick_task(timer: &Timer) {
     let seen: Vec<u64> = stream::iter(0..3)
         .then(|_| async {
             timer.next_tick().await;
-            timer::now()
+            kernel_time::now()
         })
         .collect()
         .await;

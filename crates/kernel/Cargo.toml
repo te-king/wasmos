@@ -24,6 +24,7 @@ thiserror = { version = "2.0.21", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
 kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
+kernel-time = { path = "../kernel-time" }
 wasmos-abi = { path = "../abi" }
 
 # device drivers
