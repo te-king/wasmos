@@ -1,19 +1,21 @@
 //! A queue in use by a device, and the requests made on it.
 
+use alloc::{sync::Arc, task::Wake};
 use core::{
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     mem::ManuallyDrop,
-    pin::Pin,
-    task::{Context, Poll},
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker},
 };
 
+use maitake_sync::{Semaphore, semaphore::Permit};
 use spin::Mutex;
 use thiserror::Error;
 
 use crate::{
     dma::{Buffer, Dma, DmaError, Filled},
-    queue::{Broken, Queue, Rings},
+    queue::{Broken, Queue, Release, Rings},
 };
 
 /// The device side of a queue: what a transport such as virtio-pci provides.
@@ -44,6 +46,9 @@ pub unsafe trait Device {
 /// A queue that a device is running on. Dropping it stops the device.
 pub struct Running<D: Device> {
     dma: Dma,
+    // One permit per free descriptor, including those reserved by waiters.
+    // Return it only once both the device and the request are finished.
+    slots: Semaphore,
     // Interrupt handlers never touch this, only the tasks they wake, so it
     // doesn't need to hold interrupts off.
     state: Mutex<State<D>>,
@@ -62,6 +67,40 @@ pub enum FillError {
     Full(Buffer),
     #[error("the device cannot reach the whole buffer")]
     Unreachable(Buffer),
+}
+
+// maitake-sync clones and replaces wakers under its waiter lock. A custom
+// waker can re-enter finish() and return a permit, so keep the task's own
+// clone/drop callbacks outside that lock. Only contended submissions need
+// a forwarding waker.
+struct Forward(Waker);
+
+impl Wake for Forward {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+    }
+}
+
+async fn reserve(slots: &Semaphore) -> Permit<'_> {
+    if let Ok(permit) = slots.try_acquire(1) {
+        return permit;
+    }
+
+    let mut previous: Option<Arc<Forward>> = None;
+    let mut acquire = pin!(slots.acquire(1));
+    poll_fn(|cx| {
+        let next = match &previous {
+            Some(old) if old.0.will_wake(cx.waker()) => old.clone(),
+            _ => Arc::new(Forward(cx.waker().clone())),
+        };
+        let waker = Waker::from(next.clone());
+        let result = acquire.as_mut().poll(&mut Context::from_waker(&waker));
+        // Keep the previous waker alive until replacement has finished.
+        previous = Some(next);
+        result
+    })
+    .await
+    .expect("the queue never closes its semaphore")
 }
 
 impl<D: Device> Running<D> {
@@ -83,6 +122,7 @@ impl<D: Device> Running<D> {
         // Made first, so that the device is stopped if `start` panics.
         let mut running = Running {
             dma: queue.dma(),
+            slots: Semaphore::new(usize::from(queue.rings().size)),
             state: Mutex::new(State {
                 device,
                 queue: ManuallyDrop::new(queue),
@@ -113,16 +153,34 @@ impl<D: Device> Running<D> {
         let Some(address) = self.dma.address(buffer.region()) else {
             return Err(FillError::Unreachable(buffer));
         };
+        let Ok(permit) = self.slots.try_acquire(1) else {
+            return Err(FillError::Full(buffer));
+        };
+        Ok(self.submit(permit, buffer, address))
+    }
+
+    /// Wait for a descriptor in FIFO order, then submit the buffer.
+    /// Dropping a pending wait cancels the reservation without starting DMA.
+    /// An unreachable buffer fails immediately, even when the queue is full.
+    pub async fn fill_wait(&self, buffer: Buffer) -> Result<Request<'_, D>, FillError> {
+        let Some(address) = self.dma.address(buffer.region()) else {
+            return Err(FillError::Unreachable(buffer));
+        };
+        let permit = reserve(&self.slots).await;
+        Ok(self.submit(permit, buffer, address))
+    }
+
+    fn submit(&self, permit: Permit<'_>, buffer: Buffer, address: u64) -> Request<'_, D> {
         let mut state = self.state.lock();
-        let id = state
-            .queue
-            .submit(buffer, address)
-            .map_err(FillError::Full)?;
+        let id = state.queue.submit(buffer, address);
+        // The slot now accounts for this permit, even if the future is
+        // abandoned. Only a transition to Free returns it to the semaphore.
+        permit.forget();
         state.device.notify();
-        Ok(Request {
+        Request {
             running: self,
             id: Some(id),
-        })
+        }
     }
 
     /// Finishes the requests whose buffers the device has given back. Call
@@ -135,8 +193,9 @@ impl<D: Device> Running<D> {
             // Its own statement, so the lock is released before waking.
             let used = self.state.lock().queue.take_used()?;
             match used {
-                Some(Some(waker)) => waker.wake(),
-                Some(None) => {}
+                Some(Release::Free) => self.slots.add_permits(1),
+                Some(Release::Retained(Some(waker))) => waker.wake(),
+                Some(Release::Retained(None)) => {}
                 None => return Ok(()),
             }
         }
@@ -175,6 +234,7 @@ impl<D: Device> Future for Request<'_, D> {
         let result = self.running.state.lock().queue.poll(id, &mut waker);
         if result.is_ready() {
             self.id = None;
+            self.running.slots.add_permits(1);
         }
         result
     }
@@ -183,8 +243,11 @@ impl<D: Device> Future for Request<'_, D> {
 impl<D: Device> Drop for Request<'_, D> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            let retired = self.running.state.lock().queue.abandon(id);
-            drop(retired);
+            let released = self.running.state.lock().queue.abandon(id);
+            match released {
+                Release::Free => self.running.slots.add_permits(1),
+                Release::Retained(waker) => drop(waker),
+            }
         }
     }
 }

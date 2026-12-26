@@ -423,36 +423,82 @@ fn embedded_reader_returns_short_reads_and_reuses_dma_for_exact_reads() {
 }
 
 #[test]
-fn cancelled_read_keeps_dma_away_from_the_callers_slice() {
+fn read_waits_for_a_cancelled_request_without_exposing_the_callers_slice() {
     let fake = rng();
-    let run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(driver_virtio_rng::serve(
         fake.claim(),
         &Now,
         async |mut reader| {
             let mut dst = [0; 4];
             {
-                let read = pin!(reader.read(&mut dst));
+                let first = pin!(reader.read(&mut dst));
                 assert!(
-                    read.poll(&mut Context::from_waker(Waker::noop()))
+                    first
+                        .poll(&mut Context::from_waker(Waker::noop()))
                         .is_pending()
                 );
             }
-            // The caller can reuse its memory immediately, even though the
-            // abandoned request still occupies the device's only slot.
             dst.fill(0xAB);
             assert!(matches!(
-                reader.read(&mut dst).await,
+                reader.random::<1>().await,
                 Err(driver_virtio_rng::Error::Full(_))
             ));
-            // SAFETY: The abandoned descriptor is still owned by the queue.
-            unsafe { complete(fake, b"late", 4) };
-            dst
+            assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+            reader.read_exact(&mut []).await.unwrap();
+            let count = reader.read(&mut dst).await.unwrap();
+            (count, dst)
         }
     ));
-    let Poll::Ready(Ok(dst)) = run.poll(&mut Context::from_waker(Waker::noop())) else {
-        panic!("the cancelled read should leave the queue full");
-    };
-    assert_eq!(dst, [0xAB; 4]);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    // SAFETY: Cancelling did not release the device's only descriptor.
+    unsafe { complete(fake, b"late", 4) };
+    assert!(run.as_mut().poll(&mut cx).is_pending()); // service the interrupt
+    assert!(run.as_mut().poll(&mut cx).is_pending()); // submit the second read
+    // SAFETY: Only the second read is now in flight.
+    unsafe { complete(fake, b"ok", 4) };
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok((2, [b'o', b'k', 0xAB, 0xAB])))
+    ));
+}
+
+#[test]
+fn read_exact_waits_behind_another_reader_and_handles_short_completions() {
+    let fake = rng();
+    let mut run = pin!(driver_virtio_rng::serve(
+        fake.claim(),
+        &Now,
+        async |mut reader| {
+            let mut other = reader;
+            let mut a = [0; 1];
+            let mut b = [0; 2];
+            {
+                let mut first = pin!(reader.read(&mut a));
+                let mut second = pin!(other.read_exact(&mut b));
+                {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(first.as_mut().poll(&mut cx).is_pending());
+                    assert!(second.as_mut().poll(&mut cx).is_pending());
+                }
+                assert_eq!(first.await.unwrap(), 1);
+                second.await.unwrap();
+            }
+            (a, b)
+        }
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    for (byte, capacity) in [(b'a', 1), (b'b', 2), (b'c', 2)] {
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        // SAFETY: Each poll submits the next read on the single-slot device.
+        unsafe { complete(fake, &[byte], capacity) };
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Ok(([b'a'], [b'b', b'c'])))
+    ));
 }
 
 #[test]

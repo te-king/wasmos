@@ -82,6 +82,13 @@ enum Slot {
     Done(Filled),
 }
 
+/// When either the device or the caller is done, the other may still
+/// own the slot. Return any registered waker for handling outside the lock.
+pub(crate) enum Release {
+    Free,
+    Retained(Option<Waker>),
+}
+
 /// A split virtqueue whose requests are single buffers the device fills.
 pub struct Queue {
     dma: Dma,
@@ -137,16 +144,13 @@ impl Queue {
         }
     }
 
-    /// Makes `buffer` available to the device, and returns the descriptor
-    /// it's in, or gives it back if there are none left.
-    pub(crate) fn submit(&mut self, buffer: Buffer, address: u64) -> Result<u16, Buffer> {
-        let Some(id) = self
+    /// The caller has reserved a free descriptor before taking the lock.
+    pub(crate) fn submit(&mut self, buffer: Buffer, address: u64) -> u16 {
+        let id = self
             .slots
             .iter()
             .position(|slot| matches!(slot, Slot::Free))
-        else {
-            return Err(buffer);
-        };
+            .expect("a descriptor permit guarantees a free slot");
         let descriptor = Desc {
             addr: address.into(),
             len: (buffer.region().len() as u32).into(),
@@ -171,12 +175,12 @@ impl Queue {
         // Release: the device must see the descriptor before the index.
         self.index(self.offsets.available)
             .store(self.available.to_le(), Ordering::Release);
-        Ok(id)
+        id
     }
 
     /// Takes back one buffer the device has finished with, if there is one,
     /// and returns the waker of the request waiting for it, if there is one.
-    pub(crate) fn take_used(&mut self) -> Result<Option<Option<Waker>>, Broken> {
+    pub(crate) fn take_used(&mut self) -> Result<Option<Release>, Broken> {
         // Acquire: what the device wrote before the index must be visible.
         let index = u16::from_le(self.index(self.offsets.used).load(Ordering::Acquire));
         match index.wrapping_sub(self.used) {
@@ -193,7 +197,7 @@ impl Queue {
         self.complete(id.to_ne(), len.to_ne()).map(Some)
     }
 
-    fn complete(&mut self, id: u32, len: u32) -> Result<Option<Waker>, Broken> {
+    fn complete(&mut self, id: u32, len: u32) -> Result<Release, Broken> {
         let slot = usize::try_from(id)
             .ok()
             .and_then(|id| self.slots.get_mut(id))
@@ -208,9 +212,10 @@ impl Queue {
         match mem::replace(slot, Slot::Free) {
             Slot::Waiting(buffer, waker) => {
                 *slot = Slot::Done(Filled::new(buffer, len as usize));
-                Ok(waker)
+                Ok(Release::Retained(waker))
             }
-            _ => Ok(None),
+            Slot::Abandoned(_) => Ok(Release::Free),
+            _ => unreachable!("validated above"),
         }
     }
 
@@ -231,13 +236,15 @@ impl Queue {
 
     /// Gives up on the request in descriptor `id`. If the device still has
     /// the buffer, it's kept until the device gives it back.
-    pub(crate) fn abandon(&mut self, id: u16) -> Option<Waker> {
+    pub(crate) fn abandon(&mut self, id: u16) -> Release {
         let slot = &mut self.slots[usize::from(id)];
-        if let Slot::Waiting(buffer, waker) = mem::replace(slot, Slot::Free) {
-            *slot = Slot::Abandoned(buffer);
-            waker
-        } else {
-            None
+        match mem::replace(slot, Slot::Free) {
+            Slot::Waiting(buffer, waker) => {
+                *slot = Slot::Abandoned(buffer);
+                Release::Retained(waker)
+            }
+            Slot::Done(_) => Release::Free,
+            _ => unreachable!("only live requests can be abandoned"),
         }
     }
 

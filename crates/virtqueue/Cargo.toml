@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+maitake-sync = { version = "0.3.0", default-features = false }
 virtio-spec = "0.5"
 spin = "0.12.3"
 thiserror = { version = "2.0.21", default-features = false }
