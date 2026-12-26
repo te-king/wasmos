@@ -8,17 +8,17 @@ use crate::{
 };
 
 /// The kernel log's port: installed once, then locked for each write.
-static STDIO_PORT: Once<IrqMutex<Console>> = Once::new();
+static STDIO_PORT: Once<(IrqMutex<Console>, arch::EmergencyConsole)> = Once::new();
 
 /// Installs `port` as the kernel log. Only the first port counts, and the
 /// boot sequence only installs one (`exit` consumes its token).
-pub fn install(port: Console) {
-    STDIO_PORT.call_once(|| IrqMutex::new(port));
+pub fn install(port: Console, emergency: arch::EmergencyConsole) {
+    STDIO_PORT.call_once(|| (IrqMutex::new(port), emergency));
 }
 
 #[doc(hidden)]
 pub fn _log(args: Arguments) {
-    if let Some(port) = STDIO_PORT.get() {
+    if let Some((port, _)) = STDIO_PORT.get() {
         port.with(|port| write(port, args));
     }
 }
@@ -30,10 +30,11 @@ pub fn _log(args: Arguments) {
 /// out another way, perhaps in the middle of what the holder is writing.
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
-    if let Some(port) = STDIO_PORT.get()
+    if let Some((port, emergency)) = STDIO_PORT.get()
         && port.try_with(|port| write(port, args)).is_none()
     {
-        write(&mut arch::EmergencyConsole, args);
+        let mut fallback = *emergency;
+        write(&mut fallback, args);
     }
 }
 

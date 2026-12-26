@@ -11,12 +11,12 @@ The toolchain is a pinned nightly (`rust-toolchain.toml`); rustup installs it an
 ```sh
 cargo build                # builds the runner, which builds the kernel and wshell as artifact deps
 cargo run                  # boots the kernel in QEMU (needs qemu-system-x86_64)
-cargo run --no-default-features  # without any device drivers
+cargo run --no-default-features  # without optional PCI drivers
 cargo run --release        # wasmi uses a different dispatch loop when optimised; check both
 WASMOS_TIMEOUT=10 cargo run  # QEMU is killed after N seconds (default 60, 0 = no limit)
 ```
 
-`cargo run` exits 0 only if the kernel wrote `QemuExitCode::Success` to the isa-debug-exit port. It fails if the kernel reports failure (including any panic), if QEMU exits some other way, or on timeout. QEMU runs with `-no-reboot`, so a triple fault on any processor ends the run straight away ("the machine reset or shut down") instead of rebooting in a loop until the timeout.
+`cargo run` exits 0 only if the kernel wrote `driver_qemu_exit::ExitCode::Success` to the isa-debug-exit port. It fails if the kernel reports failure (including any panic), if QEMU exits some other way, or on timeout. QEMU runs with `-no-reboot`, so a triple fault on any processor ends the run straight away ("the machine reset or shut down") instead of rebooting in a loop until the timeout.
 
 Lint and format. The kernel and the wasm crates must be checked against their own targets. CI runs all of these and fails on any warning:
 
@@ -27,7 +27,7 @@ cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng --all-targets -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit --all-targets -- -D warnings
 ```
 
 ### Testing
@@ -35,7 +35,7 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virti
 The kernel itself has no unit-test harness. The queue, PCI transport and entropy reader are tested on the host against fake devices:
 
 ```sh
-cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng
+cargo test -p virtqueue -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
@@ -53,13 +53,13 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
 - **Guests** (`guest.rs`) run as futures: `guest::run` meters fuel (wasmi's `consume_fuel`) and, each time a slice runs out, yields to the executor (`executor::yield_now`) before resuming the call. A host `Request` suspends the call the same way, until the kernel has fulfilled it. A request from the start function can't be suspended, so it fails the guest. So a guest stuck in a loop can't stall the kernel, only a host function or a start function (which gets a fixed budget, then traps) runs without yielding. `kernel_main` joins the shell with the other smoke-test futures, and runs a second shell on CPU 1 (`work::spawn_on`), if it has started. Its `Error` names the processor whose guest failed.
-- **Guest ABI:** `crates/abi` (`wasmos-abi`) holds the import module name, host function names and guest entry point as constants. It also holds QEMU's debug-exit port and exit codes (`wasmos_abi::qemu`), which the kernel writes and the runner reads. The kernel defines host functions in `crates/kernel/src/host.rs` using them. `wlib` must use string literals in its import and export attributes, so it checks them against the constants with compile-time `assert!`s: renaming one side without the other fails the build. Host functions must turn bad guest input into a wasm trap (`Err(wasmi::Error)`), never a kernel panic. A host function that has to wait returns `Err(Error::host(host::Request::...))` instead, which suspends the guest: `guest::run` awaits the request (`fulfil`) and resumes the call with the host function's results. `wasmos_sleep` works this way, and so should anything else that waits. They run without yielding, so anything unbounded must be split up: `wasmos_print` logs in pieces of at most 256 bytes, since the log holds off interrupts while it writes.
+- **Guest ABI:** `crates/abi` (`wasmos-abi`) holds the import module name, host function names and guest entry point as constants. The kernel defines host functions in `crates/kernel/src/host.rs` using them. `wlib` must use string literals in its import and export attributes, so it checks them against the constants with compile-time `assert!`s: renaming one side without the other fails the build. Host functions must turn bad guest input into a wasm trap (`Err(wasmi::Error)`), never a kernel panic. A host function that has to wait returns `Err(Error::host(host::Request::...))` instead, which suspends the guest: `guest::run` awaits the request (`fulfil`) and resumes the call with the host function's results. `wasmos_sleep` works this way, and so should anything else that waits. They run without yielding, so anything unbounded must be split up: `wasmos_print` logs in pieces of at most 256 bytes, since the log holds off interrupts while it writes.
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
 - `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `Clock` (proof the kernel's clock is running), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `interrupts_enabled`, `enable_interrupts` and `disable_interrupts` (for `sync::IrqMutex`), and `wait_for_interrupt` (the executor's idle). What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
-- Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and emulator exit (`arch/x86_64/qemu.rs`).
+- Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and shutdown policy.
 - aarch64 is planned: `arch/aarch64/mod.rs` is a placeholder. Building for another target currently stops at a `compile_error!` in `arch/mod.rs`, after all the portable dependencies have compiled.
 
 ### Boot sequence (`crates/kernel/src/arch/x86_64/boot.rs`, `mod.rs`)
@@ -121,8 +121,9 @@ finish(Executor::new(WakeTarget::current(local)).block_on(timer::serve(&mut cloc
 ### Device drivers (`crates/kernel-devices`, `crates/driver-*`, `crates/virtqueue`, `drivers.rs`)
 The rule is that whoever can stop a device owns all the memory it can reach. A borrow can't guarantee that, since safe code can leak a future, and the device would then keep writing to freed memory.
 
-- **Crates:** each driver is its own crate, which depends on `kernel-devices` (PCI, virtio transport) and never on the kernel. What those need from the kernel comes through two traits: `Platform` (configuration space, mapping, DMA, interrupts; `unsafe` to implement) and `Timer`.
-- **Adding a driver:** make `crates/driver-<name>`, add it to the kernel as an optional dependency behind a feature, forward that feature from the root `Cargo.toml` (its kernel dependency has default features off), and run it from `crates/kernel/src/drivers.rs`. Every combination must build without warnings; CI checks all and none.
+- **Platform drivers** run without PCI discovery or allocation. The x86_64 boot sequence opens COM1 through `driver-uart16550` and installs both its normal TTY and its bounded emergency writer. The runner enables the kernel's `qemu-exit` feature even with `--no-default-features`. Only enable it when the debug-exit port is reserved. The runner and kernel share the port and status codes through `driver-qemu-exit`.
+- **PCI drivers:** each driver is its own crate, which depends on `kernel-devices` (PCI, virtio transport) and never on the kernel. What those need from the kernel comes through two traits: `Platform` (configuration space, mapping, DMA, interrupts; `unsafe` to implement) and `Timer`.
+- **Adding a PCI driver:** make `crates/driver-<name>`, add it to the kernel as an optional dependency behind a feature, forward that feature from the root `Cargo.toml` (its kernel dependency has default features off), and run it from `crates/kernel/src/drivers.rs`. Every combination must build without warnings; CI checks all and none.
 - **Finding and claiming:** `start_clock` makes the only `PciRoot` (`unsafe`, which is also where the firmware's BAR addresses are taken on trust). `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
 - **Registers:** The unsafe `Function::registers` requires control of logical aliases across capabilities. It hands out each range of a BAR once, as a `safe-mmio` `UniqueMmioPointer`, after checking its bounds, alignment and mapping. Everything a device says about itself (offsets, lengths, indices) is checked before use. Registers that hold addresses stay private to the transport.
 - **DMA:** `Function::start_dma` is `unsafe`, and only `virtio::Stopped` calls it. Drivers use `virtqueue`, whose `Running` owns the rings and every buffer in flight, stops the device when dropped, and leaks the memory if the device won't stop. Buffers go in whole and come back in a `Filled`, so dropping a request is always safe: the queue keeps the buffer until the device returns it.

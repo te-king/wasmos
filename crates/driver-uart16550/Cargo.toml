@@ -1,0 +1,8 @@
+[package]
+name = "driver-uart16550"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+uart_16550 = { version = "0.8.1", features = ["embedded-io"] }
+x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
