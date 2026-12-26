@@ -610,7 +610,9 @@ dependencies = [
 name = "kernel-interrupts"
 version = "0.1.0"
 dependencies = [
+ "embassy-sync",
  "futures-util",
+ "maitake-sync",
  "x86_64",
 ]
 

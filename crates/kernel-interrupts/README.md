@@ -52,7 +52,7 @@ fn update_shared() {
 }
 ```
 
-There is no guard. Guards can be dropped in any order, and one dropped early would turn interrupts back on inside a critical section that began after it. Closures can't, and can't be held across an `.await` either.
+Each `IrqMutex` wraps an Embassy Sync blocking mutex with its own Maitake spinlock. The closure finishes and releases the lock before local interrupts are restored. This also works during early boot, before the global critical-section hooks are available. Use `try_with` to return immediately if the lock is busy, as the panic logger does.
 
 ### 3. Signaling Async Tasks from Interrupts (`IrqSignal`)
 
