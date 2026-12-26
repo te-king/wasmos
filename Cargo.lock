@@ -584,10 +584,10 @@ dependencies = [
 name = "kernel-devices"
 version = "0.1.0"
 dependencies = [
- "bitflags 2.13.2",
  "driver-virtio-rng",
  "embedded-io-async",
  "kernel-interrupts",
+ "pci_types",
  "safe-mmio",
  "thiserror",
  "virtio-spec",
