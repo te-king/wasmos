@@ -11,8 +11,6 @@ use thiserror::Error;
 mod arch;
 mod drivers;
 mod executor;
-mod guest;
-mod host;
 mod log;
 mod sync;
 mod work;
@@ -22,6 +20,23 @@ use kernel_time::Timer;
 
 const WSHELL: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_WSHELL"));
 
+/// Each shell gets the kernel log and the shared tick clock.
+struct Services<'a>(&'a Timer);
+
+impl kernel_wasm::Host for Services<'_> {
+    fn print(&self, text: &str) {
+        log!("{text}");
+    }
+
+    async fn sleep(&self, ticks: u64) {
+        self.0.sleep(ticks).await;
+    }
+}
+
+async fn shell(timer: &Timer) -> Result<(), kernel_wasm::Error> {
+    kernel_wasm::run(WSHELL, &Services(timer)).await
+}
+
 /// Where the kernel runs a second shell, if that processor has started.
 const SECOND_SHELL: CpuId = CpuId::nth(1);
 
@@ -30,7 +45,10 @@ const SECOND_SHELL: CpuId = CpuId::nth(1);
 pub enum Error {
     /// A guest failed, trapping or failing to load.
     #[error("cpu {cpu}: guest: {error}")]
-    Guest { cpu: CpuId, error: wasmi::Error },
+    Guest {
+        cpu: CpuId,
+        error: kernel_wasm::Error,
+    },
     #[error("cpu {cpu}: guest job cancelled")]
     Cancelled { cpu: CpuId },
     #[error(transparent)]
@@ -41,9 +59,9 @@ pub enum Error {
 /// has started the timer and the other processors.
 pub async fn kernel_main(timer: &'static Timer, pci: PciRoot) -> Result<(), Error> {
     // A second shell on another processor shows guests running there too.
-    let there = work::spawn_on(SECOND_SHELL, guest::run(WSHELL, timer));
+    let there = work::spawn_on(SECOND_SHELL, shell(timer));
     let (here, (), drivers, there) = join4(
-        guest::run(WSHELL, timer),
+        shell(timer),
         tick_task(timer),
         drivers::run(timer, pci),
         async move {

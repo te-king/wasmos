@@ -15,6 +15,7 @@ members = [
     "crates/kernel-interrupts",
     "crates/kernel-runtime",
     "crates/kernel-time",
+    "crates/kernel-wasm",
     "crates/virtqueue",
     "crates/wlib",
     "crates/wshell",
