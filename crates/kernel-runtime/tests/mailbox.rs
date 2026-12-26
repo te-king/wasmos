@@ -9,7 +9,7 @@ use std::{
 };
 
 use embassy_futures::yield_now;
-use kernel_runtime::{JoinError, Mailbox};
+use kernel_runtime::{JoinError, JoinHandle, Mailbox};
 
 #[derive(Default)]
 struct Count(AtomicUsize);
@@ -38,6 +38,30 @@ fn startup_and_completion_before_first_join_poll() {
             .is_pending()
     );
     assert_eq!(job.as_mut().poll(&mut cx), Poll::Ready(Ok("done".into())));
+}
+
+#[test]
+fn closing_a_handle_leaves_its_job_and_later_jobs_runnable() {
+    let mailbox = Mailbox::default();
+    mailbox.open();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ran = calls.clone();
+    let mut first: JoinHandle<usize> = mailbox
+        .spawn(async move { ran.fetch_add(1, SeqCst) })
+        .unwrap();
+    let mut second = mailbox.spawn(async move { calls.load(SeqCst) }).unwrap();
+
+    assert_eq!(first.try_recv(), Ok(None));
+    first.close();
+    assert_eq!(first.try_recv(), Err(JoinError));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        pin!(mailbox.take_worker().unwrap().serve())
+            .poll(&mut cx)
+            .is_pending()
+    );
+    assert_eq!(second.try_recv(), Ok(Some(1)));
 }
 
 #[test]
@@ -181,11 +205,8 @@ fn shutdown_wakes_running_and_queued_joiners_and_rejects_more_work() {
     assert!(queued.as_mut().poll(&mut cx).is_pending());
     drop(service);
     assert_eq!(calls.0.load(SeqCst), 2);
-    assert_eq!(
-        running.poll(&mut cx),
-        Poll::Ready(Err(JoinError::Cancelled))
-    );
-    assert_eq!(queued.poll(&mut cx), Poll::Ready(Err(JoinError::Cancelled)));
+    assert_eq!(running.poll(&mut cx), Poll::Ready(Err(JoinError)));
+    assert_eq!(queued.poll(&mut cx), Poll::Ready(Err(JoinError)));
     mailbox.open();
     assert!(mailbox.spawn(async {}).is_none());
 }
@@ -198,7 +219,7 @@ fn dropping_an_unpolled_service_cancels_early_submissions() {
     drop(mailbox.take_worker().unwrap().serve());
     assert_eq!(
         pin!(job).poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Err(JoinError::Cancelled))
+        Poll::Ready(Err(JoinError))
     );
 }
 
@@ -217,7 +238,7 @@ fn shutdown_drops_jobs_outside_the_queue_lock() {
     drop(mailbox.take_worker().unwrap());
     assert_eq!(
         pin!(job).poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Err(JoinError::Cancelled))
+        Poll::Ready(Err(JoinError))
     );
 }
 
@@ -242,10 +263,7 @@ fn submission_racing_worker_drop_never_strands_a_handle() {
         drop(worker);
         let mut cx = Context::from_waker(Waker::noop());
         for job in producer.join().unwrap() {
-            assert_eq!(
-                pin!(job).poll(&mut cx),
-                Poll::Ready(Err(JoinError::Cancelled))
-            );
+            assert_eq!(pin!(job).poll(&mut cx), Poll::Ready(Err(JoinError)));
         }
         assert!(mailbox.spawn(async {}).is_none());
     });
