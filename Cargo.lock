@@ -337,6 +337,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "embassy-time-queue-utils"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "168297bf80aaf114b3c9ad589bf38b01b3009b9af7f97cd18086c5bbf96f5693"
+dependencies = [
+ "embassy-executor-timer-queue",
+ "heapless",
+]
+
+[[package]]
 name = "embedded-hal"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -621,11 +631,14 @@ dependencies = [
 name = "kernel-time"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
  "embassy-futures",
  "embassy-time",
  "embassy-time-driver",
+ "embassy-time-queue-utils",
  "kernel-devices",
  "kernel-interrupts",
+ "kernel-runtime",
  "spin 0.12.3",
 ]
 
