@@ -1,7 +1,6 @@
 use super::*;
 use alloc::{sync::Arc, task::Wake};
 use core::{cell::Cell, pin::pin, task::Context};
-use kernel_interrupts::TaskContext;
 
 // Embassy links one global clock. Serialize tests that use it, keeping
 // time monotonic across tests and discarding any outstanding registrations.
@@ -15,10 +14,8 @@ fn setup() -> spin::MutexGuard<'static, ()> {
 }
 
 fn advance(count: usize) {
-    // SAFETY: A host test runs in task context.
-    let task = unsafe { TaskContext::new() };
     for _ in 0..count {
-        DRIVER.advance(&task);
+        DRIVER.advance();
     }
     // Service coalesced IRQs with a single poll.
     assert!(
@@ -154,8 +151,7 @@ fn only_one_service_can_own_the_irq_signal() {
     let mut service = pin!(clock.serve(async |timer| timer.next_tick().await));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(service.as_mut().poll(&mut cx).is_pending());
-    // SAFETY: A host test runs in task context.
-    DRIVER.advance(&unsafe { TaskContext::new() });
+    DRIVER.advance();
     assert!(service.poll(&mut cx).is_ready());
 }
 

@@ -11,7 +11,7 @@ use kernel_devices::{
     Dma, Platform,
     pci::{Address, Message},
 };
-use kernel_interrupts::IrqSignal;
+use kernel_interrupts::{IrqMutex, IrqSignal};
 use x86_64::{
     VirtAddr,
     instructions::port::Port,
@@ -23,7 +23,6 @@ use super::{
     exception,
     int::{WakeTarget, serve},
 };
-use crate::sync::IrqMutex;
 
 /// This machine's PCI devices, all of which interrupt one processor.
 pub struct Pci {
@@ -119,7 +118,7 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 extern "x86-interrupt" fn device_handler<const INDEX: usize>(_stack_frame: InterruptStackFrame) {
     // SAFETY: This is a device vector's handler, and the local APIC delivers
     // it.
-    unsafe { serve(|ctx| SIGNALS[INDEX].raise(ctx)) };
+    unsafe { serve(|_| SIGNALS[INDEX].raise()) };
 }
 
 /// Adds the devices' handlers to an interrupt table.

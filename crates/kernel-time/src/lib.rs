@@ -39,9 +39,9 @@ impl TimeDriver {
         }
     }
 
-    fn advance(&self, ctx: &impl kernel_interrupts::Context) {
+    fn advance(&self) {
         self.ticks.fetch_add(1, Ordering::Release);
-        self.signal.raise(ctx);
+        self.signal.raise();
     }
 
     async fn dispatch(&self) -> Infallible {
@@ -82,8 +82,8 @@ impl Driver for TimeDriver {
 }
 
 /// Called by the platform timer interrupt handler.
-pub fn tick(ctx: &IrqContext<'_>) {
-    DRIVER.advance(ctx);
+pub fn tick(_ctx: &IrqContext<'_>) {
+    DRIVER.advance();
 }
 
 /// Timer ticks since startup.

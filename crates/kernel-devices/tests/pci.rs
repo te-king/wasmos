@@ -332,9 +332,7 @@ impl Fake {
     }
 
     fn interrupt_driver(&self) {
-        // SAFETY: The test runs outside an interrupt handler.
-        self.signal
-            .raise(&unsafe { kernel_interrupts::TaskContext::new() });
+        self.signal.raise();
     }
 }
 

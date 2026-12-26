@@ -14,7 +14,7 @@ Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 - `critical` — Capability-based critical sections (`CriticalSection`, `without_interrupts`).
 - `sync` — `IrqMutex`, a spin lock that disables local interrupts while held.
 - `signal` — `IrqSignal`, a zero-allocation, lock-free bridge from interrupt handlers to `async`/`.await` tasks.
-- `context` — Execution context markers (`Context`, `IrqContext`, `TaskContext`) for compile-time context tracking, and `handle`, which runs a handler and acknowledges its interrupt.
+- `context` — Execution context markers (`IrqContext`, `TaskContext`) for compile-time context tracking, and `handle`, which runs a handler and acknowledges its interrupt.
 - `arch` — Low-level interrupt masking and idle primitives (`enable_interrupts`, `disable_interrupts`, `interrupts_enabled`, `wait_for_interrupt`).
 
 ## How to Use
@@ -31,10 +31,10 @@ kernel-interrupts = { path = "../kernel-interrupts" }
 Use `without_interrupts` to run a closure with interrupts masked on the current processor and restore the previous interrupt state on return. The `CriticalSection` token proves they are masked, and can't leave the closure:
 
 ```rust
-use kernel_interrupts::{CriticalSection, IrqSignal, without_interrupts};
+use kernel_interrupts::{CriticalSection, without_interrupts};
 
-fn raise_unobserved(signal: &IrqSignal) {
-    without_interrupts(|cs: CriticalSection<'_>| signal.raise(&cs));
+fn read_local_state<T>(read: impl FnOnce(CriticalSection<'_>) -> T) -> T {
+    without_interrupts(read)
 }
 ```
 
@@ -52,11 +52,11 @@ fn update_shared() {
 }
 ```
 
-There is no guard. Guards can be dropped in any order, and one dropped early would turn interrupts back on inside a critical section that began after it. Closures can't, and can't be held across an `.await` either.
+Each `IrqMutex` wraps an Embassy Sync blocking mutex with its own Maitake spinlock. The closure finishes and releases the lock before local interrupts are restored. This also works during early boot, before the global critical-section hooks are available. Use `try_with` to return immediately if the lock is busy, as the panic logger does.
 
 ### 3. Signaling Async Tasks from Interrupts (`IrqSignal`)
 
-Use `IrqSignal` to wake an `async` task from an interrupt handler without allocating or spinning. Multiple raises before the task polls are coalesced into a single wakeup, and one task may wait on a signal at a time:
+Either a task or an interrupt handler can call `IrqSignal::raise()` without a context token. Multiple raises before the task polls are coalesced into a single wakeup, and one task may wait on a signal at a time:
 
 ```rust
 use kernel_interrupts::{IrqContext, IrqSignal};
@@ -64,8 +64,8 @@ use kernel_interrupts::{IrqContext, IrqSignal};
 static TICK_SIGNAL: IrqSignal = IrqSignal::new();
 
 // Called inside an interrupt handler:
-fn on_timer_interrupt(ctx: &IrqContext<'_>) {
-    TICK_SIGNAL.raise(ctx);
+fn on_timer_interrupt(_ctx: &IrqContext<'_>) {
+    TICK_SIGNAL.raise();
 }
 
 // Awaited in an async task:
@@ -76,6 +76,8 @@ async fn wait_for_ticks() {
     }
 }
 ```
+
+The signal pairs a pending bit with `atomic_waker::AtomicWaker`. A waiter checks the bit again after registering to catch raises racing registration. Use an interrupt-safe waker and call `clear_waker` when the service stops. Clearing the waker preserves pending work.
 
 ### 4. Handling Interrupts (`handle`)
 
@@ -88,7 +90,7 @@ static TICK_SIGNAL: IrqSignal = IrqSignal::new();
 
 fn timer_handler(acknowledge: impl FnOnce()) {
     // SAFETY: Only called from the timer's interrupt handler, for an interrupt in service.
-    unsafe { handle(acknowledge, |ctx| TICK_SIGNAL.raise(ctx)) };
+    unsafe { handle(acknowledge, |_| TICK_SIGNAL.raise()) };
 }
 ```
 

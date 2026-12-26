@@ -8,6 +8,8 @@ use core::{
 };
 
 use critical_section::RawRestoreState;
+#[cfg(debug_assertions)]
+use kernel_interrupts::IrqMutex;
 use x86_64::{instructions::interrupts, registers::model_specific::GsBase};
 
 struct Global;
@@ -63,6 +65,25 @@ unsafe impl critical_section::Impl for Global {
 pub(super) fn check() {
     let cpu = GsBase::read().as_u64();
     let check_nested = || {
+        let mutex = IrqMutex::new(0);
+        let enabled = interrupts::are_enabled();
+        mutex.with(|value| {
+            assert!(!interrupts::are_enabled());
+            *value += 1;
+            // A panic while logging must be able to fall back immediately.
+            assert!(mutex.try_with(|_| ()).is_none());
+            assert!(!interrupts::are_enabled());
+        });
+        assert_eq!(interrupts::are_enabled(), enabled);
+        assert_eq!(
+            mutex.try_with(|value| {
+                assert!(!interrupts::are_enabled());
+                *value
+            }),
+            Some(1)
+        );
+        assert_eq!(interrupts::are_enabled(), enabled);
+
         critical_section::with(|_| {
             assert!(!interrupts::are_enabled());
             critical_section::with(|_| assert_eq!(OWNER.load(Ordering::Relaxed), cpu));
@@ -88,6 +109,7 @@ static PROBE_WAITER: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 pub(super) async fn check_contention(ap: super::CpuId) {
     use core::sync::atomic::AtomicBool;
+    static LOCK: IrqMutex<()> = IrqMutex::new(());
     static INSIDE: AtomicBool = AtomicBool::new(false);
     // A broken handshake should fail the boot with a diagnostic. The BSP
     // timer cannot tick while that processor is waiting for the lock.
@@ -99,18 +121,20 @@ pub(super) async fn check_contention(ap: super::CpuId) {
         assert_ne!(cpu, bsp);
         critical_section::with(|_| {
             INSIDE.store(true, Ordering::Release);
-            PROBE_WAITER.store(bsp, Ordering::Release);
-            for _ in 0..ATTEMPTS {
-                if PROBE_WAITER.load(Ordering::Acquire) == 0 {
-                    break;
+            LOCK.with(|_| {
+                PROBE_WAITER.store(bsp, Ordering::Release);
+                for _ in 0..ATTEMPTS {
+                    if PROBE_WAITER.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    spin_loop();
                 }
-                spin_loop();
-            }
-            assert_eq!(
-                PROBE_WAITER.load(Ordering::Acquire),
-                0,
-                "BSP never contended"
-            );
+                assert_eq!(
+                    PROBE_WAITER.load(Ordering::Acquire),
+                    0,
+                    "BSP never contended"
+                );
+            });
             critical_section::with(|_| assert_eq!(OWNER.load(Ordering::Relaxed), cpu));
             assert!(!interrupts::are_enabled());
             INSIDE.store(false, Ordering::Release);
@@ -130,7 +154,12 @@ pub(super) async fn check_contention(ap: super::CpuId) {
         bsp,
         "AP never acquired"
     );
+    // The AP holds both locks until this CPU contends for the global
+    // section. A failed try must restore this CPU's interrupt state.
+    assert!(LOCK.try_with(|_| ()).is_none());
+    assert!(interrupts::are_enabled());
     critical_section::with(|_| {
+        assert!(LOCK.try_with(|_| ()).is_some());
         assert!(!INSIDE.load(Ordering::Acquire));
         assert_eq!(OWNER.load(Ordering::Relaxed), bsp);
         assert!(!interrupts::are_enabled());

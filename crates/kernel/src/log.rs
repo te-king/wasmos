@@ -1,11 +1,9 @@
 use core::fmt::{Arguments, Write};
 
+use kernel_interrupts::IrqMutex;
 use spin::Once;
 
-use crate::{
-    arch::{self, Console},
-    sync::IrqMutex,
-};
+use crate::arch::{self, Console};
 
 /// The kernel log's port: installed once, then locked for each write.
 static STDIO_PORT: Once<(IrqMutex<Console>, arch::EmergencyConsole)> = Once::new();

@@ -2,16 +2,6 @@
 
 use core::marker::PhantomData;
 
-use crate::critical::CriticalSection;
-
-mod sealed {
-    pub trait Sealed {}
-}
-
-/// Marker trait for execution contexts in which IRQ-safe operations (such as
-/// [`IrqSignal::raise`](crate::IrqSignal::raise)) may be performed.
-pub trait Context: sealed::Sealed {}
-
 /// Zero-sized proof that code is currently executing inside an interrupt
 /// handler on this processor.
 ///
@@ -59,12 +49,3 @@ impl TaskContext {
         }
     }
 }
-
-impl sealed::Sealed for IrqContext<'_> {}
-impl Context for IrqContext<'_> {}
-
-impl sealed::Sealed for TaskContext {}
-impl Context for TaskContext {}
-
-impl sealed::Sealed for CriticalSection<'_> {}
-impl Context for CriticalSection<'_> {}
