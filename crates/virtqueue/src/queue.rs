@@ -6,14 +6,14 @@
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
-    alloc::Layout,
+    alloc::{Layout, LayoutError},
     mem,
     sync::atomic::{AtomicU16, Ordering},
     task::{Poll, Waker},
 };
 
 use thiserror::Error;
-use virtio_spec::virtq::{Desc, DescF, UsedElem};
+use virtio_spec::virtq::{Avail, Desc, DescF, Used, UsedElem};
 
 use crate::dma::{Buffer, Dma, DmaError, Filled, Region};
 
@@ -44,31 +44,25 @@ pub struct Rings {
     pub used: u64,
 }
 
-/// The offsets of the rings in a queue's memory. Both rings are a `u16` of
-/// flags and a `u16` index, then their entries.
+/// Byte offsets from the start of the DMA allocation.
 struct Offsets {
     available: usize,
     used: usize,
-    end: usize,
 }
 
-const RING_INDEX: usize = 2;
-const RING_ENTRIES: usize = 4;
+// Both split rings start with flags and a 16-bit index, then the entries.
+const RING_INDEX: usize = mem::offset_of!(Avail, idx);
+const _: () = assert!(RING_INDEX == mem::offset_of!(Used, idx));
+const RING_ENTRIES: usize = RING_INDEX + size_of::<u16>();
 
-impl Offsets {
-    fn new(size: u16) -> Self {
-        let size = usize::from(size);
-        let available = size * size_of::<Desc>();
-        // The entries are followed by a `u16` this driver doesn't use.
-        let used = (available + RING_ENTRIES + size * size_of::<u16>() + 2)
-            .next_multiple_of(align_of::<UsedElem>());
-        let end = used + RING_ENTRIES + size * size_of::<UsedElem>() + 2;
-        Offsets {
-            available,
-            used,
-            end,
-        }
-    }
+fn queue_layout(size: u16) -> Result<(Layout, Offsets), LayoutError> {
+    // The split descriptor table requires 16-byte alignment.
+    let descriptors = Layout::array::<Desc>(usize::from(size))?.align_to(16)?;
+    // Keep space for both trailing event fields even though the driver
+    // doesn't negotiate EVENT_IDX or access them.
+    let (layout, available) = descriptors.extend(Avail::layout(size, true))?;
+    let (layout, used) = layout.extend(Used::layout(size, true))?;
+    Ok((layout, Offsets { available, used }))
 }
 
 /// What a descriptor is being used for.
@@ -113,9 +107,7 @@ impl Queue {
             size.is_power_of_two() && size <= MAX_SIZE,
             "invalid virtqueue size {size}"
         );
-        let offsets = Offsets::new(size);
-        let layout = Layout::from_size_align(offsets.end, align_of::<Desc>().max(16))
-            .map_err(|_| DmaError::Length)?;
+        let (layout, offsets) = queue_layout(size).map_err(|_| DmaError::Length)?;
         let (memory, ring_address) = dma.allocate(layout)?;
         Ok(Queue {
             dma,
@@ -163,7 +155,7 @@ impl Queue {
         let entry = self.offsets.available
             + RING_ENTRIES
             + self.position(self.available) * size_of::<u16>();
-        // SAFETY: Both are in bounds and aligned, by `Offsets`. The device
+        // SAFETY: Both are in bounds and aligned, by `queue_layout`. The device
         // only reads a free descriptor, or the entry past the index, once
         // the store below makes it available.
         unsafe {
@@ -190,7 +182,7 @@ impl Queue {
         }
         let entry =
             self.offsets.used + RING_ENTRIES + self.position(self.used) * size_of::<UsedElem>();
-        // SAFETY: In bounds and aligned, by `Offsets`. The index says the
+        // SAFETY: In bounds and aligned, by `queue_layout`. The index says the
         // device has finished writing it.
         let UsedElem { id, len } = unsafe { self.at::<UsedElem>(entry).read_volatile() };
         self.used = self.used.wrapping_add(1);
@@ -256,7 +248,7 @@ impl Queue {
     /// The index of the ring at offset `ring`, which the device may access
     /// at any time.
     fn index(&self, ring: usize) -> &AtomicU16 {
-        // SAFETY: In bounds and aligned, by `Offsets`, and only ever
+        // SAFETY: In bounds and aligned, by `queue_layout`, and only ever
         // accessed atomically.
         unsafe { AtomicU16::from_ptr(self.at(ring + RING_INDEX)) }
     }
@@ -265,5 +257,23 @@ impl Queue {
     fn at<T>(&self, offset: usize) -> *mut T {
         debug_assert!(offset + size_of::<T>() <= self.memory.len());
         self.memory.start().as_ptr().wrapping_add(offset).cast()
+    }
+}
+
+#[test]
+fn split_ring_layout_for_every_supported_size() {
+    // Independent Virtio wire sizes, including both two-byte event fields.
+    for shift in 0..=15 {
+        let size = 1u16 << shift;
+        let (layout, offsets) = queue_layout(size).unwrap();
+        let n = usize::from(size);
+        let descriptors = 16 * n;
+        let available = 6 + 2 * n;
+        let used = 6 + 8 * n;
+
+        assert_eq!(layout.align(), 16);
+        assert_eq!(offsets.available, descriptors);
+        assert_eq!(offsets.used, (descriptors + available).next_multiple_of(4));
+        assert_eq!(layout.size(), offsets.used + used.next_multiple_of(4));
     }
 }

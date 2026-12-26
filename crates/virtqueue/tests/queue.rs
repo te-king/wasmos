@@ -257,6 +257,16 @@ fn a_device_that_wont_stop_keeps_its_memory() {
 }
 
 #[test]
+fn dma_must_reach_the_padding_after_the_used_ring() {
+    // With one descriptor, the available ring starts at 16 and the used
+    // ring at 24. Its event field ends at 38, followed by two padding bytes.
+    // SAFETY: Every accepted range has the same address in the fake device.
+    let short =
+        unsafe { Dma::new(|start, len| (len <= 38).then(|| start.expose_provenance() as u64)) };
+    assert!(matches!(Queue::new(short, 1), Err(DmaError::Unreachable)));
+}
+
+#[test]
 fn unusable_memory_is_an_error() {
     // SAFETY: It never returns an address.
     let unreachable = unsafe { Dma::new(|_, _| None) };
