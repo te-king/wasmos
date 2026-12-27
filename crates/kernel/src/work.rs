@@ -1,10 +1,9 @@
-//! Work for other processors.
+//! Per-CPU executor loops and work for other processors.
 //!
 //! Each application processor has a mailbox of jobs, which its executor
 //! runs one at a time ([`serve`]). [`spawn_on`] hands a future to one of
 //! them, and gives back a [`JoinHandle`] to await its output.
 
-#[cfg(target_arch = "x86_64")]
 use core::convert::Infallible;
 
 use kernel_runtime::{Executor, JoinHandle, Mailbox, Runtime};
@@ -19,12 +18,23 @@ pub fn init(count: usize) {
     RUNTIME.call_once(|| Runtime::new(count));
 }
 
-/// Install the root future on the current processor.
-pub fn start(cpu: CpuId, target: WakeTarget, root: impl Future<Output = ()> + 'static) -> Executor {
-    RUNTIME
-        .get()
-        .expect("runtime initialized")
-        .start(cpu.index(), target, root)
+/// Run this CPU's executor. The architecture handles interrupts and the
+/// final readiness check after every batch, even when a task woke itself.
+/// Only the owner can poll the executor. The hook borrows it read-only.
+pub fn run(
+    target: WakeTarget,
+    mut after_poll: impl FnMut(&Executor),
+    root: impl Future<Output = Infallible> + 'static,
+) -> ! {
+    let mut executor = RUNTIME.get().expect("runtime initialized").start(
+        target.cpu().index(),
+        target,
+        async move { match root.await {} },
+    );
+    loop {
+        executor.poll();
+        after_poll(&executor);
+    }
 }
 
 // SAFETY: This is the binary's only definition of Embassy's Rust ABI

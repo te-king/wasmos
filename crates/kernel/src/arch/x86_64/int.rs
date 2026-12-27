@@ -139,6 +139,11 @@ impl WakeTarget {
         }
     }
 
+    /// The logical CPU whose executor receives this wake.
+    pub(crate) fn cpu(self) -> CpuId {
+        self.id
+    }
+
     /// The processor's local APIC ID.
     pub fn apic_id(self) -> u32 {
         self.apic_id

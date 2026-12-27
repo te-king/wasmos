@@ -37,6 +37,7 @@ jobs:
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --all-features -- -D warnings
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
           cargo clippy --locked -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
+          cargo clippy --locked -p kernel --target aarch64-unknown-uefi --no-default-features -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi --all-targets -- -D warnings
           cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
@@ -102,8 +103,10 @@ jobs:
           set -o pipefail
           cargo run --locked -- --arch aarch64 | tee target/arm-boot.log
           grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
+          grep -Fx 'timer: tick while executor busy' target/arm-boot.log
           grep -Fx 'Hello, world!' target/arm-boot.log
-          grep -F 'timer: ticks [' target/arm-boot.log
+          # The timer must rearm after the busy check and keep waking the guest.
+          awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' target/arm-boot.log
           grep -Fx 'Slept for 5 ticks' target/arm-boot.log
 
       - name: Boot native AArch64 (release)
