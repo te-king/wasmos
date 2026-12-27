@@ -43,13 +43,18 @@ stall() {
 stall i 'trampoline arrival'
 stall a 'mailbox worker'
 
-# Simulate a disabled first AP in the firmware list. The first healthy
-# AP must run the second guest even though its logical index is 2.
+# Ask firmware to disable AP 1 and mark AP 4 unhealthy before discovery.
+# Both retain their logical slots. AP 2 must run the second guest.
 cp "$arch/trampoline.rs" "$scratch/$arch/"
-sed 's/is_enabled: info.is_enabled(),/is_enabled: info.is_enabled() \&\& info.processor_id != 1,/' \
-    "$arch/smp.rs" > "$scratch/$arch/smp.rs"
-boot
-test "$(grep -c '^cpu 1: online' "$log")" = 0
+sed '/let count = mp.get_number_of_processors()/i\
+    mp.enable_disable_ap(1, false, None)?;\
+    mp.enable_disable_ap(4, true, Some(false))?;
+' "$arch/smp.rs" > "$scratch/$arch/smp.rs"
+boot 5
+grep -Fx 'smp: 5 processors, 4 enabled' "$log"
+grep -E '^smp: cpu 1: apic 1, .* disabled$' "$log"
+grep -E '^smp: cpu 4: apic 4, .* unhealthy$' "$log"
+test "$(grep -Ec '^cpu (1|4): online' "$log")" = 0
 grep -F 'cpu 2: online' "$log"
 grep -F 'cpu 3: online' "$log"
 test "$(grep -c '^Slept for 5 ticks' "$log")" = 2
