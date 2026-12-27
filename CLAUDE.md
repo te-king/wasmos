@@ -83,14 +83,12 @@ let (clock, pci) = heap
     .init_cpu()           // own GDT + TSS, per-CPU block, then IDT, LAPIC (timer stopped), sti; logs "online"
     .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `kernel-time`; also makes the one PciRoot
 let local = clock.local();
-// SAFETY: The BSP is now in normal task context.
-let task_context = unsafe { TaskContext::new() };
 let startup = match startup {
     Ok(startup) => startup,
     Err(err) => finish(Err(KernelError::Prepare(err))),
 };
 work::init(startup.processors.len());
-run(local, task_context, async move {
+run(local, async move {
     let result = clock.service.serve(async move |timer| {
         let ready = startup.start(local, timer, ap_main).await?;
         kernel_main(timer, Some(pci), ready).await.map_err(KernelError::from)
@@ -137,8 +135,9 @@ run(local, task_context, async move {
 - `kernel_runtime::Runtime` starts one `embassy_executor::raw::Executor` and one permanent root task per processor. Embassy owns the task wakers and runnable queue. The root can hold processor-local state. Futures within it use `embassy-futures` for concurrency and `futures-util` for fallible joins. Dynamic jobs share the mailbox worker's task storage. Dropping a plain job handle detaches the job.
 - `work::run` derives the logical CPU from the wake target and polls the local executor. After every batch the architecture gets a shared reference to the executor for its readiness check. Keep the final check inside the interrupt mask on x86_64. On Arm, the BSP masks IRQs around the final readiness check and wait. APs keep IRQs masked.
 - Register the CPU's `WakeTarget` in an Embassy Sync `OnceLock` before spawning, since spawn immediately calls `__pender`. The callback in `work.rs` uses the logical CPU index to look up the target without locking, sets readiness and calls `arch::wake`. On x86_64 a remote wake sends an IPI on vector 35. The handler only acknowledges it.
-- Only the owning CPU polls the executor. `Executor::poll` clears readiness before polling so wakes during the poll survive. The x86_64 loop checks `is_pending` with interrupts masked in `kernel_interrupts::wait_for_interrupt` before enabling interrupts and halting. Keep polling out of `__pender` and interrupt handlers.
+- Only the owning CPU polls the executor. `Executor::poll` clears readiness before polling so wakes during the poll survive. The x86_64 loop in `arch/x86_64/mod.rs` masks interrupts before checking `is_pending`. Re-enable immediately if work is pending, otherwise use `enable_and_hlt` to avoid losing a wake between STI and HLT. Keep polling out of `__pender` and interrupt handlers.
 - `arch/critical.rs` supplies the global `critical-section` hooks required when linking Embassy Sync on UEFI. They mask interrupts and use a nonzero key for nested ownership across CPUs. On x86_64 this is the unique GS base installed by `cpu::init`. On Arm it is the MPIDR affinity plus one. Keep them out of early startup, NMI and fault handlers. Debug boots exercise interrupt restoration on every processor. When an AP is available it holds the global section until the BSP observes contention, then both check ownership and interrupt restoration.
+- `kernel_interrupts::without_interrupts` takes a zero-argument closure. Its scope guard restores local interrupts only when this call masked them. Never re-enable interrupts inside the closure.
 - Data shared across CPUs and interrupt handlers goes behind a `kernel_interrupts::IrqMutex`. It masks local interrupts around an Embassy Sync blocking mutex with a per-lock Maitake spinlock. Debug boots check interrupt restoration on each CPU and exercise `try_with` against a lock held by an AP when available. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`memory/mod.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
 
 ### Device drivers (`crates/kernel-devices`, `drivers/*`, `crates/virtqueue`, `drivers.rs`)

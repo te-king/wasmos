@@ -12,11 +12,11 @@ pub fn interrupts_enabled() -> bool {
 }
 
 /// Enables this processor's IRQ interrupts.
-#[inline]
 ///
 /// # Safety
-/// No [`CriticalSection`](crate::CriticalSection) token may be live on this
-/// processor.
+/// The processor must be ready to handle interrupts and outside any
+/// section that relies on local interrupts staying masked.
+#[inline]
 pub unsafe fn enable_interrupts() {
     // SAFETY: Clearing the DAIF.I bit enables IRQs on the current processor.
     unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
@@ -27,24 +27,4 @@ pub unsafe fn enable_interrupts() {
 pub fn disable_interrupts() {
     // SAFETY: Setting the DAIF.I bit masks IRQs on the current processor.
     unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
-}
-
-/// Halts until the next interrupt, unless `ready()` returns true.
-///
-/// On AArch64 `wfi` wakes even when `DAIF.I` is set, so checking `ready()`
-/// with IRQs masked avoids missed wakeups before `wfi`, and IRQs are
-/// re-enabled immediately after.
-#[inline]
-///
-/// # Safety
-/// No critical-section token may be live, and `context` must represent the
-/// current non-interrupt execution context.
-pub unsafe fn wait_for_interrupt(_context: &crate::TaskContext, ready: impl FnOnce() -> bool) {
-    disable_interrupts();
-    if !ready() {
-        // SAFETY: WFI suspends execution until an interrupt is pending.
-        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
-    }
-    // SAFETY: The caller guarantees that no critical-section token is live.
-    unsafe { enable_interrupts() };
 }

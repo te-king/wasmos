@@ -1,12 +1,9 @@
-//! Execution context markers for compile-time IRQ safety.
+//! Interrupt handler context and acknowledgement.
 
 use core::marker::PhantomData;
 
 /// Zero-sized proof that code is currently executing inside an interrupt
 /// handler on this processor.
-///
-/// This marker identifies interrupt context but does not currently restrict
-/// blocking APIs, which do not require a [`TaskContext`].
 #[derive(Clone, Copy)]
 pub struct IrqContext<'irq> {
     _local: PhantomData<(&'irq (), *mut ())>,
@@ -28,24 +25,4 @@ pub unsafe fn handle(end_of_interrupt: impl FnOnce(), body: impl FnOnce(&IrqCont
         _local: PhantomData,
     });
     end_of_interrupt();
-}
-
-/// Zero-sized proof that code is executing in normal task/executor context
-/// (outside an interrupt handler).
-#[derive(Clone, Copy)]
-pub struct TaskContext {
-    _local: PhantomData<*mut ()>,
-}
-
-impl TaskContext {
-    /// Constructs a [`TaskContext`].
-    ///
-    /// # Safety
-    /// Caller must not be executing inside an interrupt or exception handler.
-    #[inline]
-    pub const unsafe fn new() -> Self {
-        Self {
-            _local: PhantomData,
-        }
-    }
 }

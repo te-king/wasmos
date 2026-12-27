@@ -91,7 +91,7 @@ pub(super) fn check() {
             assert!(!interrupts_enabled());
         });
     };
-    kernel_interrupts::without_interrupts(|_| {
+    kernel_interrupts::without_interrupts(|| {
         check_nested();
         assert!(!interrupts_enabled());
     });
@@ -121,6 +121,10 @@ pub(super) async fn check_contention(ap: crate::arch::CpuId) {
         let cpu = cpu_key();
         let initial = interrupts_enabled();
         assert_ne!(cpu, bsp);
+        // A local wake sends no IPI. The AP must poll again without sleeping
+        // and preserve its normal interrupt state across the idle check.
+        embassy_futures::yield_now().await;
+        assert_eq!(interrupts_enabled(), initial);
         critical_section::with(|_| {
             INSIDE.store(true, Ordering::Release);
             LOCK.with(|_| {

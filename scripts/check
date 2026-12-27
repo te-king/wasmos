@@ -37,6 +37,7 @@ pc() {
     local log="$scratch/pc.log"
     boot "$log" -- --edu --edu
     grep -F 'platform: UEFI acpi=2+' "$log"
+    grep -Fx 'smp: critical-section contention passed on cpu 1' "$log"
     test "$(grep -cFx 'Hello, world!' "$log")" = 2
     test "$(grep -cFx 'Slept for 5 ticks' "$log")" = 2
     test "$(grep -c '^entropy: .* two 16-byte reads passed$' "$log")" = 1

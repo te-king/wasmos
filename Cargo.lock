@@ -894,6 +894,7 @@ dependencies = [
  "atomic-waker",
  "embassy-sync",
  "maitake-sync",
+ "scopeguard",
  "x86_64",
 ]
 
