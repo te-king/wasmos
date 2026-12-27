@@ -3,7 +3,7 @@
 
 use super::pci::Pci;
 use aarch64_cpu::{
-    asm::{barrier, wfi},
+    asm::{barrier, wfe, wfi},
     generic_timer::{El1VirtualTimer, GenericTimer},
 };
 use arm_gic::{IntId, InterruptGroup::Group0, gicv2::GicV2};
@@ -55,13 +55,17 @@ impl Interrupts {
         )
     }
 
-    pub(super) fn after_poll(&mut self, pending: bool) {
-        // A pending IRQ wakes WFI even with DAIF.I set. Ready work skips
-        // sleep, but must still give the timer a chance to advance.
+    pub(super) fn after_poll(&mut self, pending: bool, smp: bool) {
+        // Pending IRQs wake both waits with DAIF.I set. Only SMP needs
+        // to wake on SEV too. Ready work must still let the GIC run.
         debug_assert!(!kernel_interrupts::interrupts_enabled());
         if !pending {
             barrier::dsb(barrier::SY);
-            wfi();
+            if smp {
+                wfe();
+            } else {
+                wfi();
+            }
         }
         let Some(id) = self.gic.get_and_acknowledge_interrupt(Group0) else {
             return;

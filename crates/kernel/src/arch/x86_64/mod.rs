@@ -7,11 +7,11 @@ use thiserror::Error;
 use uefi::{Status, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
+use super::critical;
 use crate::{kernel_main, log, logln, work};
 
 mod boot;
 mod cpu;
-mod critical;
 mod exception;
 mod gdt;
 mod int;
@@ -26,6 +26,11 @@ pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::disable_interrupts;
 
 pub(crate) use boot::{early_init, start};
+
+// cpu::init installs a unique, nonzero GS base before any critical section.
+pub(super) fn cpu_key() -> u64 {
+    x86_64::registers::model_specific::GsBase::read().as_u64()
+}
 
 /// Where the bootstrap processor goes once it has left the firmware.
 fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::PrepareError>) -> ! {

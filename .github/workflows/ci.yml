@@ -99,10 +99,10 @@ jobs:
       - name: Boot a single CPU without the entropy device
         run: cargo run --locked --no-default-features -- --cpus 1 --no-virtio-rng
 
-      - name: Boot native AArch64 and check the Wasm guest
+      - name: Boot four AArch64 CPUs with ACPI and check both Wasm guests
         run: |
           set -o pipefail
-          cargo run --locked -- --arch aarch64 | tee target/arm-boot.log
+          cargo run --locked -- --arch aarch64 --cpus 4 | tee target/arm-boot.log
           grep -F 'platform: UEFI acpi=2+' target/arm-boot.log
           grep -Fx 'platform: devices=ACPI' target/arm-boot.log
           grep -Ex 'platform: ECAM 0x[0-9a-f]+ buses 0-255' target/arm-boot.log
@@ -113,12 +113,15 @@ jobs:
           grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' target/arm-boot.log
           # Completion alone does not prove an interrupt reached the GIC.
           grep -F 'pci: delivered MSI-X on SPI ' target/arm-boot.log
-          grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
+          for cpu in 1 2 3; do
+            grep -Fx "smp: mailbox and timer passed on cpu $cpu" target/arm-boot.log
+          done
+          grep -Fx 'smp: critical-section contention passed on cpu 1' target/arm-boot.log
           grep -Fx 'timer: tick while executor busy' target/arm-boot.log
-          grep -Fx 'Hello, world!' target/arm-boot.log
+          test "$(grep -cFx 'Hello, world!' target/arm-boot.log)" = 2
           # The timer must rearm after the busy check and keep waking the guest.
           awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' target/arm-boot.log
-          grep -Fx 'Slept for 5 ticks' target/arm-boot.log
+          test "$(grep -cFx 'Slept for 5 ticks' target/arm-boot.log)" = 2
 
       - name: Bind two entropy devices and EDU on Arm with only a Device Tree
         run: |
@@ -128,7 +131,7 @@ jobs:
           exec qemu-system-aarch64 "$@" -machine acpi=off -device virtio-rng-pci,disable-legacy=on -device edu
           EOF
           chmod +x target/qemu-dtb
-          cargo run --locked -- --arch aarch64 --qemu target/qemu-dtb | tee target/arm-dtb.log
+          cargo run --locked -- --arch aarch64 --cpus 2 --qemu target/qemu-dtb | tee target/arm-dtb.log
           grep -Fx 'platform: UEFI acpi=none dtb=true' target/arm-dtb.log
           grep -Fx 'platform: devices=DTB' target/arm-dtb.log
           # Both descriptions must identify the same host bridge.
@@ -138,7 +141,8 @@ jobs:
           grep -F 'pci: delivered MSI-X on SPI ' target/arm-dtb.log
           grep -Fx 'pci: 0000:00:04.0 -> edu' target/arm-dtb.log
           grep -F 'liveness passed' target/arm-dtb.log
-          grep -Fx 'Slept for 5 ticks' target/arm-dtb.log
+          grep -Fx 'smp: mailbox and timer passed on cpu 1' target/arm-dtb.log
+          test "$(grep -cFx 'Slept for 5 ticks' target/arm-dtb.log)" = 2
 
       - name: Keep Arm enumeration read-only behind an SMMU
         run: |
@@ -152,7 +156,10 @@ jobs:
           grep -F 'scanning read-only' target/arm-smmu.log
           grep -F '1af4:1044' target/arm-smmu.log
           test "$(grep -c '^pci: .* -> ' target/arm-smmu.log)" = 0
-          grep -Fx 'Slept for 5 ticks' target/arm-smmu.log
+          test "$(grep -cFx 'Slept for 5 ticks' target/arm-smmu.log)" = 1
 
       - name: Boot native AArch64 (release)
-        run: cargo run --locked --release -- --arch aarch64
+        run: |
+          set -o pipefail
+          cargo run --locked --release -- --arch aarch64 --cpus 4 | tee target/arm-release.log
+          test "$(grep -cFx 'Slept for 5 ticks' target/arm-release.log)" = 2

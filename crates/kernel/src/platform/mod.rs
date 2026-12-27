@@ -48,7 +48,7 @@ mod virt;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use pc::Pc as Hardware;
 #[cfg(target_arch = "aarch64")]
-pub(crate) use virt::{MsiFrame, Virt as Hardware};
+pub(crate) use virt::{AFFINITY, MsiFrame, Virt as Hardware};
 
 pub(crate) struct Platform {
     pub hardware: Hardware,

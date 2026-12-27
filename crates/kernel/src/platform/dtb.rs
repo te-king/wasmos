@@ -6,7 +6,10 @@ use fdt::{
     Fdt, FdtHeader, helpers::UnalignedFallibleNode as Node, nodes::AsNode, properties::Compatible,
 };
 
-use super::{Ecam, virt::Virt};
+use super::{
+    Ecam,
+    virt::{Processors, Virt},
+};
 
 fn cell(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*data.get(offset..)?.first_chunk()?))
@@ -41,6 +44,7 @@ pub(super) fn parse<'a>(
         return None;
     }
     let (mut uart, mut gic, mut ppi, mut window) = (None, None, None, None);
+    let mut psci = false;
     let (mut frame, mut parent) = (None, None);
     for child in root.as_node().children().ok()?.iter() {
         let node = child.ok()?;
@@ -54,6 +58,12 @@ pub(super) fn parse<'a>(
         };
         for name in compatible {
             match name {
+                "arm,psci-0.2" | "arm,psci-1.0" => {
+                    psci = node
+                        .raw_property("method")
+                        .ok()?
+                        .is_some_and(|p| p.value == b"hvc\0");
+                }
                 "arm,pl011" if uart.is_none() => uart = Some(bank(node, 0, 4096)?),
                 "arm,cortex-a15-gic" | "arm,gic-400" => {
                     frame = msi_frame(node);
@@ -82,6 +92,9 @@ pub(super) fn parse<'a>(
     }
     let (dist, cpu) = gic?;
     let mut board = Virt::new(uart?, dist, cpu, ppi?)?;
+    if psci {
+        board.processors = processors(root.as_node()).unwrap_or_default();
+    }
     if let Some((phandle, base)) = frame
         && Some(phandle) == parent
     {
@@ -162,4 +175,37 @@ fn msi_parent(node: Node<'_>) -> Option<u32> {
     } else {
         cell(node.raw_property("msi-parent").ok()??.value, 0)
     }
+}
+
+fn processors(root: Node<'_>) -> Option<Processors> {
+    let cpus = root.children().ok()?.find("cpus").ok()??;
+    let width = cell(cpus.raw_property("#address-cells").ok()??.value, 0)?;
+    if cell(cpus.raw_property("#size-cells").ok()??.value, 0)? != 0 {
+        return None;
+    }
+    let mut list = Processors::default();
+    for child in cpus.children().ok()?.iter() {
+        let cpu = child.ok()?;
+        if cpu.name().ok()?.name != "cpu" {
+            continue;
+        }
+        if cpu
+            .raw_property("status")
+            .ok()?
+            .is_some_and(|status| !matches!(status.value, b"okay\0" | b"ok\0" | b"disabled\0"))
+        {
+            continue;
+        }
+        // With PSCI, "disabled" means an offline CPU that can be started.
+        if cpu.raw_property("enable-method").ok()??.value != b"psci\0" {
+            return None;
+        }
+        let reg = cpu.raw_property("reg").ok()??.value;
+        list.add(match width {
+            1 => u64::from(u32::from_be_bytes(reg.try_into().ok()?)),
+            2 => u64::from_be_bytes(reg.try_into().ok()?),
+            _ => return None,
+        })?;
+    }
+    Some(list)
 }

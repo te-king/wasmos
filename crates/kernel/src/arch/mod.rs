@@ -20,6 +20,8 @@
 
 use core::fmt;
 
+mod critical;
+
 #[cfg(all(test, target_arch = "x86_64"))]
 #[path = "aarch64/pci/mapping.rs"]
 mod arm_pci;

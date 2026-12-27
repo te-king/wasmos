@@ -9,7 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d29c35ddc46f9490b91fe6271e848f68ff5b04f9df8e5416457abd05ab2ddf9"
 dependencies = [
  "arm-targets",
- "critical-section",
  "tock-registers",
 ]
 
@@ -838,6 +837,7 @@ dependencies = [
  "kernel-runtime",
  "kernel-time",
  "kernel-wasm",
+ "smccc",
  "spin 0.12.3",
  "talc",
  "thiserror",
@@ -1349,6 +1349,15 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "smccc"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "597fda855abe96a6a39b2beeca3ee15de3a73c8ed3ff3432778fd2f1db400fcd"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "spin"
