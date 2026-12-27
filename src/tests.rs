@@ -231,3 +231,29 @@ fn only_pc_guests_use_isa_debug_exit() {
         assert!(arch.outcome(None).is_err());
     }
 }
+
+#[test]
+fn choose_pci_devices_independently_of_kernel_features() {
+    let options = parse(&["--edu", "--edu", "--no-virtio-rng"]).unwrap();
+    options.validate().unwrap();
+    let qemu = command(&options);
+    let args: Vec<_> = qemu.get_args().collect();
+    assert_eq!(
+        args.windows(2)
+            .filter(|pair| pair[0] == "-device" && pair[1] == "edu")
+            .count(),
+        2
+    );
+    assert!(!has_arg(
+        &qemu,
+        "-device",
+        "virtio-rng-pci,disable-legacy=on"
+    ));
+    assert!(!has_arg(&command(&parse(&[]).unwrap()), "-device", "edu"));
+    assert!(
+        parse(&["--arch", "aarch64", "--edu"])
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}

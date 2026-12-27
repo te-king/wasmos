@@ -4,10 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["virtio-rng"]
+default = ["virtio-rng", "edu"]
 # Device drivers.
 qemu-exit = ["dep:driver-qemu-exit"]
 virtio-rng = ["dep:driver-virtio-rng"]
+edu = ["dep:driver-edu"]
 
 [dependencies]
 uefi = "0.41.0"
@@ -22,6 +23,7 @@ kernel-time = { path = "../kernel-time" }
 kernel-wasm = { path = "../kernel-wasm" }
 
 # device drivers
+driver-edu = { path = "../../drivers/edu", optional = true }
 driver-virtio-rng = { path = "../../drivers/virtio-rng", optional = true }
 
 # os applications

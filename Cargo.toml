@@ -20,9 +20,10 @@ members = [
 ]
 
 [features]
-default = ["virtio-rng"]
+default = ["virtio-rng", "edu"]
 # Optional PCI drivers. The x86_64 runner always uses serial and debug-exit.
 virtio-rng = ["kernel/virtio-rng"]
+edu = ["kernel/edu"]
 
 [dependencies]
 # Cargo supplies the Arm image to the runner and the PC image to build.rs.

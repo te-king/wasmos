@@ -20,10 +20,33 @@ cargo run --release -- --machine q35 --cpu max --cpus 2 --memory 256
 cargo run --no-default-features -- --cpus 1 --no-virtio-rng
 ```
 
-Put Cargo build options before `--` and runner options after it. For example,
-`--no-default-features` builds the kernel without the entropy driver, while
-`--no-virtio-rng` removes the emulated device. The default x86_64 kernel requires
-that device at boot.
+## PCI drivers
+
+The x86_64 kernel discovers PCI functions at boot. Each function binds to
+the first compiled-in driver that supports it. A driver can handle multiple
+devices. Unmatched functions are listed and left alone. A missing device
+is fine, while a driver that fails after claiming a device fails the boot.
+
+Cargo features select drivers at build time. Runner options after `--`
+select hardware at boot. The default build includes `virtio-rng` and `edu`.
+QEMU supplies an entropy device by default and adds one EDU test card for
+each `--edu` flag.
+
+```sh
+cargo run -- --edu --edu              # two EDU cards and the entropy device
+cargo run -- --no-virtio-rng --edu    # same kernel, only the EDU card
+cargo run --no-default-features -- --edu  # enumerate without binding
+cargo run --no-default-features --features edu -- --edu
+```
+
+Look for lines such as `pci: 0000:00:03.0 -> edu`. Each EDU card reports
+its version and tests its liveness register. Each entropy device services
+two reads. Both drivers run on the bootstrap processor with Embassy.
+
+Driver crates live under [drivers/](drivers/). The platform selects the
+console, PCI configuration ports and QEMU exit device during startup.
+Only PCI functions participate in runtime binding. The kernel does not
+load external code or rescan for hotplug events.
 
 ## Choose a guest
 

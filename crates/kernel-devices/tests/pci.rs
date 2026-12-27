@@ -631,3 +631,112 @@ fn unconfirmed_reset_retains_the_rings_even_when_bus_mastering_stops() {
         0
     );
 }
+
+mod binding {
+    use super::*;
+    use kernel_devices::pci::driver::{self, Driver, Log, Registration};
+
+    fn discover(fake: &'static Fake) -> pci::Found {
+        // SAFETY: Each call below uses a fresh fake with its own registers.
+        let root = unsafe { PciRoot::new(fake) };
+        pci::enumerate(root).next().unwrap()
+    }
+
+    #[test]
+    fn no_match_leaves_firmware_configuration_intact() {
+        for drivers in [&[][..], &[Registration::<Now>::new::<driver_edu::Edu>()]] {
+            let fake = Fake::new(&[]);
+            let before = *fake.config.lock().unwrap();
+            let run = pin!(driver::run([discover(fake)], drivers, &Now, |_| {}));
+            assert!(matches!(
+                run.poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(*fake.config.lock().unwrap(), before);
+        }
+    }
+
+    // Competes with both real drivers. It must never run on the EDU card,
+    // even if its higher-priority driver fails after claiming the device.
+    struct Probe;
+
+    impl Driver for Probe {
+        const NAME: &'static str = "probe";
+        type Error = core::convert::Infallible;
+
+        fn supports(_: &pci::Found) -> bool {
+            true
+        }
+
+        async fn run(function: Function, _: &impl Timer, _: Log) -> Result<(), Self::Error> {
+            assert_eq!(function.id(), (0x1af4, 0x1044));
+            embassy_futures::yield_now().await;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn first_match_wins_and_all_matching_devices_start() {
+        let a = Fake::new(&[]);
+        let b = Fake::at(Address::new(0, 0, 2, 0), &[]);
+        let drivers = [
+            Registration::new::<driver_edu::Edu>(),
+            Registration::new::<Probe>(),
+            Registration::new::<driver_virtio_rng::VirtioRng>(),
+        ];
+        let mut run = pin!(driver::run(
+            [discover(a), discover(b)],
+            &drivers,
+            &Now,
+            |_| {}
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        for fake in [a, b] {
+            assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+        }
+        // The real RNG driver would fail on these incomplete fake devices.
+        assert!(matches!(run.poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn edu_rejects_a_register_that_does_not_invert_writes() {
+        let fake = Fake::new(&[(0, 0x11e8_1234)]);
+        fake.memory[0].store(0x0100_00ed, Ordering::Relaxed);
+        // Unlike a real card our memory just echoes writes.
+        let run = pin!(driver_edu::Edu::run(fake.claim(), &Now, |_| {}));
+        assert!(matches!(
+            run.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(driver_edu::Error::Liveness))
+        ));
+        assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
+    }
+
+    #[test]
+    fn a_failed_binding_does_not_retry_or_skip_other_devices() {
+        let bad = Fake::at(Address::new(0, 1, 3, 0), &[(0, 0x11e8_1234)]);
+        let good = Fake::new(&[]);
+        let drivers = [
+            Registration::new::<driver_edu::Edu>(),
+            Registration::new::<Probe>(),
+        ];
+        let mut run = pin!(driver::run(
+            [discover(bad), discover(good)],
+            &drivers,
+            &Now,
+            |_| {}
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(good.config(COMMAND) & BUS_MASTER, 0);
+        let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
+            panic!("expected driver failure")
+        };
+        assert_eq!(err.address, bad.location);
+        assert_eq!(err.driver, "edu");
+        assert!(matches!(
+            err.source.downcast_ref::<driver_edu::Error>(),
+            Some(driver_edu::Error::Identification(0))
+        ));
+    }
+}
