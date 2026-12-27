@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# The local and CI entry point. Each group also runs independently.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+host() {
+    local libs=(-p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*'
+                -p kernel-time -p kernel-runtime -p kernel-wasm)
+    cargo fmt --all --check
+    cargo clippy --locked -p kernel --tests -- -D warnings
+    for arch in x86_64 aarch64; do
+        for features in --all-features --no-default-features; do
+            cargo clippy --locked -p kernel --target "$arch-unknown-uefi" "$features" -- -D warnings
+        done
+    done
+    cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy --locked -p wasmos -p wasmos-abi --all-targets -- -D warnings
+    cargo clippy --locked "${libs[@]}" --all-targets -- -D warnings
+
+    # Keep the runner's kernel artifacts separate from the host tests'
+    # std critical-section implementation and its different restore type.
+    cargo test --locked -p wasmos -p wasmos-abi
+    cargo test --locked "${libs[@]}"
+    cargo test --locked -p kernel --bin kernel
+    cargo build --locked
+}
+
+# The runner checks the CPU and guest sets and terminal result. Check
+# hardware-specific observations here, plus one demo's actual output.
+boot() {
+    local log=$1
+    shift
+    cargo run --locked "$@" | tr -d '\r' | tee "$log"
+}
+
+pc() {
+    local log="$scratch/pc.log"
+    boot "$log" -- --edu --edu
+    grep -F 'platform: UEFI acpi=2+' "$log"
+    test "$(grep -cFx 'Hello, world!' "$log")" = 2
+    test "$(grep -cFx 'Slept for 5 ticks' "$log")" = 2
+    test "$(grep -c '^entropy: .* two 16-byte reads passed$' "$log")" = 1
+    test "$(grep -c '^edu: .*liveness passed$' "$log")" = 2
+    test "$(awk '/^edu: / {print $2}' "$log" | sort -u | wc -l)" = 2
+    # Check boot diagnostics precede the demo, then one live read after ticks.
+    awk '
+        /^(entropy|edu): / {checks++}
+        /^Hello, world!/ && checks != 3 {bad=1}
+        /^timer: ticks / {ticks=1}
+        /^rng: .* post-start read passed$/ {reads++; if (!ticks) bad=1}
+        END {exit (bad || reads != 1)}
+    ' "$log"
+
+    boot "$log" -- --no-virtio-rng --edu
+    grep -F 'liveness passed' "$log"
+    test "$(grep -Ec '^(entropy|rng):' "$log")" = 0
+    boot "$log" --no-default-features -- --edu
+    grep -F '1234:11e8' "$log"
+    grep -F '1af4:1044' "$log"
+    test "$(grep -c '^pci: .* -> ' "$log")" = 0
+    cargo run --locked --no-default-features -- --cpus 1 --no-virtio-rng
+    cargo run --locked --release
+}
+
+arm() (
+    # A combined run can use a different pair for each architecture.
+    if [[ -n ${WASMOS_ARM_OVMF_CODE:-} || -n ${WASMOS_ARM_OVMF_VARS:-} ]]; then
+        export WASMOS_OVMF_CODE=${WASMOS_ARM_OVMF_CODE:?supply both Arm firmware files}
+        export WASMOS_OVMF_VARS=${WASMOS_ARM_OVMF_VARS:?supply both Arm firmware files}
+    fi
+    local acpi="$scratch/acpi.log" dtb="$scratch/dtb.log" smmu="$scratch/smmu.log"
+    boot "$acpi" -- --arch aarch64 --cpus 4
+    grep -F 'platform: UEFI acpi=2+' "$acpi"
+    grep -Fx 'platform: devices=ACPI' "$acpi"
+    grep -Ex 'platform: ECAM 0x[0-9a-f]+ buses 0-255' "$acpi"
+    # Pin the virt board layout here, independently of the boot verdict.
+    grep -Fx 'pci: 0000:00:00.0 1b36:0008' "$acpi"
+    grep -Ex 'pci: 0000:00:01.0 1af4:(1001|1042)' "$acpi"
+    grep -Fx 'pci: 0000:00:02.0 -> virtio-rng' "$acpi"
+    grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' "$acpi"
+    grep -F 'pci: delivered MSI-X on SPI ' "$acpi"
+    for cpu in 0 1 2 3; do
+        grep -Fx "cpu $cpu: EL1 exception return passed" "$acpi"
+    done
+    for cpu in 1 2 3; do
+        grep -Fx "smp: mailbox and timer passed on cpu $cpu" "$acpi"
+    done
+    grep -Fx 'smp: critical-section contention passed on cpu 1' "$acpi"
+    grep -Fx 'timer: IRQ during a single poll' "$acpi"
+    awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' "$acpi"
+
+    cat > "$scratch/qemu-dtb" <<'QEMU'
+#!/bin/sh
+exec qemu-system-aarch64 "$@" -machine acpi=off -device virtio-rng-pci,disable-legacy=on -device edu
+QEMU
+    chmod +x "$scratch/qemu-dtb"
+    boot "$dtb" -- --arch aarch64 --cpus 2 --qemu "$scratch/qemu-dtb"
+    grep -Fx 'platform: UEFI acpi=none dtb=true' "$dtb"
+    grep -Fx 'platform: devices=DTB' "$dtb"
+    grep -Fx 'cpu 1: EL1 exception return passed' "$dtb"
+    grep -Fx 'timer: IRQ during a single poll' "$dtb"
+    test "$(grep '^platform: ECAM ' "$acpi")" = "$(grep '^platform: ECAM ' "$dtb")"
+    grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' "$dtb"
+    grep -Fx 'entropy: 0000:00:03.0 two 16-byte reads passed' "$dtb"
+    test "$(grep -c '^rng:' "$dtb")" = 1
+    grep -Fx 'rng: 0000:00:02.0 post-start read passed' "$dtb"
+    grep -F 'pci: delivered MSI-X on SPI ' "$dtb"
+    grep -Fx 'pci: 0000:00:04.0 -> edu' "$dtb"
+    grep -F 'liveness passed' "$dtb"
+    grep -Fx 'smp: mailbox and timer passed on cpu 1' "$dtb"
+
+    cat > "$scratch/qemu-smmu" <<'QEMU'
+#!/bin/sh
+exec qemu-system-aarch64 "$@" -machine iommu=smmuv3
+QEMU
+    chmod +x "$scratch/qemu-smmu"
+    boot "$smmu" -- --arch aarch64 --qemu "$scratch/qemu-smmu"
+    grep -Fx 'timer: IRQ during a single poll' "$smmu"
+    grep -F 'scanning read-only' "$smmu"
+    grep -F '1af4:1044' "$smmu"
+    test "$(grep -c '^pci: .* -> ' "$smmu")" = 0
+    cargo run --locked --release -- --arch aarch64 --cpus 4
+)
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+case "$*" in
+    host) host ;;
+    x86_64) pc ;;
+    aarch64) arm ;;
+    faults) bash scripts/test-smp.sh ;;
+    ''|all) host; pc; arm; bash scripts/test-smp.sh ;;
+    *) echo "usage: scripts/check [all|host|x86_64|aarch64|faults]" >&2; exit 2 ;;
+esac

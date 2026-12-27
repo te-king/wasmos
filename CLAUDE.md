@@ -24,42 +24,22 @@ WASMOS_TIMEOUT=10 cargo run  # QEMU is killed after N seconds (default 60, 0 = n
 
 For x86_64, `cargo run` exits 0 only if the kernel wrote `driver_qemu_exit::ExitCode::Success` to the isa-debug-exit port. It fails if the kernel reports failure (including any panic), if QEMU exits some other way, or on timeout. QEMU runs with `-no-reboot`, so a triple fault on any processor ends the run straight away ("the machine reset or shut down") instead of rebooting in a loop until the timeout.
 
-Lint and format. The kernel and the wasm crates must be checked against their own targets. CI runs all of these and fails on any warning:
-
-```sh
-cargo fmt --all
-cargo fmt --all --check
-cargo clippy -p kernel --tests -- -D warnings
-cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
-cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
-cargo clippy -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
-cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
-cargo clippy -p wasmos -p wasmos-abi --all-targets -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
-```
-
 ### Testing
 
-The kernel binary runs host tests for firmware discovery, board layouts, UEFI memory selection, stack allocation, the x86 page walk and guest shutdown. The harness uses the host allocator and panic handler. Boot in QEMU to test the kernel allocator, firmware exit and CPU startup. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
+Run `scripts/check` for the same checks as CI. Select `host`, `x86_64`, `aarch64` or `faults` to run a single group. See [README.md](README.md#verify-a-change) for prerequisites and firmware overrides. Keep the host test groups separate because Cargo would otherwise unify incompatible `critical-section` restore types. Use `cargo fmt --all` to format.
+
+The kernel harness uses the host allocator and panic handler. Use QEMU to verify the kernel allocator, firmware exit and CPU startup. The fault group modifies scratch copies only. For changes to unsafe queue or device code, also run the following with the Miri and rust-src components installed.
 
 ```sh
-cargo test -p kernel --bin kernel
-cargo test -p wasmos  # run separately to avoid unifying critical-section restore types
-cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm
-# After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
-
-For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. CI checks that the expected drivers ran, including multiple instances. Unmatched PCI functions and absent devices are normal. A failed driver makes the boot fail.
-
-To check a specific behaviour, temporarily inject code and boot, then revert. Examples used here: a `panic!` to test the failure path, a read from an unmapped address (e.g. `0x7000_0000_0000`) or `mov rsp, <unmapped>; push rax` to test fault reports and the double-fault stack, a `hlt` loop with a short `WASMOS_TIMEOUT` to test hangs, `asm!("int 32")` to fire the timer handler, a bad pointer passed to `wlib::sys::wasmos_print` from wshell to test guest traps, a `loop {}` in wshell to check that the other futures still finish while a guest runs, and not setting `arrived` in `trampoline::enter` to test the processor startup timeout. Use `cargo run -- --cpus 1` to exercise the single-CPU path. See `README.md` for more runner configurations.
 
 The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `target/ovmf` on first run, so `cargo clean` forces a re-download. To use other images instead (a distribution's OVMF, or when the download can't work, e.g. behind a proxy that re-signs TLS, since `ovmf-prebuilt` only trusts its built-in roots), set both `WASMOS_OVMF_CODE` and `WASMOS_OVMF_VARS` to their paths.
 
 ## Architecture
 
 ### Workspace and build pipeline
-- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the x86_64 kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner receives a second artifact directly from Cargo for AArch64. It boots the bundled or supplied image on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. The bundled Arm run requires QEMU status zero, an online message per requested CPU and a final serial completion message.
+- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the x86_64 kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner receives a second artifact directly from Cargo for AArch64. It boots the bundled or supplied image on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. Both bundled images require a single terminal record from `wasmos_abi::boot` alongside the architecture’s exit status. The BSP records APs only after worker admission. The supervisor reports the joined remote guest on success. Always pass guest output through `GuestText` to escape the reserved byte even across chunk boundaries. External images use only the architecture’s exit status.
 - `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi` or `aarch64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
 - **Guests** run as futures in `crates/kernel-wasm`. Compile the embedded image once with `kernel_wasm::Program::compile` before driver startup. Each `Program::run` creates a fresh limited Wasmi store and checks the exported `main() -> ()`. Keep at most two stores alive in the shell workload. The 4 MiB image cap includes debug sections. Use Wasmi’s strict module checks and install the store limiter before instantiation (one 2 MiB memory and one 256-entry table). Fuel exhaustion in the entry point yields through `embassy_futures::yield_now` before resuming. The start function has a fixed budget and cannot suspend. `crates/kernel/src/smoke.rs` embeds the shell, supplies logging and tick sleeps through `kernel_wasm::Host` and runs the tick probe. `kernel_main` schedules an additional shell on the first available AP.
@@ -112,9 +92,8 @@ let startup = match startup {
 work::init(startup.processors.iter().count());
 run(local, task_context, async move {
     let result = clock.service.serve(async move |timer| {
-        let first_ap = startup.start(local, timer, ap_main).await?;
-        kernel_main(timer, Some(pci), first_ap).await?;
-        Ok::<_, KernelError>(())
+        let ready = startup.start(local, timer, ap_main).await?;
+        kernel_main(timer, Some(pci), ready).await.map_err(KernelError::from)
     }).await;
     finish(result)
 })
@@ -128,7 +107,7 @@ run(local, task_context, async move {
 - Tokens carry a role, `Bsp` or `Ap`. The continuation creates `Heap<Bsp>` on the new stack. Application processors run the same chain from `Heap<Ap>` to `Interrupts<Ap>`, started after `exit()`, so `trampoline::enter` makes their token (`Heap::application_processor(id)`, unsafe) and passes it to `ap_main`. The role holds the processor's `CpuId` (the BSP is `CpuId::BSP`), so `init_cpu` takes no argument. BSP-only steps exist only for `Bsp`: `start_clock` on `Interrupts<Bsp>`, so an AP can't reach `Clock` at all.
 
 ### Application processors (`smp.rs`, `trampoline.rs`)
-- Every application processor joins an executor on startup: `ap_main` brings it online, then runs `work::serve(id)` as its root future. That runs the jobs in the processor's mailbox one at a time, and halts in between (its timer is stopped, so only a wake-up IPI ends the halt). `work::mailbox(cpu)` looks up the mailbox. Its `spawn` method accepts a `Send` future and returns a `JoinHandle` for its output, or `None` if admission is closed. Debug SMP probes use the `work::spawn_on` shorthand. `bsp_main` sets up the runtime and mailboxes with `work::init` before the first spawn. On both architectures `work::wait_for_worker` gives each AP 100 ticks to poll its worker. Only the BSP opens the mailbox, using `Mailbox::try_open_running` so a stalled AP cannot block the readiness check. On x86 this deadline starts after trampoline arrival. Run `bash scripts/test-smp.sh` to check both phases and sparse CPU IDs.
+- Every application processor joins an executor on startup: `ap_main` brings it online, then runs `work::serve(id)` as its root future. That runs the jobs in the processor's mailbox one at a time, and halts in between (its timer is stopped, so only a wake-up IPI ends the halt). `work::mailbox(cpu)` looks up the mailbox. Its `spawn` method accepts a `Send` future and returns a `JoinHandle` for its output, or `None` if admission is closed. Debug SMP probes use the `work::spawn_on` shorthand. `bsp_main` sets up the runtime and mailboxes with `work::init` before the first spawn. On both architectures `work::wait_for_worker` gives each AP 100 ticks to poll its worker. Only the BSP opens the mailbox, using `Mailbox::try_open_running` so a stalled AP cannot block the readiness check. On x86 this deadline starts after trampoline arrival. Run `scripts/check faults` to check both phases and sparse CPU IDs.
 - `kernel-runtime` owns the growable per-CPU FIFO. `Mailbox::take_worker` grants exactly one worker and `Worker::serve` consumes it. The worker can be claimed before the BSP opens the mailbox. Dropping the worker permanently closes the mailbox and cancels running and queued jobs. `JoinHandle` and `JoinError` re-export `futures_channel::oneshot::Receiver` and `Canceled`. A cancelled job returns `Err(JoinError)`. Dropping or closing the handle leaves the job running.
 - Each mailbox uses an Embassy `Signal` to wake the worker. Notifications may coalesce. The queue and signal use Maitake spinlocks in task context. Interrupts keep using `IrqSignal`. Embassy clones wakers while holding a signal lock, so executor waker clones must remain free of callbacks into these signals.
 - UEFI MP Services only runs code on application processors until boot services are exited, after which the firmware parks them again. So it is only used for discovery. The kernel starts them itself with INIT and startup IPIs.
