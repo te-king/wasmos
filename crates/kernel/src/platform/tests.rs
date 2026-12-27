@@ -185,13 +185,10 @@ fn malformed_tree_offsets_and_truncation_fail_cleanly() {
 }
 
 #[test]
-fn aliasing_register_banks_and_invalid_windows_are_rejected() {
+fn invalid_or_aliasing_register_banks_are_rejected() {
     for uart in [0x0800_0000, 0x0801_1000, 0x0900_0001, 0x4000_0000] {
         assert!(Virt::new(uart, 0x0800_0000, 0x0801_0000, 11).is_none());
     }
-    assert!(Ecam::new(0x1000, 0, 255).is_none());
-    assert!(Ecam::new(0xe000_0000, 8, 7).is_none());
-    assert!(Ecam::new(usize::MAX << 20, 0, 255).is_none());
 }
 
 #[cfg(target_arch = "x86_64")]

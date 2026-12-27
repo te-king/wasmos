@@ -173,6 +173,38 @@ struct Word {
 unsafe impl Registers for Word {}
 
 #[test]
+fn read_only_scan_respects_the_bus_range_and_function_zero() {
+    let reads = std::cell::Cell::new(0);
+    let functions: Vec<_> = pci::scan(7..=8, |addr, offset| {
+        assert_eq!(addr.segment(), 0);
+        assert!((7..=8).contains(&addr.bus()));
+        reads.set(reads.get() + 1);
+        match (addr.bus(), addr.device(), addr.function(), offset) {
+            (7, 0, 0, 0) => 0x0008_1b36,
+            (7, 0, 0, 12) => 0,
+            (8, 31, 0, 0) => 0x1001_1af4,
+            (8, 31, 0, 12) => 1 << 23,
+            (8, 31, 7, 0) => 0x1044_1af4,
+            // The vendor alone marks an absent function.
+            (_, _, 0, 0) | (8, 31, _, 0) => 0x0000_ffff,
+            _ => panic!("unexpected read of {addr} at {offset:#x}"),
+        }
+    })
+    .map(|id| id.to_string())
+    .collect();
+    assert_eq!(
+        functions,
+        [
+            "0000:07:00.0 1b36:0008",
+            "0000:08:1f.0 1af4:1001",
+            "0000:08:1f.7 1af4:1044",
+        ]
+    );
+    // One ID per slot, two headers and seven extra functions.
+    assert_eq!(reads.get(), 2 * 32 + 2 + 7);
+}
+
+#[test]
 fn enumeration_and_claim_preserve_the_last_multifunction_address() {
     let fake = Fake::at(pci_types::PciAddress::new(0, 0xff, 31, 7), &[]);
     // SAFETY: This is the only root for this machine.

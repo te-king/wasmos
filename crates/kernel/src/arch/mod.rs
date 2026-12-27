@@ -16,9 +16,13 @@
 //!   makes that processor notice a wake-up even if it's halted.
 //! - `disable_interrupts` masks interrupts on this processor.
 //!
-//! Platforms with PCI pass a `PciRoot` to `kernel_main`.
+//! Platforms that can claim PCI functions pass a `PciRoot` to `kernel_main`.
 
 use core::fmt;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "aarch64/pci.rs"]
+mod arm_pci;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]

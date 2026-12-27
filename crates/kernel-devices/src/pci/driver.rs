@@ -82,7 +82,7 @@ impl<T: Timer> Registration<T> {
             supports: D::supports,
             start: |found, timer, log| {
                 Box::pin(async move {
-                    let address = found.address;
+                    let address = found.identity.address;
                     let failure = move |source| Error {
                         address,
                         driver: D::NAME,
@@ -140,7 +140,10 @@ pub async fn start<T: Timer>(
     for found in devices {
         log(format_args!("pci: {found}"));
         if let Some(driver) = drivers.iter().find(|d| (d.supports)(&found)) {
-            log(format_args!("pci: {} -> {}", found.address, driver.name));
+            log(format_args!(
+                "pci: {} -> {}",
+                found.identity.address, driver.name
+            ));
             tasks.push((driver.start)(found, timer, log));
         }
     }
