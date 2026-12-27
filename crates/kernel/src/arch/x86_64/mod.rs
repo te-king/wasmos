@@ -4,10 +4,9 @@ use core::{convert::Infallible, fmt::Display};
 use driver_qemu_exit::ExitCode;
 use kernel_interrupts::TaskContext;
 use thiserror::Error;
-use uefi::{Status, entry, runtime::ResetType};
+use uefi::{Status, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
-use super::mem;
 use crate::{kernel_main, log, logln, work};
 
 mod boot;
@@ -26,14 +25,7 @@ pub use driver_uart16550::{Console, EmergencyConsole};
 pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::disable_interrupts;
 
-#[entry]
-fn main() -> Status {
-    // SAFETY: This is the UEFI entry point, and nothing has used boot
-    // services yet.
-    let firmware = unsafe { boot::BootServices::start() };
-    let startup = smp::prepare(&firmware);
-    firmware.exit(move |heap| bsp_main(heap, startup))
-}
+pub(crate) use boot::{early_init, start};
 
 /// Where the bootstrap processor goes once it has left the firmware.
 fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::PrepareError>) -> ! {

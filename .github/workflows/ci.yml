@@ -30,9 +30,10 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      # The kernel and the wasm crates only build for their own targets.
+      # Check host tests separately from the UEFI images and Wasm guest.
       - name: Clippy
         run: |
+          cargo clippy --locked -p kernel --tests -- -D warnings
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --all-features -- -D warnings
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
           cargo clippy --locked -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
@@ -47,9 +48,8 @@ jobs:
           # critical-section implementation in separate Cargo invocations.
           cargo test --locked -p wasmos
           cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm
-          # The kernel has no host test harness. Test its page walk separately.
-          rustc --edition=2024 --test crates/kernel/src/arch/x86_64/pci/paging.rs -o target/test-paging
-          target/test-paging
+          # Exercise the kernel's memory map, stacks and x86 page walk on the host.
+          cargo test --locked -p kernel --bin kernel
 
       - name: Build
         run: cargo build --locked
@@ -60,6 +60,9 @@ jobs:
         run: |
           set -o pipefail
           cargo run --locked -- --edu --edu | tee target/pci-boot.log
+          # MP Services discovery must survive the move to the kernel stack.
+          test "$(grep -c '^cpu [0-9]*: online' target/pci-boot.log)" = 4
+          test "$(grep -c '^Hello, world!' target/pci-boot.log)" = 2
           test "$(grep -c '^entropy:' target/pci-boot.log)" = 1
           grep -Eq '^entropy: [[:xdigit:]:.]+ two 16-byte reads passed[[:space:]]*$' target/pci-boot.log
           test "$(grep -c '^edu: .*liveness passed' target/pci-boot.log)" = 2
@@ -98,6 +101,7 @@ jobs:
         run: |
           set -o pipefail
           cargo run --locked -- --arch aarch64 | tee target/arm-boot.log
+          grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
           grep -Fx 'Hello, world!' target/arm-boot.log
           grep -F 'timer: ticks [' target/arm-boot.log
           grep -Fx 'Slept for 5 ticks' target/arm-boot.log

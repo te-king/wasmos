@@ -1,7 +1,7 @@
 use core::{arch::asm, mem::ManuallyDrop};
 use x86_64::VirtAddr;
 
-pub(super) use crate::arch::stack::{KERNEL_SIZE, Top, leak};
+pub(super) use crate::memory::stack::{KERNEL_SIZE, Top, leak};
 
 impl Top {
     pub(super) fn into_addr(self) -> VirtAddr {

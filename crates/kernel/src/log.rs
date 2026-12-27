@@ -26,6 +26,7 @@ pub fn _log(args: Arguments) {
 /// The holder may be this processor, interrupted mid-log by the panic, so
 /// waiting for the lock could hang forever. If it's held, the message goes
 /// out another way, perhaps in the middle of what the holder is writing.
+#[cfg(not(test))]
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
     if let Some((port, emergency)) = STDIO_PORT.get()

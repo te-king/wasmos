@@ -1,5 +1,5 @@
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 #![no_std]
 
 extern crate alloc;
@@ -9,8 +9,10 @@ use kernel_devices::pci::PciRoot;
 use thiserror::Error;
 
 mod arch;
+mod boot;
 mod drivers;
 mod log;
+mod memory;
 mod work;
 
 use arch::CpuId;

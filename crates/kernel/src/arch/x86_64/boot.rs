@@ -4,7 +4,7 @@
 //! steps can only run in order:
 //!
 //! ```text
-//! BootServices --exit(f)--> Heap<Bsp>, passed to f on a kernel stack
+//! BootServices --exit + stack switch--> Heap<Bsp>
 //! Heap<R> --init_cpu()--> Interrupts<R>
 //! Interrupts<Bsp> --start_clock()--> Clock, and the PciRoot
 //! ```
@@ -21,21 +21,17 @@ use alloc::boxed::Box;
 
 use driver_uart16550::{self as uart, COM1};
 use kernel_devices::pci::PciRoot;
-use uefi::mem::memory_map::MemoryType;
 use x86_64::instructions::interrupts;
 
 use super::{
+    Console, EmergencyConsole,
     cpu::{self, CpuId, Local},
     gdt,
     int::{self, WakeTarget},
-    mem,
     pci::Pci,
-    stack,
+    smp, stack,
 };
-use crate::{log, logln};
-
-/// Boot services are available.
-pub struct BootServices(());
+use crate::{boot::BootServices, logln};
 
 /// Boot services have been exited. The serial log and the full heap are up.
 pub struct Heap<R>(R);
@@ -75,52 +71,21 @@ pub struct Clock {
     pub(super) service: kernel_time::Clock,
 }
 
-impl BootServices {
-    /// The first stage.
-    ///
-    /// # Safety
-    /// Must be called once, at the UEFI entry point, before anything has
-    /// used boot services.
-    pub unsafe fn start() -> Self {
-        BootServices(())
-    }
+/// Collect MP services data before exit. Only the continuation on the
+/// new stack may construct the bootstrap processor's heap token.
+pub(crate) fn start(firmware: BootServices) -> ! {
+    let startup = smp::prepare(&firmware);
+    firmware.exit(move |top| stack::run_on(top, move || super::bsp_main(Heap(Bsp(())), startup)))
+}
 
-    /// Exits boot services with interrupts disabled, masks the legacy PIC,
-    /// then brings up the serial log and gives all conventional memory to
-    /// the allocator. Carries on in `f`, on a fresh kernel stack, for good.
-    ///
-    /// The firmware's stack is too small for the kernel (128 KiB under
-    /// OVMF, where running a guest takes about 340 KiB) and has nothing
-    /// guarding its bottom, below which the allocator may have claimed
-    /// memory: overflowing it silently corrupts the heap. So the only way
-    /// to the next stage is off it. Application processors start on a
-    /// kernel stack, so they have no need for this.
-    pub fn exit(self, f: impl FnOnce(Heap<Bsp>) -> !) -> ! {
-        // SAFETY: Consuming the token means nothing can use boot services
-        // afterwards, and nothing borrowing it can still be alive. Code that
-        // borrows it (like `smp::discover`) closes any protocol it opens.
-        let memory_map =
-            unsafe { uefi::boot::exit_boot_services(Some(MemoryType::RUNTIME_SERVICES_DATA)) };
-        // The firmware's interrupt table stays loaded until `init_cpu`
-        // replaces it, and it names the firmware's selectors, which
-        // `init_cpu` replaces first.
-        interrupts::disable();
-
-        // SAFETY: With boot services gone, nothing else drives the PICs.
-        unsafe { int::disable_legacy_pic() };
-
-        // SAFETY: COM1 is the standard serial port, and nothing else drives it,
-        // short of an emergency.
-        let (serial, emergency) = unsafe { uart::open(COM1) }.unwrap();
-        log::install(serial, emergency);
-
-        // SAFETY: The memory map was just returned by exiting boot services,
-        // so its conventional regions are free for the allocator.
-        unsafe { mem::install_memory_map(memory_map) };
-
-        let heap = Heap(Bsp(()));
-        stack::run_on(stack::leak::<{ stack::KERNEL_SIZE }>(), move || f(heap))
-    }
+/// # Safety
+/// Call once after firmware exit, with interrupts masked and exclusive
+/// access to the legacy PICs and COM1.
+pub(crate) unsafe fn early_init() -> (Console, EmergencyConsole) {
+    // SAFETY: The firmware no longer drives the PICs or COM1.
+    unsafe { int::disable_legacy_pic() };
+    // SAFETY: The caller hands us exclusive access to the serial port.
+    unsafe { uart::open(COM1) }.unwrap()
 }
 
 impl Heap<Ap> {

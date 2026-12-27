@@ -1,3 +1,7 @@
+//! Kernel heap and stack allocation shared by all architectures.
+
+pub(crate) mod stack;
+
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::{self, NonNull},
@@ -5,13 +9,9 @@ use core::{
 
 use kernel_interrupts::IrqMutex;
 use talc::{DefaultBinning, base::Talc, source::Claim};
-use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned, MemoryType};
-
-/// UEFI memory map pages are always 4 KiB, whatever the architecture.
-pub const PAGE_SIZE: usize = 4096;
 
 /// Size of the heap available from the start, before boot services are
-/// exited and the rest of memory is added by [`install_memory_map`].
+/// exited and the rest of memory is added by [`claim`].
 const EARLY_HEAP_SIZE: usize = 1024 * 1024;
 
 /// Backs the heap until the memory map is installed. Being a static, it's
@@ -22,7 +22,8 @@ static mut EARLY_HEAP: [u8; EARLY_HEAP_SIZE] = [0; EARLY_HEAP_SIZE];
 
 /// The allocator claims `EARLY_HEAP` the first time it runs out of memory,
 /// so it can be used from the very start of the kernel.
-#[global_allocator]
+// The host test harness must never mask CPU interrupts to allocate.
+#[cfg_attr(not(test), global_allocator)]
 static ALLOCATOR: Allocator =
     // SAFETY: Nothing else refers to `EARLY_HEAP`, so the allocator has it
     // to itself for the life of the kernel.
@@ -74,33 +75,15 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-/// Gives the allocator every free region in `memory_map`.
+/// Add a free, writable region to the kernel heap.
 ///
 /// # Safety
-/// `memory_map` must be the one returned by exiting boot services, so that
-/// its conventional regions are free, and nothing may have used them since.
-pub unsafe fn install_memory_map(memory_map: MemoryMapOwned) {
-    free_regions(&memory_map).for_each(|(base, size)| {
-        // SAFETY: The caller guarantees the conventional regions are free,
-        // so nothing else uses this memory while the allocator owns it.
-        ALLOCATOR
-            .0
-            .with(|talc| unsafe { talc.claim(base, size) })
-            .unwrap();
-    });
-}
-
-/// The start and size of each region in `memory_map` that the allocator can
-/// have: conventional memory, except a region at address 0, where a
-/// pointer would be null.
-fn free_regions(memory_map: &MemoryMapOwned) -> impl Iterator<Item = (*mut u8, usize)> + '_ {
-    memory_map
-        .entries()
-        .filter(|region| region.ty == MemoryType::CONVENTIONAL && region.phys_start != 0)
-        .map(|region| {
-            (
-                region.phys_start as *mut u8,
-                region.page_count as usize * PAGE_SIZE,
-            )
-        })
+/// The region must be exclusively available to the allocator and stay
+/// mapped at this address for the lifetime of the kernel.
+pub(crate) unsafe fn claim(base: NonNull<u8>, size: usize) {
+    // SAFETY: The caller transfers exclusive ownership of the region.
+    ALLOCATOR
+        .0
+        .with(|talc| unsafe { talc.claim(base.as_ptr(), size) })
+        .expect("cannot add region to kernel heap");
 }
