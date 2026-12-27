@@ -24,6 +24,7 @@ kernel-time = { path = "../kernel-time" }
 kernel-wasm = { path = "../kernel-wasm" }
 
 # device drivers
+driver-pci-config = { path = "../../drivers/pci-config" }
 driver-edu = { path = "../../drivers/edu", optional = true }
 driver-virtio-rng = { path = "../../drivers/virtio-rng", optional = true }
 
@@ -31,7 +32,6 @@ driver-virtio-rng = { path = "../../drivers/virtio-rng", optional = true }
 wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknown" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-driver-pci-config = { path = "../../drivers/pci-config" }
 driver-uart16550 = { path = "../../drivers/uart16550" }
 driver-qemu-exit = { path = "../../drivers/qemu-exit", optional = true }
 critical-section = { version = "1.2", features = ["restore-state-u8"] }

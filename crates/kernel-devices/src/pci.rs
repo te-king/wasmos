@@ -10,7 +10,11 @@
 pub mod driver;
 
 use alloc::vec::Vec;
-use core::{array, fmt, iter, ops::Range, ptr::NonNull};
+use core::{
+    array, fmt, iter,
+    ops::{Range, RangeInclusive},
+    ptr::NonNull,
+};
 
 use kernel_interrupts::IrqSignal;
 pub use pci_types::PciAddress as Address;
@@ -83,60 +87,88 @@ pub struct Message {
     pub data: u32,
 }
 
+/// The result of a read-only probe. This carries no right to claim a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub address: Address,
+    pub vendor: u16,
+    pub device: u16,
+}
+
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            address,
+            vendor,
+            device,
+        } = self;
+        write!(f, "{address} {vendor:04x}:{device:04x}")
+    }
+}
+
+/// Probe segment zero through configuration reads alone. A missing
+/// function zero or a single-function header rules out the other seven.
+pub fn scan(
+    buses: RangeInclusive<u8>,
+    read: impl Fn(Address, u8) -> u32 + Copy,
+) -> impl Iterator<Item = Identity> {
+    let probe = move |address| {
+        let id = read(address, ID);
+        let vendor = id as u16;
+        (vendor != u16::MAX).then_some(Identity {
+            address,
+            vendor,
+            device: (id >> 16) as u16,
+        })
+    };
+    buses
+        .flat_map(|bus| (0..32).map(move |slot| (bus, slot)))
+        .filter_map(move |(bus, slot)| probe(Address::new(0, bus, slot, 0)))
+        .flat_map(move |first| {
+            let address = first.address;
+            let count = if read(address, HEADER) & MULTIPLE_FUNCTIONS != 0 {
+                8
+            } else {
+                1
+            };
+            iter::once(first).chain((1..count).filter_map(move |function| {
+                probe(Address::new(0, address.bus(), address.device(), function))
+            }))
+        })
+}
+
 /// A function that no driver has claimed.
 pub struct Found {
-    address: Address,
+    identity: Identity,
     platform: &'static dyn Platform,
-    vendor: u16,
-    device: u16,
 }
 
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (address, vendor, device) = (self.address, self.vendor, self.device);
-        write!(f, "{address} {vendor:04x}:{device:04x}")
+        self.identity.fmt(f)
     }
 }
 
 /// Finds every function on every bus in PCI segment zero.
 pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
     let PciRoot(platform) = root;
-    (0..=u8::MAX)
-        .flat_map(|bus| (0..32).map(move |device| (bus, device)))
-        .flat_map(move |(bus, device)| {
-            let at = move |function| Address::new(0, bus, device, function);
-            // Every device has a function 0.
-            let functions = if platform.config_read(at(0), ID) == u32::MAX {
-                0
-            } else if platform.config_read(at(0), HEADER) & MULTIPLE_FUNCTIONS != 0 {
-                8
-            } else {
-                1
-            };
-            (0..functions).map(at)
-        })
-        .filter_map(move |address| {
-            let id = platform.config_read(address, ID);
-            (id != u32::MAX).then_some(Found {
-                address,
-                platform,
-                vendor: id as u16,
-                device: (id >> 16) as u16,
-            })
-        })
+    scan(0..=u8::MAX, move |address, offset| {
+        platform.config_read(address, offset)
+    })
+    .map(move |identity| Found { identity, platform })
 }
 
 impl Found {
     /// The vendor's and device's numbers.
     pub fn id(&self) -> (u16, u16) {
-        (self.vendor, self.device)
+        (self.identity.vendor, self.identity.device)
     }
 
     /// Claims the function for a driver. Whatever the firmware had it doing,
     /// it can't access memory from here on, nor raise legacy interrupts.
     pub fn claim(self) -> Function {
         let mut function = Function {
-            address: self.address,
+            address: self.identity.address,
             platform: self.platform,
             bars: [const { None }; MAX_BARS],
             taken: Vec::new(),

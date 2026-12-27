@@ -1,87 +1,127 @@
-//! PCI configuration mechanism #1 on x86_64.
+//! PCI configuration through legacy x86 ports or a memory-mapped ECAM window.
 #![no_std]
-#![cfg(target_arch = "x86_64")]
 
-use kernel_interrupts::IrqMutex;
+#[cfg(target_arch = "x86_64")]
+mod ports;
+#[cfg(target_arch = "x86_64")]
+pub use ports::ConfigPorts;
+
+use core::ops::{Range, RangeInclusive};
 use pci_types::PciAddress;
-use x86_64::instructions::port::Port;
 
-/// The address and data ports form a single transaction. A caller on a
-/// different CPU must never change the selector between the two accesses.
-pub struct ConfigPorts(IrqMutex<(Port<u32>, Port<u32>)>);
-
-impl ConfigPorts {
-    /// # Safety
-    /// The caller owns the standard configuration ports (0xcf8 and 0xcfc)
-    /// exclusively, and has permission to use them on every calling CPU.
-    pub unsafe fn open() -> Self {
-        Self(IrqMutex::new((Port::new(0xcf8), Port::new(0xcfc))))
-    }
-
-    /// Read the containing dword. Missing functions and unsupported
-    /// segments read as all ones.
-    pub fn read(&self, address: PciAddress, offset: u8) -> u32 {
-        let Some(register) = selector(address, offset) else {
-            return u32::MAX;
-        };
-        // SAFETY: open guarantees port ownership and access. The lock
-        // keeps the selector stable until the read completes.
-        self.0.with(|(select, data)| unsafe {
-            select.write(register);
-            data.read()
-        })
-    }
-
-    /// Write the containing dword. Ignore unsupported segments.
-    ///
-    /// # Safety
-    /// The caller must ensure the write preserves device ownership, BAR
-    /// mappings and DMA safety.
-    pub unsafe fn write(&self, address: PciAddress, offset: u8, value: u32) {
-        let Some(register) = selector(address, offset) else {
-            return;
-        };
-        // SAFETY: As for read. The caller also guarantees the effects
-        // of the configuration change are safe.
-        self.0.with(|(select, data)| unsafe {
-            select.write(register);
-            data.write(value);
-        });
-    }
+/// A segment-zero ECAM description. The MCFG base corresponds to bus zero,
+/// even when the first bus exposed by this bridge is nonzero.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ecam {
+    base: usize,
+    first: u8,
+    last: u8,
 }
 
-/// What selects the register at `offset`, rounded down to a multiple of 4.
-fn selector(address: PciAddress, offset: u8) -> Option<u32> {
-    // The legacy ports can only address segment zero. Other segments
-    // must never alias a function on the same bus in segment zero.
-    if address.segment() != 0 {
-        return None;
+impl Ecam {
+    const BUS_SIZE: usize = 1 << 20;
+
+    /// Validate the physical layout without accessing the device.
+    pub fn new(base: usize, first: u8, last: u8) -> Option<Self> {
+        if base == 0 || !base.is_multiple_of(Self::BUS_SIZE) || first > last {
+            return None;
+        }
+        base.checked_add((usize::from(last) + 1) * Self::BUS_SIZE)?;
+        Some(Self { base, first, last })
     }
-    Some(
-        (1 << 31)
-            | (u32::from(address.bus()) << 16)
-            | (u32::from(address.device()) << 11)
-            | (u32::from(address.function()) << 8)
-            | u32::from(offset & !3),
-    )
+
+    pub fn buses(&self) -> RangeInclusive<u8> {
+        self.first..=self.last
+    }
+
+    /// Only the bytes that firmware assigned to this bridge.
+    pub fn range(&self) -> Range<usize> {
+        let start = self.base + usize::from(self.first) * Self::BUS_SIZE;
+        let end = self.base + (usize::from(self.last) + 1) * Self::BUS_SIZE;
+        start..end
+    }
+
+    fn register(&self, address: PciAddress, offset: u8) -> Option<usize> {
+        if address.segment() != 0 || !self.buses().contains(&address.bus()) {
+            return None;
+        }
+        // One MiB per bus, 32 KiB per slot and 4 KiB per function.
+        Some(
+            self.base
+                + (usize::from(address.bus()) << 20)
+                + (usize::from(address.device()) << 15)
+                + (usize::from(address.function()) << 12)
+                + usize::from(offset & !3),
+        )
+    }
+
+    /// Read the containing dword of conventional configuration space.
+    /// Unsupported segments and buses behave like absent functions.
+    ///
+    /// # Safety
+    /// The caller must own this ECAM window and keep its entire range
+    /// identity-mapped as readable device memory while the reader is used.
+    /// The host must support aligned 32-bit reads, including absent slots.
+    pub unsafe fn reader(&self) -> impl Fn(PciAddress, u8) -> u32 + Copy + '_ {
+        move |address, offset| {
+            let Some(register) = self.register(address, offset) else {
+                return u32::MAX;
+            };
+            // SAFETY: The validated bus bounds and PciAddress field widths
+            // keep this aligned dword inside the caller's ECAM mapping.
+            u32::from_le(unsafe { (register as *const u32).read_volatile() })
+        }
+    }
 }
 
 #[test]
-fn selects_segment_zero_and_rounds_down_to_a_dword() {
-    assert_eq!(selector(PciAddress::new(0, 0, 0, 0), 0), Some(0x8000_0000));
+fn ecam_buses_are_absolute_and_cannot_alias_another_window() {
+    let window = Ecam::new(0x40_1000_0000, 0x42, 0x43).unwrap();
+    assert_eq!(window.range(), 0x40_1420_0000..0x40_1440_0000);
+    let at = |segment, bus| window.register(PciAddress::new(segment, bus, 0, 0), 0);
+    assert_eq!(at(0, 0x42), Some(0x40_1420_0000));
+    assert_eq!(at(0, 0x43), Some(0x40_1430_0000));
+    assert_eq!(at(0, 0x41), None);
+    assert_eq!(at(0, 0x44), None);
+    assert_eq!(at(1, 0x42), None);
+}
+
+#[test]
+fn slots_functions_and_dwords_have_distinct_offsets() {
+    let window = Ecam::new(0x8000_0000, 0, 255).unwrap();
     for offset in 0x10..=0x13 {
         assert_eq!(
-            selector(PciAddress::new(0, 0x42, 4, 3), offset),
-            Some(0x8042_2310)
+            window.register(PciAddress::new(0, 0, 1, 2), offset),
+            Some(0x8000_a010)
         );
     }
     assert_eq!(
-        selector(PciAddress::new(0, 255, 31, 7), 255),
-        Some(0x80ff_fffc)
+        window.register(PciAddress::new(0, 255, 31, 7), 255),
+        Some(0x8fff_f0fc)
     );
 }
 
 #[test]
-fn another_segment_cannot_alias_segment_zero() {
-    assert_eq!(selector(PciAddress::new(1, 0, 0, 0), 0), None);
+fn invalid_windows_are_rejected_before_access() {
+    assert!(Ecam::new(0, 0, 0).is_none());
+    assert!(Ecam::new(0x1000, 0, 255).is_none());
+    assert!(Ecam::new(0xe000_0000, 8, 7).is_none());
+    assert!(Ecam::new(usize::MAX << 20, 0, 255).is_none());
+}
+
+#[test]
+fn reader_loads_the_selected_dword_and_ignores_out_of_range_probes() {
+    extern crate alloc;
+    // Align a single fake bus inside an ordinary allocation.
+    let mut memory = alloc::vec![0u32; 2 * Ecam::BUS_SIZE / size_of::<u32>()];
+    let start = memory.as_mut_ptr().expose_provenance();
+    let base = start.next_multiple_of(Ecam::BUS_SIZE);
+    memory[(base - start + 0x8000) / 4] = 0x1044_1af4u32.to_le();
+    let window = Ecam::new(base, 0, 0).unwrap();
+    // SAFETY: The allocation is initialized and kept live and unmodified
+    // until the last read. Its aligned subrange emulates the whole bus.
+    let read = unsafe { window.reader() };
+    assert_eq!(read(PciAddress::new(0, 0, 1, 0), 3), 0x1044_1af4);
+    assert_eq!(read(PciAddress::new(0, 1, 1, 0), 0), u32::MAX);
+    assert_eq!(read(PciAddress::new(1, 0, 1, 0), 0), u32::MAX);
 }

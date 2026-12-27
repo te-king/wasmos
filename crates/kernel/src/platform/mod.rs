@@ -2,6 +2,7 @@
 //! code takes ownership of devices, after boot services have stopped.
 
 use crate::boot::BootServices;
+use driver_pci_config::Ecam;
 use uefi::{boot::MemoryType, mem::memory_map::MemoryMap};
 
 mod acpi;
@@ -48,25 +49,6 @@ mod virt;
 pub(crate) use pc::Pc as Hardware;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use virt::Virt as Hardware;
-
-/// Segment zero, with one MiB of configuration space per bus. Describing
-/// the window does not establish a mapping or authorize access to it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Ecam {
-    pub base: usize,
-    pub first: u8,
-    pub last: u8,
-}
-
-impl Ecam {
-    fn new(base: usize, first: u8, last: u8) -> Option<Self> {
-        if base == 0 || !base.is_multiple_of(1 << 20) || first > last {
-            return None;
-        }
-        base.checked_add((usize::from(last) + 1) << 20)?;
-        Some(Self { base, first, last })
-    }
-}
 
 pub(crate) struct Platform {
     pub hardware: Hardware,

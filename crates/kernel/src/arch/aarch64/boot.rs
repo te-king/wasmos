@@ -8,7 +8,11 @@ use arm_gic::{IntId, gicv2::GicV2};
 use driver_pl011::{Console, EmergencyConsole};
 
 use super::interrupts::Interrupts;
-use crate::{boot::BootServices, memory::stack, platform::Hardware};
+use crate::{
+    boot::BootServices,
+    memory::stack,
+    platform::{Hardware, Platform},
+};
 
 pub(crate) fn start(firmware: BootServices) -> ! {
     firmware.exit(enter)
@@ -22,7 +26,7 @@ pub(crate) unsafe fn early_init(board: &Hardware) -> (Console, EmergencyConsole)
     unsafe { driver_pl011::open(board.pl011.base()) }
 }
 
-fn enter(top: stack::Top, board: &Hardware) -> ! {
+fn enter(top: stack::Top, platform: &Platform) -> ! {
     // SAFETY: The new, permanent stack is 16-byte aligned for AAPCS64.
     // x0 borrows the board description on the previous stack. That frame
     // stays live, and the kernel never reuses firmware stack pages.
@@ -31,14 +35,18 @@ fn enter(top: stack::Top, board: &Hardware) -> ! {
             "mov sp, {top}",
             "br {entry}",
             top = in(reg) top.into_ptr(),
-            entry = in(reg) on_kernel_stack as extern "C" fn(&Hardware) -> !,
-            in("x0") board,
+            entry = in(reg) on_kernel_stack as extern "C" fn(&Platform) -> !,
+            in("x0") platform,
             options(noreturn),
         )
     }
 }
 
-extern "C" fn on_kernel_stack(board: &Hardware) -> ! {
+extern "C" fn on_kernel_stack(platform: &Platform) -> ! {
+    let board = &platform.hardware;
+    // SAFETY: Trusted virt firmware identifies its ECAM aperture. The
+    // BSP runs alone after firmware exit, before any device is claimed.
+    unsafe { super::pci::enumerate(platform.ecam.as_ref()) };
     // SAFETY: virt's GICv2 distributor and CPU interface are identity
     // mapped as device memory. Only the BSP runs, with IRQs masked and
     // no firmware interrupt handlers or other drivers accessing the GIC.

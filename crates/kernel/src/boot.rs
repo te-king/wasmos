@@ -30,7 +30,7 @@ impl BootServices {
     /// for a guest, and the allocator may own the pages just below it.
     pub(crate) fn exit(
         self,
-        enter: impl FnOnce(stack::Top, &platform::Hardware) -> ! + 'static,
+        enter: impl FnOnce(stack::Top, &platform::Platform) -> ! + 'static,
     ) -> ! {
         let platform = platform::discover(&self);
         // SAFETY: Architecture preparation closes its protocols and retains
@@ -47,12 +47,13 @@ impl BootServices {
         logln!("platform: UEFI {}", platform.tables);
 
         logln!("platform: devices={}", platform.source);
-        if let Some(ecam) = platform.ecam {
+        if let Some(ecam) = &platform.ecam {
+            let buses = ecam.buses();
             logln!(
                 "platform: ECAM {:#x} buses {}-{}",
-                ecam.base,
-                ecam.first,
-                ecam.last
+                ecam.range().start,
+                buses.start(),
+                buses.end()
             );
         }
 
@@ -62,7 +63,7 @@ impl BootServices {
             // has claimed them since exit. The map itself is runtime data.
             unsafe { memory::claim(base, size) };
         }
-        enter(stack::leak::<{ stack::KERNEL_SIZE }>(), &platform.hardware)
+        enter(stack::leak::<{ stack::KERNEL_SIZE }>(), &platform)
     }
 }
 

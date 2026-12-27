@@ -106,6 +106,9 @@ jobs:
           grep -F 'platform: UEFI acpi=2+' target/arm-boot.log
           grep -Fx 'platform: devices=ACPI' target/arm-boot.log
           grep -Ex 'platform: ECAM 0x[0-9a-f]+ buses 0-255' target/arm-boot.log
+          # QEMU host bridge and transitional or modern VirtIO block device.
+          grep -Fx 'pci: 0000:00:00.0 1b36:0008' target/arm-boot.log
+          grep -Ex 'pci: 0000:00:01.0 1af4:(1001|1042)' target/arm-boot.log
           grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
           grep -Fx 'timer: tick while executor busy' target/arm-boot.log
           grep -Fx 'Hello, world!' target/arm-boot.log
@@ -113,12 +116,12 @@ jobs:
           awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' target/arm-boot.log
           grep -Fx 'Slept for 5 ticks' target/arm-boot.log
 
-      - name: Boot the same Arm kernel with only a Device Tree
+      - name: Enumerate extra PCI devices on Arm with only a Device Tree
         run: |
           set -o pipefail
           cat > target/qemu-dtb <<'EOF'
           #!/bin/sh
-          exec qemu-system-aarch64 "$@" -machine acpi=off
+          exec qemu-system-aarch64 "$@" -machine acpi=off -device virtio-rng-pci,disable-legacy=on -device edu
           EOF
           chmod +x target/qemu-dtb
           cargo run --locked -- --arch aarch64 --qemu target/qemu-dtb | tee target/arm-dtb.log
@@ -126,6 +129,10 @@ jobs:
           grep -Fx 'platform: devices=DTB' target/arm-dtb.log
           # Both descriptions must identify the same host bridge.
           test "$(grep '^platform: ECAM ' target/arm-boot.log)" = "$(grep '^platform: ECAM ' target/arm-dtb.log)"
+          # Even compiled-in drivers must not claim functions on Arm.
+          grep -Fx 'pci: 0000:00:02.0 1af4:1044' target/arm-dtb.log
+          grep -Fx 'pci: 0000:00:03.0 1234:11e8' target/arm-dtb.log
+          test "$(grep -c '^pci: .* -> ' target/arm-dtb.log)" = 0
           grep -Fx 'Slept for 5 ticks' target/arm-dtb.log
 
       - name: Boot native AArch64 (release)

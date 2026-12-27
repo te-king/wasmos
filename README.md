@@ -38,13 +38,23 @@ platform: devices=ACPI
 platform: ECAM 0x4010000000 buses 0-255
 ```
 
-ECAM is the PCI Express configuration window. Discovery reports the
-window without mapping it. PCI enumeration still uses the x86 configuration
-ports and remains disabled on Arm.
+ECAM is the PCI Express configuration window. The Arm kernel checks that
+firmware left the entire advertised bus range identity-mapped as readable
+device memory. If the window is missing or fails that check, the kernel
+logs the reason and continues without scanning PCI. The x86_64 kernel
+continues to use the standard configuration ports.
 
 ## PCI drivers
 
-The x86_64 kernel discovers PCI functions at boot. Each function binds to
+Both kernels list PCI functions at boot. Arm only reads configuration space.
+A default Arm boot lists the QEMU host bridge and the VirtIO boot disk.
+
+```text
+pci: 0000:00:00.0 1b36:0008
+pci: 0000:00:01.0 1af4:1001
+```
+
+On x86_64 each function binds to
 the first compiled-in driver that supports it. A driver can handle multiple
 devices. Unmatched functions are listed and left alone. Missing devices
 do not fail the boot.
@@ -99,10 +109,10 @@ UEFI boot services it uses the PL011 serial port and the Arm virtual timer.
 The Embassy executor runs the same Wasm shell as on x86_64. You should see
 `Hello, world!`, the timer ticks and `Slept for 5 ticks` before shutdown.
 
-This port uses the board's fixed device addresses and firmware mappings.
-It handles pending timer interrupts between executor polls, so long polls
-can delay ticks. Other boards, exception vectors, secondary CPUs and PCI
-drivers (including virtio-rng) are not supported yet. The firmware uses
+The Arm kernel keeps the firmware mappings. It handles pending timer
+interrupts between executor polls, so long polls can delay ticks. Other
+boards, exception vectors, secondary CPUs and PCI drivers (including
+virtio-rng) are not supported yet. The firmware uses
 a virtio disk for boot and a temporary snapshot for firmware variables.
 
 To boot your own AArch64 UEFI executable, supply `--kernel`. External images

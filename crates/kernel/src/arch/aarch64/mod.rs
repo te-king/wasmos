@@ -7,6 +7,7 @@ use crate::{kernel_main, logln, work};
 
 mod boot;
 mod interrupts;
+mod pci;
 
 pub(crate) use boot::{early_init, start};
 pub use driver_pl011::{Console, EmergencyConsole};

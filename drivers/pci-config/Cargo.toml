@@ -3,7 +3,9 @@ name = "driver-pci-config"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+pci_types = "0.10.1"
+
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 kernel-interrupts = { path = "../../crates/kernel-interrupts" }
-pci_types = "0.10.1"
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
