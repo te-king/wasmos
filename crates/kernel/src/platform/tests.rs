@@ -67,7 +67,7 @@ fn image() -> [u8; 1024] {
         t[36] = 3;
         t[44..52].copy_from_slice(&0x0901_0000u64.to_le_bytes());
     });
-    table(256, 148, b"APIC", |t| {
+    table(256, 172, b"APIC", |t| {
         let cpu = &mut t[44..124];
         cpu[..2].copy_from_slice(&[11, 80]);
         cpu[12] = 1;
@@ -76,6 +76,12 @@ fn image() -> [u8; 1024] {
         dist[..2].copy_from_slice(&[12, 24]);
         dist[8..16].copy_from_slice(&0x0802_0000u64.to_le_bytes());
         dist[20] = 2;
+        let frame = &mut t[148..];
+        frame[..2].copy_from_slice(&[13, 24]);
+        frame[8..16].copy_from_slice(&0x0804_0000u64.to_le_bytes());
+        frame[16] = 1; // Override MSI_TYPER.
+        frame[20] = 16;
+        frame[22] = 96;
     });
     table(448, 96, b"GTDT", |t| t[64] = 26);
     table(576, 60, b"MCFG", |t| {
@@ -90,6 +96,10 @@ fn acpi(bytes: &[u8]) -> Option<Acpi<'_>> {
 }
 
 fn tree() -> Vec<u8> {
+    tree_with_msi(0x123, true)
+}
+
+fn tree_with_msi(parent: u32, coherent: bool) -> Vec<u8> {
     let mut f = FdtWriter::new().unwrap();
     let root = f.begin_node("").unwrap();
     f.property_u32("#address-cells", 2).unwrap();
@@ -112,6 +122,23 @@ fn tree() -> Vec<u8> {
         f.property_array_u64("reg", regs).unwrap();
         if name.starts_with("pci") {
             f.property_array_u32("bus-range", &[0, 255]).unwrap();
+            f.property_array_u32("msi-map", &[0, parent, 0, 65536])
+                .unwrap();
+            if coherent {
+                f.property_null("dma-coherent").unwrap();
+            }
+        }
+        if name.starts_with("intc") {
+            f.property_u32("#address-cells", 2).unwrap();
+            f.property_u32("#size-cells", 2).unwrap();
+            f.property_null("ranges").unwrap();
+            let frame = f.begin_node("v2m@8040000").unwrap();
+            f.property_string("compatible", "arm,gic-v2m-frame")
+                .unwrap();
+            f.property_null("msi-controller").unwrap();
+            f.property_u32("phandle", 0x123).unwrap();
+            f.property_array_u64("reg", &[0x0804_0000, 4096]).unwrap();
+            f.end_node(frame).unwrap();
         }
         f.end_node(n).unwrap();
     }
@@ -133,7 +160,11 @@ fn both_formats_supply_nondefault_devices_and_high_ecam() {
     let bytes = image();
     let tables = acpi(&bytes).unwrap();
     let (board, window) = dtb(&tree()).unwrap();
-    for hw in [Virt::from_acpi(&tables).unwrap(), board] {
+    let acpi_board = Virt::from_acpi(&tables).unwrap();
+    assert_eq!(acpi_board.msi.unwrap().spi_override, Some((96, 16)));
+    assert_eq!(board.msi.unwrap().spi_override, None);
+    for hw in [acpi_board, board] {
+        assert_eq!(hw.msi.unwrap().registers.base().addr().get(), 0x0804_0000);
         assert_eq!(hw.pl011.base().addr().get(), 0x0901_0000);
         assert_eq!(hw.gic_distributor.base().addr().get(), 0x0802_0000);
         assert_eq!(hw.gic_cpu_interface.base().addr().get(), 0x0803_0000);
@@ -161,7 +192,7 @@ fn invalid_madt_entries_and_non_ppi_timers_are_rejected() {
     for (offset, value) in [(45, 0), (45, 1), (45, 255), (56, 0), (144, 3)] {
         let mut bytes = image();
         bytes[256 + offset] = value;
-        fix_sum(&mut bytes[256..404], 9);
+        fix_sum(&mut bytes[256..428], 9);
         assert!(Virt::from_acpi(&acpi(&bytes).unwrap()).is_none());
     }
     for irq in [15, 32] {
@@ -224,4 +255,57 @@ fn broken_optional_mcfg_does_not_discard_working_devices() {
     let tables = acpi(&bytes).unwrap();
     assert!(tables.ecam.is_none());
     assert!(Virt::from_acpi(&tables).is_some());
+}
+
+#[test]
+fn unsupported_msi_routing_preserves_read_only_enumeration() {
+    for blob in [tree_with_msi(42, true), tree_with_msi(0x123, false)] {
+        let (board, window) = dtb(&blob).unwrap();
+        assert!(board.msi.is_none());
+        assert!(window.is_some());
+    }
+    for base in [
+        0x0802_0000u64,
+        0x0803_1000,
+        0x0901_0000,
+        0x0804_0001,
+        0x4000_0000,
+    ] {
+        let mut bytes = image();
+        bytes[412..420].copy_from_slice(&base.to_le_bytes());
+        fix_sum(&mut bytes[256..428], 9);
+        let tables = acpi(&bytes).unwrap();
+        assert!(Virt::from_acpi(&tables).unwrap().msi.is_none());
+        assert!(tables.ecam.is_some());
+    }
+}
+
+#[test]
+fn acpi_io_remapping_disables_direct_dma() {
+    let mut bytes = image();
+    bytes[64 + 4] = 76;
+    bytes[132..140].copy_from_slice(&700u64.to_le_bytes());
+    bytes[700..704].copy_from_slice(b"IORT");
+    fix_sum(&mut bytes[64..140], 9);
+    let tables = acpi(&bytes).unwrap();
+    assert!(tables.ecam.is_some());
+    assert!(Virt::from_acpi(&tables).unwrap().msi.is_none());
+
+    // IORT with a coherent root complex and an interrupt translation
+    // group is normal even without an SMMU.
+    let table = &mut bytes[700..828];
+    table[4] = 128;
+    table[36] = 2;
+    table[40] = 48;
+    table[49] = 24;
+    table[72] = 2;
+    table[73] = 56;
+    table[88] = 1;
+    for (node, coherent, supported) in [(0, 1, true), (4, 1, false), (0, 0, false)] {
+        bytes[748] = node;
+        bytes[788] = coherent;
+        fix_sum(&mut bytes[700..828], 9);
+        let tables = acpi(&bytes).unwrap();
+        assert_eq!(Virt::from_acpi(&tables).unwrap().msi.is_some(), supported);
+    }
 }

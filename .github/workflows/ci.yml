@@ -109,6 +109,10 @@ jobs:
           # QEMU host bridge and transitional or modern VirtIO block device.
           grep -Fx 'pci: 0000:00:00.0 1b36:0008' target/arm-boot.log
           grep -Ex 'pci: 0000:00:01.0 1af4:(1001|1042)' target/arm-boot.log
+          grep -Fx 'pci: 0000:00:02.0 -> virtio-rng' target/arm-boot.log
+          grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' target/arm-boot.log
+          # Completion alone does not prove an interrupt reached the GIC.
+          grep -F 'pci: delivered MSI-X on SPI ' target/arm-boot.log
           grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
           grep -Fx 'timer: tick while executor busy' target/arm-boot.log
           grep -Fx 'Hello, world!' target/arm-boot.log
@@ -116,7 +120,7 @@ jobs:
           awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' target/arm-boot.log
           grep -Fx 'Slept for 5 ticks' target/arm-boot.log
 
-      - name: Enumerate extra PCI devices on Arm with only a Device Tree
+      - name: Bind two entropy devices and EDU on Arm with only a Device Tree
         run: |
           set -o pipefail
           cat > target/qemu-dtb <<'EOF'
@@ -129,11 +133,26 @@ jobs:
           grep -Fx 'platform: devices=DTB' target/arm-dtb.log
           # Both descriptions must identify the same host bridge.
           test "$(grep '^platform: ECAM ' target/arm-boot.log)" = "$(grep '^platform: ECAM ' target/arm-dtb.log)"
-          # Even compiled-in drivers must not claim functions on Arm.
-          grep -Fx 'pci: 0000:00:02.0 1af4:1044' target/arm-dtb.log
-          grep -Fx 'pci: 0000:00:03.0 1234:11e8' target/arm-dtb.log
-          test "$(grep -c '^pci: .* -> ' target/arm-dtb.log)" = 0
+          grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' target/arm-dtb.log
+          grep -Fx 'entropy: 0000:00:03.0 two 16-byte reads passed' target/arm-dtb.log
+          grep -F 'pci: delivered MSI-X on SPI ' target/arm-dtb.log
+          grep -Fx 'pci: 0000:00:04.0 -> edu' target/arm-dtb.log
+          grep -F 'liveness passed' target/arm-dtb.log
           grep -Fx 'Slept for 5 ticks' target/arm-dtb.log
+
+      - name: Keep Arm enumeration read-only behind an SMMU
+        run: |
+          set -o pipefail
+          cat > target/qemu-smmu <<'EOF'
+          #!/bin/sh
+          exec qemu-system-aarch64 "$@" -machine iommu=smmuv3
+          EOF
+          chmod +x target/qemu-smmu
+          cargo run --locked -- --arch aarch64 --qemu target/qemu-smmu | tee target/arm-smmu.log
+          grep -F 'scanning read-only' target/arm-smmu.log
+          grep -F '1af4:1044' target/arm-smmu.log
+          test "$(grep -c '^pci: .* -> ' target/arm-smmu.log)" = 0
+          grep -Fx 'Slept for 5 ticks' target/arm-smmu.log
 
       - name: Boot native AArch64 (release)
         run: cargo run --locked --release -- --arch aarch64

@@ -21,7 +21,7 @@
 use core::fmt;
 
 #[cfg(all(test, target_arch = "x86_64"))]
-#[path = "aarch64/pci.rs"]
+#[path = "aarch64/pci/mapping.rs"]
 mod arm_pci;
 
 #[cfg(target_arch = "x86_64")]

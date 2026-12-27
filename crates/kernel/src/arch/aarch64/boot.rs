@@ -44,9 +44,6 @@ fn enter(top: stack::Top, platform: &Platform) -> ! {
 
 extern "C" fn on_kernel_stack(platform: &Platform) -> ! {
     let board = &platform.hardware;
-    // SAFETY: Trusted virt firmware identifies its ECAM aperture. The
-    // BSP runs alone after firmware exit, before any device is claimed.
-    unsafe { super::pci::enumerate(platform.ecam.as_ref()) };
     // SAFETY: virt's GICv2 distributor and CPU interface are identity
     // mapped as device memory. Only the BSP runs, with IRQs masked and
     // no firmware interrupt handlers or other drivers accessing the GIC.
@@ -58,9 +55,17 @@ extern "C" fn on_kernel_stack(platform: &Platform) -> ! {
     };
     // SAFETY: This is the only user of the BSP's virtual timer.
     let timer = unsafe { El1VirtualTimer::new() };
-    super::bsp_main(Interrupts::start(
-        gic,
-        timer,
-        IntId::ppi(board.virtual_timer_ppi),
-    ))
+    // SAFETY: Trusted QEMU virt firmware identifies the host, BARs and
+    // MSI frame. Discovery only supplies a frame for coherent direct DMA.
+    // This CPU has sole ownership of the host.
+    let (interrupts, pci) = unsafe {
+        Interrupts::start(
+            gic,
+            timer,
+            IntId::ppi(board.virtual_timer_ppi),
+            platform.ecam,
+            board.msi,
+        )
+    };
+    super::bsp_main(interrupts, pci)
 }

@@ -25,6 +25,7 @@ pub use virtqueue::Dma;
 /// - What `map` returns stays mapped to exactly the addresses asked for, and
 ///   is valid for volatile access.
 /// - Every device here can reach the memory `dma` gives.
+/// - After `dma_write_barrier`, device writes cannot overtake DMA buffer stores.
 /// - Writing an interrupt's message only raises that interrupt.
 pub unsafe trait Platform: Sync {
     /// Reads the 32-bit configuration register at `offset`, rounded down to
@@ -45,6 +46,10 @@ pub unsafe trait Platform: Sync {
 
     /// Allocates memory that devices can reach.
     fn dma(&self) -> Dma;
+
+    /// Order prior DMA buffer writes before the next device register write.
+    /// The default requires a platform with ordered stores to device memory.
+    fn dma_write_barrier(&self) {}
 
     /// An interrupt that no device has had before: the message that raises
     /// it, and the signal it raises. `None` if there are none left.

@@ -169,18 +169,14 @@ impl Options {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.bundled_arm() {
-            if self.cpus.is_some_and(|n| n.get() != 1)
+        if self.bundled_arm()
+            && (self.cpus.is_some_and(|n| n.get() != 1)
                 || !matches!(
                     self.machine.as_deref(),
                     None | Some("virt" | "virt,gic-version=2")
-                )
-            {
-                bail!("the bundled AArch64 kernel requires --machine virt and --cpus 1");
-            }
-            if self.edu != 0 {
-                bail!("the bundled AArch64 kernel does not yet support PCI drivers");
-            }
+                ))
+        {
+            bail!("the bundled AArch64 kernel requires --machine virt and --cpus 1");
         }
         Ok(())
     }
@@ -257,11 +253,18 @@ impl Options {
                 drive_path(path)
             ));
         }
-        if !self.no_virtio_rng && !self.bundled_arm() {
-            qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
-        }
-        for _ in 0..self.edu {
-            qemu.args(["-device", "edu"]);
+        // Keep the bundled Arm boot disk in slot one and preserve the
+        // existing device order for external kernels.
+        let add_devices = |qemu: &mut Command| {
+            if !self.no_virtio_rng {
+                qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
+            }
+            for _ in 0..self.edu {
+                qemu.args(["-device", "edu"]);
+            }
+        };
+        if !self.bundled_arm() {
+            add_devices(&mut qemu);
         }
         let disk = format!("format=raw,file=fat:rw:{}", drive_path(&drive.join("disk")));
         match self.arch {
@@ -274,6 +277,9 @@ impl Options {
                 // The virt board has no IDE controller.
                 qemu.arg("-drive").arg(format!("if=none,id=boot,{disk}"));
                 qemu.args(["-device", "virtio-blk-pci,drive=boot"]);
+                if self.bundled_arm() {
+                    add_devices(&mut qemu);
+                }
             }
         }
         qemu

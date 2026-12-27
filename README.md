@@ -46,16 +46,24 @@ continues to use the standard configuration ports.
 
 ## PCI drivers
 
-Both kernels list PCI functions at boot. Arm only reads configuration space.
-A default Arm boot lists the QEMU host bridge and the VirtIO boot disk.
+Both kernels list PCI functions at boot. A default Arm boot shows the QEMU
+host bridge, VirtIO boot disk and entropy device.
 
 ```text
 pci: 0000:00:00.0 1b36:0008
 pci: 0000:00:01.0 1af4:1001
+pci: 0000:00:02.0 1af4:1044
+pci: 0000:00:02.0 -> virtio-rng
+entropy: 0000:00:02.0 two 16-byte reads passed
 ```
 
-On x86_64 each function binds to
-the first compiled-in driver that supports it. A driver can handle multiple
+On Arm, driver binding requires a writable ECAM window, coherent direct
+DMA and a GICv2m frame for MSI-X interrupts. The kernel falls back to
+read-only enumeration if any of these are unavailable. For example, it
+leaves devices behind an Arm SMMU unclaimed.
+
+Both architectures bind each function to the first compiled-in driver
+that supports it. A driver can handle multiple
 devices. Unmatched functions are listed and left alone. Missing devices
 do not fail the boot.
 
@@ -76,6 +84,7 @@ QEMU supplies an entropy device by default and adds one EDU test card for
 each `--edu` flag.
 
 ```sh
+cargo run -- --arch aarch64 --edu     # one EDU card and the entropy device
 cargo run -- --edu --edu              # two EDU cards and the entropy device
 cargo run -- --no-virtio-rng --edu    # same kernel, only the EDU card
 cargo run --no-default-features -- --edu  # enumerate without binding
@@ -109,10 +118,10 @@ UEFI boot services it uses the PL011 serial port and the Arm virtual timer.
 The Embassy executor runs the same Wasm shell as on x86_64. You should see
 `Hello, world!`, the timer ticks and `Slept for 5 ticks` before shutdown.
 
-The Arm kernel keeps the firmware mappings. It handles pending timer
-interrupts between executor polls, so long polls can delay ticks. Other
-boards, exception vectors, secondary CPUs and PCI drivers (including
-virtio-rng) are not supported yet. The firmware uses
+The Arm kernel keeps the firmware mappings. It handles pending timer and
+PCI interrupts between executor polls, so long polls can delay both.
+Other boards, kernel exception vectors and secondary CPUs are not yet
+supported. The firmware uses
 a virtio disk for boot and a temporary snapshot for firmware variables.
 
 To boot your own AArch64 UEFI executable, supply `--kernel`. External images

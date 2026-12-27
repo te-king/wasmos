@@ -19,6 +19,7 @@ pub(super) struct Acpi<'a> {
     pub madt: Option<&'a [u8]>,
     pub gtdt: Option<&'a [u8]>,
     pub ecam: Option<Ecam>,
+    pub unsupported_dma: bool,
 }
 
 fn checksum(bytes: &[u8]) -> bool {
@@ -65,7 +66,12 @@ impl<'a> Acpi<'a> {
         let table = |base, root: bool| {
             let header = read(base, size_of::<SdtHeader>())?;
             // Avoid mapping and checksumming unrelated tables such as AML.
-            if !root && !matches!(header.get(..4)?, b"SPCR" | b"APIC" | b"GTDT" | b"MCFG") {
+            if !root
+                && !matches!(
+                    header.get(..4)?,
+                    b"SPCR" | b"APIC" | b"GTDT" | b"MCFG" | b"IORT"
+                )
+            {
                 return None;
             }
             let length = word(header, offset_of!(SdtHeader, length))? as usize;
@@ -89,6 +95,11 @@ impl<'a> Acpi<'a> {
             } else {
                 word(entry, 0)? as usize
             };
+            // Even an invalid IORT rules out assuming direct DMA.
+            if read(base, 4) == Some(b"IORT") {
+                tables.unsupported_dma |= table(base, false).and_then(direct_dma).is_none();
+                continue;
+            }
             let Some(data) = table(base, false) else {
                 continue;
             };
@@ -124,4 +135,29 @@ fn ecam(data: &[u8]) -> Option<Ecam> {
         entry[offset_of!(McfgEntry, bus_number_start)],
         entry[offset_of!(McfgEntry, bus_number_end)],
     )
+}
+
+// The acpi crate has no IORT layouts. QEMU virt can advertise an ITS
+// group (type 0) even with direct DMA. Accept only that and a single
+// coherent PCI root complex (type 2) in segment zero. In particular,
+// an SMMU (types 3 and 4) requires a separate DMA translation driver.
+fn direct_dma(table: &[u8]) -> Option<()> {
+    let count = word(table, 36)?;
+    let offset = word(table, 40)? as usize;
+    if offset < 48 {
+        return None;
+    }
+    let mut nodes = table.get(offset..)?;
+    let mut root = false;
+    for _ in 0..count {
+        let length = u16::from_le_bytes(*nodes.get(1..)?.first_chunk()?) as usize;
+        let (node, rest) = nodes.split_at_checked(length)?;
+        match node.first()? {
+            0 if length >= 20 => {}
+            2 if !root && word(node, 16)? & 1 != 0 && word(node, 28)? == 0 => root = true,
+            _ => return None,
+        }
+        nodes = rest;
+    }
+    (root && nodes.is_empty()).then_some(())
 }

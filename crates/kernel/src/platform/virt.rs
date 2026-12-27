@@ -21,7 +21,15 @@ impl Mmio {
     }
 }
 
+/// GICv2m MSI frame. MADT may override the SPI range in MSI_TYPER.
+#[derive(Clone, Copy)]
+pub(crate) struct MsiFrame {
+    pub registers: Mmio,
+    pub spi_override: Option<(u16, u16)>,
+}
+
 pub(crate) struct Virt {
+    pub msi: Option<MsiFrame>,
     pub pl011: Mmio,
     pub gic_distributor: Mmio,
     pub gic_cpu_interface: Mmio,
@@ -31,6 +39,7 @@ pub(crate) struct Virt {
 
 impl Virt {
     pub(super) const DEFAULT: Self = Self {
+        msi: None,
         pl011: Mmio::new(0x0900_0000).unwrap(),
         gic_distributor: Mmio::new(0x0800_0000).unwrap(),
         gic_cpu_interface: Mmio::new(0x0801_0000).unwrap(),
@@ -53,6 +62,7 @@ impl Virt {
             return None;
         }
         Some(Self {
+            msi: None,
             pl011: Mmio::new(uart)?,
             gic_distributor: Mmio::new(distributor)?,
             gic_cpu_interface: Mmio::new(cpu)?,
@@ -60,10 +70,30 @@ impl Virt {
         })
     }
 
+    // Optional interrupt routing must never alias an early boot device.
+    pub(super) fn msi_frame(
+        &self,
+        base: usize,
+        spi_override: Option<(u16, u16)>,
+    ) -> Option<MsiFrame> {
+        let cpu = self.gic_cpu_interface.0.get();
+        if !(0x0800_0000..0x1000_0000).contains(&base)
+            || base == self.pl011.0.get()
+            || base == self.gic_distributor.0.get()
+            || (cpu..cpu + 8192).contains(&base)
+        {
+            return None;
+        }
+        Some(MsiFrame {
+            registers: Mmio::new(base)?,
+            spi_override,
+        })
+    }
+
     pub(super) fn from_acpi(tables: &super::acpi::Acpi<'_>) -> Option<Self> {
         use super::acpi::{address, word};
         use ::acpi::sdt::{
-            madt::{GiccEntry, GicdEntry, Madt},
+            madt::{GicMsiFrameEntry, GiccEntry, GicdEntry, Madt},
             spcr::SpcrInterfaceType,
         };
         use core::mem::{offset_of, size_of};
@@ -75,6 +105,7 @@ impl Virt {
         let ppi = word(tables.gtdt?, 64)?.checked_sub(16)?;
         let mut entries = tables.madt?.get(size_of::<Madt>()..)?;
         let (mut cpu, mut distributor) = (None, None);
+        let mut frame = None;
         while !entries.is_empty() {
             let len = usize::from(*entries.get(1)?);
             if len < 2 {
@@ -95,10 +126,23 @@ impl Virt {
                         offset_of!(GicdEntry, physical_base_address),
                     )?);
                 }
+                13 if entry.len() >= size_of::<GicMsiFrameEntry>() => {
+                    let base = address(entry, offset_of!(GicMsiFrameEntry, physical_base_address))?;
+                    let flags = word(entry, offset_of!(GicMsiFrameEntry, flags))?;
+                    let range = word(entry, offset_of!(GicMsiFrameEntry, spi_count))?;
+                    frame = Some((
+                        base,
+                        (flags & 1 != 0).then_some(((range >> 16) as u16, range as u16)),
+                    ));
+                }
                 _ => {}
             }
         }
-        Self::new(uart, distributor?, cpu?, ppi)
+        let mut board = Self::new(uart, distributor?, cpu?, ppi)?;
+        if !tables.unsupported_dma {
+            board.msi = frame.and_then(|(base, range)| board.msi_frame(base, range));
+        }
+        Some(board)
     }
 }
 
