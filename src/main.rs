@@ -1,131 +1,239 @@
-use std::env::{self, VarError};
 use std::fs;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use clap::{Parser, ValueEnum, builder::NonEmptyStringValueParser};
 use driver_qemu_exit::{ExitCode, PORT};
 use ovmf_prebuilt::{Arch, FileType, Prebuilt, Source};
 use tempfile::TempDir;
 use wait_timeout::ChildExt;
 
-// What QEMU exits with once the kernel reports through the debug-exit device.
-const QEMU_EXIT_SUCCESS: i32 = ExitCode::Success.status();
-const QEMU_EXIT_FAILED: i32 = ExitCode::Failed.status();
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Architecture {
+    /// PC with ISA debug-exit. Uses the bundled wasmos kernel by default.
+    #[value(name = "x86_64")]
+    X86_64,
+    /// ARM virt board. Requires an external AArch64 UEFI image.
+    Aarch64,
+}
 
-// How long QEMU may run before it is killed. Override (in seconds) with
-// `WASMOS_TIMEOUT`; a value of 0 disables the timeout.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+impl Architecture {
+    fn qemu(self) -> &'static str {
+        match self {
+            Self::X86_64 => "qemu-system-x86_64",
+            Self::Aarch64 => "qemu-system-aarch64",
+        }
+    }
 
-// Processors given to QEMU, so the kernel has application processors to find.
-const CPUS: &str = "4";
+    fn boot_file(self) -> &'static str {
+        match self {
+            Self::X86_64 => "BOOTX64.EFI",
+            Self::Aarch64 => "BOOTAA64.EFI",
+        }
+    }
+
+    fn firmware(self) -> Arch {
+        match self {
+            Self::X86_64 => Arch::X64,
+            Self::Aarch64 => Arch::Aarch64,
+        }
+    }
+
+    fn outcome(self, code: Option<i32>) -> Result<()> {
+        // Only x86 has ISA debug-exit. With -no-reboot a triple fault can
+        // also exit with zero, so require the kernel's explicit success code.
+        match (self, code) {
+            (Self::X86_64, Some(code)) if code == ExitCode::Success.status() => Ok(()),
+            (Self::X86_64, Some(code)) if code == ExitCode::Failed.status() => {
+                bail!("kernel reported failure")
+            }
+            (Self::X86_64, Some(0)) => bail!("the machine reset or shut down without debug-exit"),
+            (Self::Aarch64, Some(0)) => Ok(()),
+            (_, Some(code)) => bail!("QEMU exited unexpectedly with status {code}"),
+            (_, None) => bail!("QEMU was terminated by a signal"),
+        }
+    }
+}
+
+/// Boot wasmos or a supplied UEFI image in QEMU.
+#[derive(Debug, Parser)]
+#[command(version)]
+struct Options {
+    /// Guest architecture.
+    #[arg(long, value_enum, default_value = "x86_64")]
+    arch: Architecture,
+
+    /// UEFI executable to boot. x86_64 images must signal success via ISA debug-exit.
+    #[arg(long, value_name = "EFI", required_if_eq("arch", "aarch64"))]
+    kernel: Option<PathBuf>,
+
+    /// Number of virtual CPUs.
+    #[arg(long, default_value = "4")]
+    cpus: NonZeroU16,
+
+    /// Guest RAM in MiB (defaults to 128 on x86_64 and 512 on aarch64).
+    #[arg(long, value_name = "MIB")]
+    memory: Option<NonZeroU32>,
+
+    /// QEMU CPU model (defaults to QEMU's choice on x86_64 and cortex-a72 on aarch64).
+    #[arg(long, value_name = "MODEL", value_parser = NonEmptyStringValueParser::new())]
+    cpu: Option<String>,
+
+    /// QEMU machine type (defaults to pc on x86_64 and virt on aarch64).
+    #[arg(long, value_name = "TYPE", value_parser = NonEmptyStringValueParser::new())]
+    machine: Option<String>,
+
+    /// Omit the entropy device. The bundled kernel then needs --no-default-features.
+    #[arg(long)]
+    no_virtio_rng: bool,
+
+    /// Kill QEMU after this many seconds. Zero disables the timeout.
+    #[arg(
+        long,
+        env = "WASMOS_TIMEOUT",
+        default_value_t = 60,
+        value_name = "SECONDS"
+    )]
+    timeout: u64,
+
+    /// Override the architecture's QEMU executable.
+    #[arg(long, value_name = "PATH")]
+    qemu: Option<PathBuf>,
+
+    /// Local UEFI firmware code image. Supply both images to skip the download.
+    #[arg(
+        long,
+        env = "WASMOS_OVMF_CODE",
+        requires = "ovmf_vars",
+        value_name = "PATH"
+    )]
+    ovmf_code: Option<PathBuf>,
+
+    /// Local UEFI firmware variable store.
+    #[arg(
+        long,
+        env = "WASMOS_OVMF_VARS",
+        requires = "ovmf_code",
+        value_name = "PATH"
+    )]
+    ovmf_vars: Option<PathBuf>,
+}
 
 fn main() -> Result<()> {
-    let timeout = timeout(env::var("WASMOS_TIMEOUT"))?;
-    let (code, vars) = firmware()?;
-    let drive = boot_drive(Path::new(env!("KERNEL_PATH")))?;
+    let options = Options::parse();
+    if options.no_virtio_rng && options.kernel.is_none() && cfg!(feature = "virtio-rng") {
+        bail!(
+            "the bundled kernel requires virtio-rng. Use cargo run --no-default-features -- --no-virtio-rng"
+        );
+    }
 
-    let mut qemu = Command::new("qemu-system-x86_64")
-        .args(qemu_args(&code, &vars, drive.path()))
-        .spawn()?;
+    let drive = options.boot_drive()?;
+    let (code, vars) = options.firmware()?;
+    let mut command = options.qemu_command(&code, &vars, drive.path());
+    let mut qemu = command.spawn().with_context(|| {
+        format!(
+            "failed to launch {}",
+            Path::new(command.get_program()).display()
+        )
+    })?;
+    let timeout = (options.timeout != 0).then(|| Duration::from_secs(options.timeout));
     let status = wait_with_timeout(&mut qemu, timeout)?;
-
     drive.close()?;
-    outcome(status.code())
+    options.arch.outcome(status.code())
 }
 
-/// A temporary directory laid out as a UEFI boot drive, with `kernel` as
-/// its default boot loader.
-fn boot_drive(kernel: &Path) -> Result<TempDir> {
-    let dir = tempfile::Builder::new().prefix("kernel").tempdir()?;
-    let efi_boot = dir.path().join("EFI").join("BOOT");
-    fs::create_dir_all(&efi_boot)?;
-    fs::copy(kernel, efi_boot.join("BOOTX64.EFI"))?;
-    Ok(dir)
-}
-
-/// QEMU's arguments for booting the drive in directory `drive`, with the
-/// OVMF images `code` and `vars`.
-///
-/// With `-no-reboot`, a reset stops QEMU rather than rebooting into the
-/// kernel again: on a triple fault (on any processor) the kernel can't report
-/// anything, and would otherwise boot in a loop until the timeout.
-fn qemu_args(code: &Path, vars: &Path, drive: &Path) -> Vec<String> {
-    format!(
-        "-nodefaults -display none -serial stdio -smp {CPUS} -no-reboot \
-         -device isa-debug-exit,iobase={:#x},iosize=0x04 \
-         -device virtio-rng-pci,disable-legacy=on",
-        PORT
-    )
-    .split_whitespace()
-    .map(String::from)
-    // Paths go in whole, since they may hold spaces. The drive is writable
-    // only because QEMU's IDE disks can't be read-only; the kernel never
-    // writes to it.
-    .chain([
-        "-drive".into(),
-        pflash(code),
-        "-drive".into(),
-        pflash(vars),
-        "-drive".into(),
-        format!("format=raw,file=fat:rw:{}", drive.display()),
-    ])
-    .collect()
-}
-
-/// What QEMU's exit status says about the kernel.
-fn outcome(code: Option<i32>) -> Result<()> {
-    match code {
-        Some(QEMU_EXIT_SUCCESS) => Ok(()),
-        Some(QEMU_EXIT_FAILED) => bail!("kernel reported failure"),
-        Some(0) => bail!("the machine reset or shut down, e.g. on a triple fault"),
-        Some(code) => bail!("QEMU exited unexpectedly with status {code}"),
-        None => bail!("QEMU was terminated by a signal"),
+impl Options {
+    /// Copy the selected image to the removable-media boot path for this guest.
+    fn boot_drive(&self) -> Result<TempDir> {
+        // clap requires an explicit kernel for AArch64.
+        let kernel = self
+            .kernel
+            .as_deref()
+            .unwrap_or(Path::new(env!("KERNEL_PATH")));
+        let dir = tempfile::Builder::new().prefix("kernel").tempdir()?;
+        let efi_boot = dir.path().join("EFI").join("BOOT");
+        fs::create_dir_all(&efi_boot)?;
+        fs::copy(kernel, efi_boot.join(self.arch.boot_file()))
+            .with_context(|| format!("failed to copy UEFI image {}", kernel.display()))?;
+        Ok(dir)
     }
-}
 
-/// The OVMF code and variable store images: the files `WASMOS_OVMF_CODE` and
-/// `WASMOS_OVMF_VARS` name (a distribution's OVMF, say), or else the pinned
-/// prebuilt, downloaded and verified into `target/ovmf` on first run.
-fn firmware() -> Result<(PathBuf, PathBuf)> {
-    match (
-        env::var_os("WASMOS_OVMF_CODE"),
-        env::var_os("WASMOS_OVMF_VARS"),
-    ) {
-        (Some(code), Some(vars)) => Ok((code.into(), vars.into())),
-        (None, None) => {
-            let ovmf = Prebuilt::fetch(
-                Source::LATEST,
-                concat!(env!("CARGO_MANIFEST_DIR"), "/target/ovmf"),
-            )
-            .context("failed to fetch OVMF firmware (or set WASMOS_OVMF_CODE and _VARS)")?;
-            Ok((
-                ovmf.get_file(Arch::X64, FileType::Code),
-                ovmf.get_file(Arch::X64, FileType::Vars),
-            ))
+    fn firmware(&self) -> Result<(PathBuf, PathBuf)> {
+        if let (Some(code), Some(vars)) = (&self.ovmf_code, &self.ovmf_vars) {
+            return Ok((code.clone(), vars.clone()));
         }
-        _ => bail!("set both WASMOS_OVMF_CODE and WASMOS_OVMF_VARS, or neither"),
+        let ovmf = Prebuilt::fetch(
+            Source::LATEST,
+            concat!(env!("CARGO_MANIFEST_DIR"), "/target/ovmf"),
+        )
+        .context("failed to fetch UEFI firmware (or supply --ovmf-code and --ovmf-vars)")?;
+        let arch = self.arch.firmware();
+        Ok((
+            ovmf.get_file(arch, FileType::Code),
+            ovmf.get_file(arch, FileType::Vars),
+        ))
     }
-}
 
-/// A read-only flash drive for one of the OVMF firmware images.
-fn pflash(path: &Path) -> String {
-    format!("if=pflash,format=raw,readonly=on,file={}", path.display())
-}
-
-/// The timeout that `var`, the value of `WASMOS_TIMEOUT`, sets.
-fn timeout(var: Result<String, VarError>) -> Result<Option<Duration>> {
-    match var {
-        Ok(secs) => {
-            let secs: u64 = secs
-                .parse()
-                .with_context(|| format!("invalid WASMOS_TIMEOUT {secs:?}"))?;
-            Ok((secs != 0).then(|| Duration::from_secs(secs)))
+    fn qemu_command(&self, code: &Path, vars: &Path, drive: &Path) -> Command {
+        let mut qemu = Command::new(self.qemu.as_deref().unwrap_or(Path::new(self.arch.qemu())));
+        qemu.args([
+            "-nodefaults",
+            "-display",
+            "none",
+            "-serial",
+            "stdio",
+            "-no-reboot",
+        ]);
+        qemu.arg("-smp").arg(self.cpus.to_string());
+        let (machine, cpu, memory) = match self.arch {
+            Architecture::X86_64 => ("pc", None, 128),
+            Architecture::Aarch64 => ("virt", Some("cortex-a72"), 512),
+        };
+        qemu.arg("-machine")
+            .arg(self.machine.as_deref().unwrap_or(machine));
+        if let Some(cpu) = self.cpu.as_deref().or(cpu) {
+            qemu.arg("-cpu").arg(cpu);
         }
-        Err(VarError::NotPresent) => Ok(Some(DEFAULT_TIMEOUT)),
-        Err(err) => Err(err).context("invalid WASMOS_TIMEOUT"),
+        qemu.arg("-m")
+            .arg(self.memory.map_or(memory, NonZeroU32::get).to_string());
+        // AAVMF needs writable variables during boot. A snapshot lets it
+        // update them without modifying the firmware template on disk.
+        let vars_mode = match self.arch {
+            Architecture::X86_64 => "readonly=on",
+            Architecture::Aarch64 => "snapshot=on",
+        };
+        for (path, mode) in [(code, "readonly=on"), (vars, vars_mode)] {
+            qemu.arg("-drive").arg(format!(
+                "if=pflash,format=raw,{mode},file={}",
+                drive_path(path)
+            ));
+        }
+        if !self.no_virtio_rng {
+            qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
+        }
+        let disk = format!("format=raw,file=fat:rw:{}", drive_path(drive));
+        match self.arch {
+            Architecture::X86_64 => {
+                qemu.arg("-device")
+                    .arg(format!("isa-debug-exit,iobase={PORT:#x},iosize=0x04"));
+                qemu.arg("-drive").arg(disk);
+            }
+            Architecture::Aarch64 => {
+                // The virt board has no IDE controller.
+                qemu.arg("-drive").arg(format!("if=none,id=boot,{disk}"));
+                qemu.args(["-device", "virtio-blk-pci,drive=boot"]);
+            }
+        }
+        qemu
     }
+}
+
+// QEMU treats commas as option separators even within a single argument.
+fn drive_path(path: &Path) -> String {
+    path.display().to_string().replace(',', ",,")
 }
 
 /// Waits for `child` to exit, killing it if it is still running after `timeout`.
@@ -143,3 +251,6 @@ fn wait_with_timeout(child: &mut Child, timeout: Option<Duration>) -> Result<Exi
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
