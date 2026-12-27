@@ -7,7 +7,9 @@ use aarch64_cpu::{
 use alloc::vec::Vec;
 use uefi::{Status, runtime::ResetType};
 
-use super::{CpuId, critical};
+use super::CpuId;
+#[cfg(debug_assertions)]
+use super::critical;
 use crate::{kernel_main, logln, work};
 
 mod boot;
@@ -74,8 +76,8 @@ fn bsp_main(
                 .serve(async |timer| {
                     #[cfg(debug_assertions)]
                     check_busy_timer();
-                    let first_ap = smp::start(&targets, timer).await;
-                    kernel_main(timer, pci, first_ap).await
+                    let ready = smp::start(&targets, timer).await;
+                    kernel_main(timer, pci, ready).await
                 })
                 .await;
             finish(result)
@@ -99,11 +101,11 @@ fn check_busy_timer() {
     panic!("virtual timer stalled while executor busy");
 }
 
-fn finish(result: Result<(), crate::Error>) -> ! {
+fn finish(result: Result<crate::run::Completed, crate::Error>) -> ! {
     disable_interrupts();
     match result {
-        Ok(()) => {
-            logln!("wasmos: kernel completed");
+        Ok(completed) => {
+            completed.report();
             uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
         }
         Err(err) => panic!("kernel: {err}"),
@@ -113,6 +115,9 @@ fn finish(result: Result<(), crate::Error>) -> ! {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    crate::log::log_panic(format_args!("Kernel panic: {info}\n"));
+    crate::log::log_panic(format_args!(
+        "Kernel panic: {info}\n{}\n",
+        wasmos_abi::boot::FAILED
+    ));
     uefi::runtime::reset(ResetType::SHUTDOWN, Status::ABORTED, None)
 }

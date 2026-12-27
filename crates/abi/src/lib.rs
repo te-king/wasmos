@@ -5,6 +5,8 @@
 //! so `wlib` checks its literals against these constants with [`same`].
 #![no_std]
 
+pub mod boot;
+
 /// The wasm import module the host functions live in.
 pub const MODULE: &str = "host";
 

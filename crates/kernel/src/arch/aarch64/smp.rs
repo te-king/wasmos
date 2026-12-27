@@ -8,7 +8,7 @@ use aarch64_cpu::{
         CPACR_EL1, CurrentEL, MAIR_EL1, Read, SCTLR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1, VBAR_EL1,
     },
 };
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     arch::{asm, naked_asm},
     mem::offset_of,
@@ -35,9 +35,10 @@ struct Handoff {
 
 /// Bring up one CPU at a time. Each handoff and stack stays reserved
 /// even after a timeout, since PSCI may still transfer control to it.
-pub(super) async fn start(targets: &[u64], timer: &Timer) -> Option<CpuId> {
+pub(super) async fn start(targets: &[u64], timer: &Timer) -> Vec<CpuId> {
+    let mut ready = alloc::vec![CpuId::BSP];
     if targets.is_empty() {
-        return None;
+        return ready;
     }
     assert_eq!(CurrentEL.read(CurrentEL::EL), 1, "PSCI HVC requires EL1");
     for (index, &target) in targets.iter().enumerate() {
@@ -77,6 +78,7 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) -> Option<CpuId> {
             work::wait_for_worker(cpu, timer).await,
             "cpu {cpu}: mailbox worker timed out (MPIDR {target:#x})"
         );
+        ready.push(cpu);
         #[cfg(debug_assertions)]
         {
             // Exercise every mailbox, including CPUs without a guest.
@@ -91,10 +93,9 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) -> Option<CpuId> {
             logln!("smp: mailbox and timer passed on cpu {cpu}");
         }
     }
-    let first = CpuId::nth(1);
     #[cfg(debug_assertions)]
-    super::critical::check_contention(first).await;
-    Some(first)
+    super::critical::check_contention(ready[1]).await;
+    ready
 }
 
 /// # Safety

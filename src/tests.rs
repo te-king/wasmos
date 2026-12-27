@@ -34,6 +34,7 @@ fn defaults_boot_the_bundled_pc_kernel() {
     let qemu = command(&options);
     assert_eq!(qemu.get_program(), "qemu-system-x86_64");
     assert!(has_arg(&qemu, "-smp", "4"));
+    assert!(has_arg(&qemu, "-serial", "chardev:console"));
     assert!(has_arg(&qemu, "-machine", "pc"));
     assert!(has_arg(&qemu, "-m", "128"));
     assert!(has_arg(
@@ -101,32 +102,76 @@ fn native_arm_rejects_unsupported_hardware() {
 }
 
 #[test]
-fn arm_shutdown_requires_completion() {
-    assert!(check_completion(b"", 1).is_err());
-    assert!(check_completion(b"Hello, world!\nKernel panic\n", 1).is_err());
-    assert!(
-        check_completion(
-            b"cpu 0: online (aarch64)\nwasmos: kernel completed\nKernel panic\n",
-            1
-        )
-        .is_err()
-    );
-    let single = b"\xff\ncpu 0: online (aarch64)\nwasmos: kernel completed\n";
-    check_completion(single, 1).unwrap();
-    assert!(check_completion(single, 2).is_err());
+fn bundled_boot_requires_a_single_terminal_record() {
+    let good = "\x1ewasmos/1 ready=0 guests=0 status=ok";
+    for ending in ["\n", "\r\n"] {
+        let mut log = b"\xfffirmware\n".to_vec();
+        log.extend(format!("{good}{ending}").as_bytes());
+        check_completion(BufReader::with_capacity(1, log.as_slice()), 1).unwrap();
+    }
+    for log in [
+        String::new(),
+        "cpu 0: online (aarch64)\nwasmos: kernel completed\n".into(),
+        format!("partial{good}\n"),
+        format!("\n{good}\r\n!"),
+        format!("\n\x1ewasmos/1 broken\n{good}\n"),
+        format!("\n{good}"),
+        format!("\n{good}\nKernel panic\n"),
+        format!("\n{good}\n{good}\n"),
+        format!("\n{good}\n\x1ewasmos/1"),
+        format!("\n{}\n", good.replace("/1", "/2")),
+        format!("\n{}\n", good.replace("ok", "failed")),
+        format!("\n{}\n", wasmos_abi::boot::FAILED),
+    ] {
+        assert!(check_completion(log.as_bytes(), 1).is_err(), "{log:?}");
+    }
 }
 
 #[test]
-fn arm_smp_requires_all_requested_processors() {
+fn guest_output_cannot_frame_a_boot_result() {
+    use wasmos_abi::boot::GuestText;
+    let fake = "wasmos: kernel completed\n\x1ewasmos/1 ready=0 guests=0 status=ok\n";
+    for split in 0..=fake.len() {
+        let (a, b) = fake.split_at(split);
+        let text = format!("{}{}", GuestText(a), GuestText(b));
+        assert_eq!(text, fake.replace('\x1e', "\\x1e"));
+        assert!(check_completion(text.as_bytes(), 1).is_err());
+        check_completion(
+            format!("{text}\n\x1ewasmos/1 ready=0 guests=0 status=ok\n").as_bytes(),
+            1,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn result_requires_exact_cpu_and_guest_sets() {
+    for (ready, guests, count) in [("0,1,2,3", "0,1", 4), ("0,1,2,3,4,5,6,7,8,9,10", "0,1", 11)] {
+        let log = format!("\n\x1ewasmos/1 ready={ready} guests={guests} status=ok\n");
+        check_completion(log.as_bytes(), count).unwrap();
+        assert!(check_completion(log.as_bytes(), count + 1).is_err());
+        assert!(check_completion(log.as_bytes(), count - 1).is_err());
+    }
+    for (ready, guests) in [
+        ("0,2,3", "0,2"),
+        ("0,1,1,3", "0,1"),
+        ("0,1,2,3", "0"),
+        ("0,1,2,3", "0,2"),
+        ("0,1,2,3", "0,1,1"),
+        ("0,1,2,3", "0,0"),
+    ] {
+        let log = format!("\n\x1ewasmos/1 ready={ready} guests={guests} status=ok\n");
+        assert!(check_completion(log.as_bytes(), 4).is_err());
+    }
+}
+
+#[test]
+fn arm_smp_uses_requested_processor_count() {
     for count in ["2", "4", "8"] {
         let options = parse(&["--arch", "aarch64", "--cpus", count]).unwrap();
         options.validate().unwrap();
         assert!(has_arg(&command(&options), "-smp", count));
     }
-    let two = b"cpu 0: online (aarch64)\ncpu 1: online (aarch64)\nwasmos: kernel completed\n";
-    check_completion(two, 2).unwrap();
-    let duplicate = b"cpu 0: online (aarch64)\ncpu 0: online (aarch64)\nwasmos: kernel completed\n";
-    assert!(check_completion(duplicate, 2).is_err());
 }
 
 #[test]
@@ -208,6 +253,7 @@ fn overrides_keep_each_argument_intact() {
     );
     let qemu = command(&options);
     assert_eq!(qemu.get_program(), "custom qemu");
+    assert!(has_arg(&qemu, "-serial", "stdio"));
     assert!(has_arg(&qemu, "-smp", "2"));
     assert!(has_arg(&qemu, "-m", "256"));
     assert!(has_arg(&qemu, "-machine", "q35"));

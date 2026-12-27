@@ -193,8 +193,8 @@ fn discover(_: &BootServices) -> Result<Processors, PrepareError> {
 
 impl Startup {
     /// Starts the application processors, one at a time, each running
-    /// `main` with its first boot stage. Returns the first available AP
-    /// once every targeted CPU has polled its mailbox worker.
+    /// `main` with its first boot stage. Only record an AP once it has
+    /// polled its mailbox worker. Disabled slots can leave gaps.
     ///
     /// Needs the timer, since the delays between IPIs are timed in ticks.
     pub async fn start(
@@ -202,11 +202,11 @@ impl Startup {
         local: Local,
         timer: &Timer,
         main: fn(Heap<Ap>) -> !,
-    ) -> Result<Option<CpuId>, Timeout> {
+    ) -> Result<Vec<CpuId>, Timeout> {
+        let mut ready = alloc::vec![CpuId::BSP];
         let Some((trampoline, targets)) = self.launch else {
-            return Ok(None);
+            return Ok(ready);
         };
-        let first = targets.first().map(|target| target.id);
         let mut trampoline = trampoline.arm(main);
         for target in targets {
             trampoline = start_one(local, timer, trampoline, target).await?;
@@ -218,12 +218,13 @@ impl Startup {
                     apic_id: target.apic_id,
                 });
             }
+            ready.push(target.id);
         }
         #[cfg(debug_assertions)]
-        if let Some(ap) = first {
+        if let Some(&ap) = ready.get(1) {
             super::critical::check_contention(ap).await;
         }
-        Ok(first)
+        Ok(ready)
     }
 }
 

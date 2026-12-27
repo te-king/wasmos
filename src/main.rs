@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -148,36 +149,61 @@ fn main() -> Result<()> {
     let timeout = (options.timeout != 0).then(|| Duration::from_secs(options.timeout));
     let status = wait_with_timeout(&mut qemu, timeout)?;
     options.arch.outcome(status.code())?;
-    if options.bundled_arm() {
+    if options.kernel.is_none() {
         check_completion(
-            &fs::read(drive.path().join("serial.log"))?,
-            options.cpus.map_or(1, NonZeroU16::get),
+            BufReader::new(fs::File::open(drive.path().join("serial.log"))?),
+            options.cpu_count(),
         )?;
     }
     drive.close()?;
     Ok(())
 }
 
-// PSCI shutdown and reset with -no-reboot can both return zero.
-fn check_completion(serial: &[u8], cpus: u16) -> Result<()> {
-    if !serial.ends_with(b"wasmos: kernel completed\n") {
-        bail!("AArch64 kernel did not report completion");
-    }
-    // Firmware may omit PSCI or describe an unusable topology. The kernel
-    // can still boot on the BSP, but that would miss a requested SMP run.
-    for cpu in 0..cpus {
-        let online = format!("cpu {cpu}: online (aarch64)");
-        if !serial
-            .split(|&b| b == b'\n')
-            .any(|line| line == online.as_bytes())
-        {
-            bail!("AArch64 CPU {cpu} did not come online");
+// Require one complete, final record. Compare against the canonical encoding
+// instead of accepting partial fields, repeated IDs or unknown versions.
+fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
+    use wasmos_abi::boot::{SEPARATOR, Success};
+
+    // Firmware can emit arbitrary bytes. Stream the log without retaining
+    // guest output or assuming it is UTF-8 or newline-terminated.
+    let mut bytes = serial.bytes();
+    let mut boundary = false;
+    loop {
+        match bytes.next().transpose()? {
+            Some(b) if b == SEPARATOR as u8 && boundary => break,
+            Some(b) if b == SEPARATOR as u8 => bail!("misplaced kernel result separator"),
+            Some(b) => boundary = b == b'\n',
+            None => bail!("bundled kernel did not report a boot result"),
         }
+    }
+    let ready: Vec<_> = (0..cpus).collect();
+    let expected = Success {
+        ready: &ready,
+        remote: (cpus > 1).then_some(1),
+    }
+    .to_string();
+    // The separator is already consumed. Read at most the expected size
+    // plus CRLF and one extra byte to detect any trailing output.
+    let mut record = vec![SEPARATOR as u8];
+    for byte in bytes.take(expected.len() + 2) {
+        record.push(byte?);
+    }
+    let Some(line) = record.strip_suffix(b"\n") else {
+        bail!("truncated or oversized kernel boot result");
+    };
+    // The x86 TTY emits CRLF, while the Arm UART writes LF.
+    if line.strip_suffix(b"\r").unwrap_or(line) != expected.as_bytes() {
+        bail!("invalid kernel boot result for {cpus} requested CPU(s)");
     }
     Ok(())
 }
 
 impl Options {
+    fn cpu_count(&self) -> u16 {
+        self.cpus
+            .map_or(if self.bundled_arm() { 1 } else { 4 }, NonZeroU16::get)
+    }
+
     fn bundled_arm(&self) -> bool {
         matches!(self.arch, Architecture::Aarch64) && self.kernel.is_none()
     }
@@ -225,7 +251,7 @@ impl Options {
     fn qemu_command(&self, code: &Path, vars: &Path, drive: &Path) -> Command {
         let mut qemu = Command::new(self.qemu.as_deref().unwrap_or(Path::new(self.arch.qemu())));
         qemu.args(["-nodefaults", "-display", "none", "-no-reboot"]);
-        if self.bundled_arm() {
+        if self.kernel.is_none() {
             // Keep the completion log outside the FAT directory exposed to the guest.
             qemu.arg("-chardev").arg(format!(
                 "stdio,id=console,logfile={}",
@@ -235,20 +261,18 @@ impl Options {
         } else {
             qemu.args(["-serial", "stdio"]);
         }
-        let (machine, cpu, memory, cpus) = match self.arch {
-            Architecture::X86_64 => (self.machine.as_deref().unwrap_or("pc"), None, 128, 4),
+        let (machine, cpu, memory) = match self.arch {
+            Architecture::X86_64 => (self.machine.as_deref().unwrap_or("pc"), None, 128),
             Architecture::Aarch64 if self.bundled_arm() => {
-                ("virt,gic-version=2", Some("cortex-a72"), 512, 1)
+                ("virt,gic-version=2", Some("cortex-a72"), 512)
             }
             Architecture::Aarch64 => (
                 self.machine.as_deref().unwrap_or("virt"),
                 Some("cortex-a72"),
                 512,
-                4,
             ),
         };
-        qemu.arg("-smp")
-            .arg(self.cpus.map_or(cpus, NonZeroU16::get).to_string());
+        qemu.arg("-smp").arg(self.cpu_count().to_string());
         qemu.arg("-machine").arg(machine);
         if let Some(cpu) = self.cpu.as_deref().or(cpu) {
             qemu.arg("-cpu").arg(cpu);

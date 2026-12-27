@@ -11,7 +11,7 @@ struct Services<'a>(&'a Timer);
 
 impl kernel_wasm::Host for Services<'_> {
     fn print(&self, text: &str) {
-        log!("{text}");
+        log!("{}", wasmos_abi::boot::GuestText(text));
     }
 
     async fn sleep(&self, ticks: u64) {

@@ -11,6 +11,7 @@ virtio-rng = ["dep:driver-virtio-rng", "dep:embedded-io-async"]
 edu = ["dep:driver-edu"]
 
 [dependencies]
+wasmos-abi = { path = "../abi" }
 critical-section = { version = "1.2", features = ["restore-state-u8"] }
 uefi = "0.41.0"
 acpi = { version = "6.1.1", default-features = false }

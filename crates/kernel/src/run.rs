@@ -7,6 +7,24 @@ use kernel_runtime::{JoinHandle, Mailbox};
 
 use crate::{CpuId, Error, drivers};
 
+/// Created only after both guest joins and the smoke checks succeed.
+/// The architecture emits the record after the clock and devices stop.
+pub(super) struct Completed {
+    pub ready: alloc::vec::Vec<CpuId>,
+    pub remote: Option<CpuId>,
+}
+
+impl Completed {
+    pub fn report(&self) {
+        let result = wasmos_abi::boot::Success {
+            ready: &self.ready,
+            remote: self.remote,
+        };
+        // The last guest print need not have ended with a newline.
+        crate::logln!("\n{result}");
+    }
+}
+
 type GuestResult = Result<(), kernel_wasm::Error>;
 
 /// Keep cancellation independent of the FIFO. Dropping the sender also
@@ -37,15 +55,16 @@ impl Remote {
         Ok(Self { cpu, cancel, done })
     }
 
-    async fn join(slot: &mut Option<Self>) -> Result<(), Error> {
-        let Some(job) = slot else { return Ok(()) };
+    async fn join(slot: &mut Option<Self>) -> Result<Option<CpuId>, Error> {
+        let Some(job) = slot else { return Ok(None) };
         let cpu = job.cpu;
         let result = (&mut job.done).await;
         // A later failure must never poll a completed receiver again.
         *slot = None;
         result
             .map_err(|_| Error::Cancelled { cpu })?
-            .map_err(|error| Error::Guest { cpu, error })
+            .map_err(|error| Error::Guest { cpu, error })?;
+        Ok(Some(cpu))
     }
 }
 
@@ -57,11 +76,11 @@ pub(super) async fn supervise(
     spawn: impl FnOnce() -> Result<Option<Remote>, Error>,
     check: impl Future<Output = Result<(), drivers::Error>>,
     timeout: impl Future<Output = ()>,
-) -> Result<(), Error> {
+) -> Result<Option<CpuId>, Error> {
     let mut remote = None;
     let work = async {
         remote = spawn()?;
-        try_join3(
+        let (_, joined, _) = try_join3(
             async {
                 local.await.map_err(|error| Error::Guest {
                     cpu: CpuId::BSP,
@@ -72,12 +91,12 @@ pub(super) async fn supervise(
             async { check.await.map_err(Error::Service) },
         )
         .await?;
-        Ok(())
+        Ok(joined)
     };
     let cause = match select(failure(), work).await {
         Either::First(err) => Error::Service(err),
         Either::Second(Err(err)) => err,
-        Either::Second(Ok(())) => return Ok(()),
+        Either::Second(Ok(joined)) => return Ok(joined),
     };
 
     if let Some(mut job) = remote {
