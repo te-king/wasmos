@@ -19,7 +19,7 @@
 
 use alloc::boxed::Box;
 
-use driver_uart16550::{self as uart, COM1};
+use driver_uart16550 as uart;
 use kernel_devices::pci::PciRoot;
 use x86_64::instructions::interrupts;
 
@@ -31,7 +31,7 @@ use super::{
     pci::Pci,
     smp, stack,
 };
-use crate::{boot::BootServices, logln};
+use crate::{boot::BootServices, logln, platform::Hardware};
 
 /// Boot services have been exited. The serial log and the full heap are up.
 pub struct Heap<R>(R);
@@ -75,17 +75,17 @@ pub struct Clock {
 /// new stack may construct the bootstrap processor's heap token.
 pub(crate) fn start(firmware: BootServices) -> ! {
     let startup = smp::prepare(&firmware);
-    firmware.exit(move |top| stack::run_on(top, move || super::bsp_main(Heap(Bsp(())), startup)))
+    firmware.exit(move |top, _| stack::run_on(top, move || super::bsp_main(Heap(Bsp(())), startup)))
 }
 
 /// # Safety
 /// Call once after firmware exit, with interrupts masked and exclusive
 /// access to the legacy PICs and COM1.
-pub(crate) unsafe fn early_init() -> (Console, EmergencyConsole) {
+pub(crate) unsafe fn early_init(board: &Hardware) -> (Console, EmergencyConsole) {
     // SAFETY: The firmware no longer drives the PICs or COM1.
     unsafe { int::disable_legacy_pic() };
     // SAFETY: The caller hands us exclusive access to the serial port.
-    unsafe { uart::open(COM1) }.unwrap()
+    unsafe { uart::open(board.uart16550) }.unwrap()
 }
 
 impl Heap<Ap> {

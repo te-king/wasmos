@@ -10,8 +10,9 @@ use uefi::{
 };
 
 use crate::{
-    arch, log,
+    arch, log, logln,
     memory::{self, stack},
+    platform,
 };
 
 /// Borrow this token for firmware discovery. Close protocols before returning.
@@ -27,7 +28,11 @@ impl BootServices {
     /// Leave firmware once. The architecture must switch to the supplied
     /// stack before running kernel work. OVMF's 128 KiB stack is too small
     /// for a guest, and the allocator may own the pages just below it.
-    pub(crate) fn exit(self, enter: impl FnOnce(stack::Top) -> ! + 'static) -> ! {
+    pub(crate) fn exit(
+        self,
+        enter: impl FnOnce(stack::Top, &'static platform::Hardware) -> ! + 'static,
+    ) -> ! {
+        let platform = platform::discover(&self);
         // SAFETY: Architecture preparation closes its protocols and retains
         // no boot-services allocations that require firmware cleanup. The
         // continuation cannot borrow this token or return to the firmware.
@@ -37,8 +42,9 @@ impl BootServices {
 
         // SAFETY: Only the bootstrap processor runs. Firmware has released
         // the hardware and interrupts are masked until the kernel takes over.
-        let (console, emergency) = unsafe { arch::early_init() };
+        let (console, emergency) = unsafe { arch::early_init(platform.hardware) };
         log::install(console, emergency);
+        logln!("platform: UEFI {}", platform.tables);
 
         for (base, size) in map.entries().filter_map(free_region) {
             // SAFETY: Both targets retain the firmware's identity mappings.
@@ -46,7 +52,7 @@ impl BootServices {
             // has claimed them since exit. The map itself is runtime data.
             unsafe { memory::claim(base, size) };
         }
-        enter(stack::leak::<{ stack::KERNEL_SIZE }>())
+        enter(stack::leak::<{ stack::KERNEL_SIZE }>(), platform.hardware)
     }
 }
 

@@ -20,6 +20,14 @@ cargo run --release -- --machine q35 --cpu max --cpus 2 --memory 256
 cargo run --no-default-features -- --cpus 1 --no-virtio-rng
 ```
 
+## Platform discovery
+
+At startup the kernel reports which hardware descriptions UEFI advertises.
+For example, `platform: UEFI acpi=2+ dtb=false` means the firmware supplied
+an ACPI 2 or later entry and no Device Tree. The kernel still uses the
+[PC and virt board layouts](crates/kernel/src/platform/) for early hardware
+setup. It does not yet parse the contents of either table.
+
 ## PCI drivers
 
 The x86_64 kernel discovers PCI functions at boot. Each function binds to

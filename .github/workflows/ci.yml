@@ -49,7 +49,7 @@ jobs:
           # critical-section implementation in separate Cargo invocations.
           cargo test --locked -p wasmos
           cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm
-          # Exercise the kernel's memory map, stacks and x86 page walk on the host.
+          # Exercise firmware discovery, board layouts, stacks and paging on the host.
           cargo test --locked -p kernel --bin kernel
 
       - name: Build
@@ -61,6 +61,7 @@ jobs:
         run: |
           set -o pipefail
           cargo run --locked -- --edu --edu | tee target/pci-boot.log
+          grep -F 'platform: UEFI acpi=2+' target/pci-boot.log
           # MP Services discovery must survive the move to the kernel stack.
           test "$(grep -c '^cpu [0-9]*: online' target/pci-boot.log)" = 4
           test "$(grep -c '^Hello, world!' target/pci-boot.log)" = 2
@@ -102,12 +103,25 @@ jobs:
         run: |
           set -o pipefail
           cargo run --locked -- --arch aarch64 | tee target/arm-boot.log
+          grep -F 'platform: UEFI acpi=2+' target/arm-boot.log
           grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
           grep -Fx 'timer: tick while executor busy' target/arm-boot.log
           grep -Fx 'Hello, world!' target/arm-boot.log
           # The timer must rearm after the busy check and keep waking the guest.
           awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' target/arm-boot.log
           grep -Fx 'Slept for 5 ticks' target/arm-boot.log
+
+      - name: Boot the same Arm kernel with only a Device Tree
+        run: |
+          set -o pipefail
+          cat > target/qemu-dtb <<'EOF'
+          #!/bin/sh
+          exec qemu-system-aarch64 "$@" -machine acpi=off
+          EOF
+          chmod +x target/qemu-dtb
+          cargo run --locked -- --arch aarch64 --qemu target/qemu-dtb | tee target/arm-dtb.log
+          grep -Fx 'platform: UEFI acpi=none dtb=true' target/arm-dtb.log
+          grep -Fx 'Slept for 5 ticks' target/arm-dtb.log
 
       - name: Boot native AArch64 (release)
         run: cargo run --locked --release -- --arch aarch64

@@ -39,7 +39,7 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -
 
 ### Testing
 
-The kernel binary runs host tests for UEFI memory selection, stack allocation and the x86 page walk. The harness uses the host allocator and panic handler. Boot in QEMU to test the kernel allocator, firmware exit and CPU startup. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
+The kernel binary runs host tests for firmware discovery, board layouts, UEFI memory selection, stack allocation and the x86 page walk. The harness uses the host allocator and panic handler. Boot in QEMU to test the kernel allocator, firmware exit and CPU startup. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
 
 ```sh
 cargo test -p kernel --bin kernel
@@ -73,11 +73,12 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 
 ### Shared UEFI handoff (`crates/kernel/src/boot.rs`)
 - The entry point passes the only `BootServices` token to `arch::start`. Borrow it for discovery and close all protocols before passing it to `exit`. The token stays on the bootstrap processor.
+- `platform::discover` borrows the token inside `BootServices::exit`. It records non-null ACPI and Device Tree entries without dereferencing or saving pointers. ACPI 2+ takes precedence over 1. The target selects a static board description for COM1 on PC or PL011, GICv2 and the timer PPI on virt. Only the architecture opens devices.
 - `BootServices::exit` consumes the token, takes the final memory map, masks interrupts and calls `arch::early_init` to take over the console. It installs logging before adding usable conventional pages to the heap. Both targets retain the firmware's identity mappings.
 - The architecture receives a fresh stack through a non-returning continuation. Switch stacks immediately. A guest needs about 340 KiB, while OVMF supplies a 128 KiB stack and the allocator can own the memory below it.
 
 ### AArch64 boot (`arch/aarch64/`)
-- `boot.rs` owns the QEMU virt addresses and stack switch. On the kernel stack it hands the unique GICv2 and EL1 virtual timer handles to `Interrupts::start` in `interrupts.rs`. The resulting `Interrupts` stays with the executor on the BSP. `mod.rs` runs the kernel and handles shutdown.
+- `boot.rs` passes the static virt description in x0 across the stack switch. On the kernel stack it hands the unique GICv2 and EL1 virtual timer handles to `Interrupts::start` in `interrupts.rs`. The resulting `Interrupts` stays with the executor on the BSP. `mod.rs` runs the kernel and handles shutdown.
 - Only QEMU virt with one CPU and GICv2 is supported. After ExitBootServices the kernel keeps the firmware's identity mappings, takes over the PL011 and moves to its own stack. It passes no PCI root to the shared kernel. The PL011 requires exclusive access, so a panic inside a locked log write skips the fallback diagnostic.
 - The BSP keeps IRQs masked. WFI wakes on a pending interrupt even with DAIF.I set. Between executor polls the kernel acknowledges GICv2 interrupts and rearms the virtual timer (PPI 11) before publishing ticks to Embassy. Long polls delay ticks. A debug boot keeps the executor runnable with `yield_now` until a timer tick arrives. Skipping GIC service while work is ready would stall this check. Adding secondary CPUs requires replacing the single-core critical section from `aarch64-cpu` and providing wake routing.
 
