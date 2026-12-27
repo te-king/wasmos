@@ -25,7 +25,10 @@ impl WakeTarget {
 // Only the BSP runs. The executor checks its pending bit before sleeping.
 pub fn wake(_: WakeTarget) {}
 
-fn bsp_main(mut interrupts: interrupts::Interrupts) -> ! {
+fn bsp_main(
+    mut interrupts: interrupts::Interrupts,
+    pci: Option<kernel_devices::pci::PciRoot>,
+) -> ! {
     logln!("cpu 0: online (aarch64)");
     work::init(1);
     let clock = kernel_time::Clock::take().expect("only the BSP starts the clock");
@@ -37,7 +40,7 @@ fn bsp_main(mut interrupts: interrupts::Interrupts) -> ! {
                 .serve(async |timer| {
                     #[cfg(debug_assertions)]
                     check_busy_timer().await;
-                    kernel_main(timer, None).await
+                    kernel_main(timer, pci).await
                 })
                 .await;
             finish(result)

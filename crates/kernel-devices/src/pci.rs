@@ -387,6 +387,10 @@ impl Function {
         self.platform.dma()
     }
 
+    pub(crate) fn dma_write_barrier(&self) {
+        self.platform.dma_write_barrier();
+    }
+
     /// Lets the function access memory, which it also needs to raise
     /// interrupts.
     ///

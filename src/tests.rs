@@ -77,7 +77,7 @@ fn native_arm_boots_the_matching_kernel_on_virt() {
         "-chardev",
         "stdio,id=console,logfile=boot dir/serial.log"
     ));
-    assert!(!has_arg(
+    assert!(has_arg(
         &qemu,
         "-device",
         "virtio-rng-pci,disable-legacy=on"
@@ -250,10 +250,13 @@ fn choose_pci_devices_independently_of_kernel_features() {
         "virtio-rng-pci,disable-legacy=on"
     ));
     assert!(!has_arg(&command(&parse(&[]).unwrap()), "-device", "edu"));
-    assert!(
-        parse(&["--arch", "aarch64", "--edu"])
-            .unwrap()
-            .validate()
-            .is_err()
-    );
+    let arm = parse(&["--arch", "aarch64", "--edu", "--no-virtio-rng"]).unwrap();
+    arm.validate().unwrap();
+    let qemu = command(&arm);
+    assert!(has_arg(&qemu, "-device", "edu"));
+    assert!(!has_arg(
+        &qemu,
+        "-device",
+        "virtio-rng-pci,disable-legacy=on"
+    ));
 }

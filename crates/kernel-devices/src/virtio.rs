@@ -305,6 +305,7 @@ unsafe impl Device for Stopped {
         write_address(field!(common, queue_descriptors), rings.descriptors);
         write_address(field!(common, queue_available), rings.available);
         write_address(field!(common, queue_used), rings.used);
+        self.device.function.dma_write_barrier();
         field!(common, queue_enable).write(1);
         // SAFETY: The device only has the addresses of the rings, which the
         // caller keeps, with the buffers in them, until `stop`.
@@ -313,7 +314,8 @@ unsafe impl Device for Stopped {
     }
 
     fn notify(&mut self) {
-        // The index of the queue.
+        // Publish the available ring before ringing the doorbell.
+        self.device.function.dma_write_barrier();
         self.notify.write(0);
     }
 

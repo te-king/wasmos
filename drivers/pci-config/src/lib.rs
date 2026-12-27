@@ -11,7 +11,7 @@ use pci_types::PciAddress;
 
 /// A segment-zero ECAM description. The MCFG base corresponds to bus zero,
 /// even when the first bus exposed by this bridge is nonzero.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ecam {
     base: usize,
     first: u8,
@@ -53,6 +53,18 @@ impl Ecam {
                 + (usize::from(address.function()) << 12)
                 + usize::from(offset & !3),
         )
+    }
+
+    /// Write the containing dword. Out-of-range probes are ignored.
+    ///
+    /// # Safety
+    /// The caller owns the identity-mapped, writable ECAM window and
+    /// guarantees the write preserves device ownership, DMA and BAR safety.
+    pub unsafe fn write(&self, address: PciAddress, offset: u8, value: u32) {
+        if let Some(register) = self.register(address, offset) {
+            // SAFETY: register bounds the aligned dword to the caller's mapping.
+            unsafe { (register as *mut u32).write_volatile(value.to_le()) };
+        }
     }
 
     /// Read the containing dword of conventional configuration space.
@@ -110,18 +122,28 @@ fn invalid_windows_are_rejected_before_access() {
 }
 
 #[test]
-fn reader_loads_the_selected_dword_and_ignores_out_of_range_probes() {
+fn ecam_reads_and_writes_only_the_selected_dword() {
     extern crate alloc;
     // Align a single fake bus inside an ordinary allocation.
     let mut memory = alloc::vec![0u32; 2 * Ecam::BUS_SIZE / size_of::<u32>()];
-    let start = memory.as_mut_ptr().expose_provenance();
+    let start = memory.as_ptr().addr();
     let base = start.next_multiple_of(Ecam::BUS_SIZE);
     memory[(base - start + 0x8000) / 4] = 0x1044_1af4u32.to_le();
+    memory.as_mut_ptr().expose_provenance();
     let window = Ecam::new(base, 0, 0).unwrap();
-    // SAFETY: The allocation is initialized and kept live and unmodified
+    // SAFETY: The allocation is initialized and kept live and exclusive
     // until the last read. Its aligned subrange emulates the whole bus.
     let read = unsafe { window.reader() };
     assert_eq!(read(PciAddress::new(0, 0, 1, 0), 3), 0x1044_1af4);
     assert_eq!(read(PciAddress::new(0, 1, 1, 0), 0), u32::MAX);
     assert_eq!(read(PciAddress::new(1, 0, 1, 0), 0), u32::MAX);
+    let address = PciAddress::new(0, 0, 1, 0);
+    // SAFETY: The fake bus has no side effects and we own the allocation.
+    unsafe {
+        window.write(address, 7, 0x1234_5678);
+        window.write(PciAddress::new(1, 0, 1, 0), 4, 0);
+        window.write(PciAddress::new(0, 1, 1, 0), 4, 0);
+    }
+    assert_eq!(read(address, 4), 0x1234_5678);
+    assert_eq!(read(address, 0), 0x1044_1af4);
 }

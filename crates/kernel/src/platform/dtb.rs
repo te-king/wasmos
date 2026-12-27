@@ -41,6 +41,7 @@ pub(super) fn parse<'a>(
         return None;
     }
     let (mut uart, mut gic, mut ppi, mut window) = (None, None, None, None);
+    let (mut frame, mut parent) = (None, None);
     for child in root.as_node().children().ok()?.iter() {
         let node = child.ok()?;
         if let Some(status) = node.raw_property("status").ok()?
@@ -55,6 +56,7 @@ pub(super) fn parse<'a>(
             match name {
                 "arm,pl011" if uart.is_none() => uart = Some(bank(node, 0, 4096)?),
                 "arm,cortex-a15-gic" | "arm,gic-400" => {
+                    frame = msi_frame(node);
                     gic = Some((bank(node, 0, 4096)?, bank(node, 1, 8192)?));
                 }
                 "arm,armv8-timer" => {
@@ -70,13 +72,22 @@ pub(super) fn parse<'a>(
                     }
                     ppi = Some(cell(irq, 4)?);
                 }
-                "pci-host-ecam-generic" => window = ecam(node),
+                "pci-host-ecam-generic" => {
+                    window = ecam(node);
+                    parent = msi_parent(node);
+                }
                 _ => {}
             }
         }
     }
     let (dist, cpu) = gic?;
-    Some((Virt::new(uart?, dist, cpu, ppi?)?, window))
+    let mut board = Virt::new(uart?, dist, cpu, ppi?)?;
+    if let Some((phandle, base)) = frame
+        && Some(phandle) == parent
+    {
+        board.msi = board.msi_frame(base, None);
+    }
+    Some((board, window))
 }
 
 fn bank(node: Node<'_>, index: usize, minimum: u64) -> Option<usize> {
@@ -96,4 +107,59 @@ fn ecam(node: Node<'_>) -> Option<Ecam> {
         return None;
     }
     Ecam::new(bank(node, 0, (u64::from(last) + 1) << 20)?, 0, last)
+}
+
+// The virt GIC has one MSI frame with an identity-translated reg.
+fn msi_frame(gic: Node<'_>) -> Option<(u32, usize)> {
+    if !gic.raw_property("ranges").ok()??.value.is_empty()
+        || cell(gic.raw_property("#address-cells").ok()??.value, 0)? != 2
+        || cell(gic.raw_property("#size-cells").ok()??.value, 0)? != 2
+    {
+        return None;
+    }
+    for child in gic.children().ok()?.iter() {
+        let node = child.ok()?;
+        if node
+            .property::<Compatible>()
+            .ok()?
+            .is_some_and(|c| c.compatible_with("arm,gic-v2m-frame"))
+            && node.raw_property("msi-controller").ok()?.is_some()
+            && node.raw_property("arm,msi-base-spi").ok()?.is_none()
+            && node.raw_property("arm,msi-num-spis").ok()?.is_none()
+            && node
+                .raw_property("status")
+                .ok()?
+                .is_none_or(|v| matches!(v.value, b"okay\0" | b"ok\0"))
+        {
+            let handle = cell(node.raw_property("phandle").ok()??.value, 0)?;
+            if handle != 0 && handle != u32::MAX {
+                return Some((handle, bank(node, 0, 4096)?));
+            }
+        }
+    }
+    None
+}
+
+// Only enable drivers for virt's coherent, untranslated PCI host with
+// one MSI parent covering all requester IDs.
+fn msi_parent(node: Node<'_>) -> Option<u32> {
+    node.raw_property("dma-coherent").ok()??;
+    for name in ["iommu-map", "iommus", "dma-ranges", "msi-map-mask"] {
+        if node.raw_property(name).ok()?.is_some() {
+            return None;
+        }
+    }
+    if let Some(map) = node.raw_property("msi-map").ok()? {
+        let data = map.value;
+        if data.len() != 16
+            || cell(data, 0)? != 0
+            || cell(data, 8)? != 0
+            || cell(data, 12)? != 65536
+        {
+            return None;
+        }
+        cell(data, 4)
+    } else {
+        cell(node.raw_property("msi-parent").ok()??.value, 0)
+    }
 }
