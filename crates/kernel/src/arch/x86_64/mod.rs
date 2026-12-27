@@ -82,15 +82,15 @@ fn run(
     context: TaskContext,
     root: impl Future<Output = Infallible> + 'static,
 ) -> ! {
-    let mut executor = work::start(local.id(), WakeTarget::current(local), async move {
-        match root.await {}
-    });
-    loop {
-        executor.poll();
-        // SAFETY: This processor is in task context and holds no critical
-        // section across the wait. Check readiness with interrupts masked.
-        unsafe { kernel_interrupts::wait_for_interrupt(&context, || executor.is_pending()) };
-    }
+    work::run(
+        WakeTarget::current(local),
+        |executor| {
+            // SAFETY: This processor is in task context and holds no critical
+            // section across the wait. Check readiness with interrupts masked.
+            unsafe { kernel_interrupts::wait_for_interrupt(&context, || executor.is_pending()) };
+        },
+        root,
+    )
 }
 
 /// Ends the kernel with its result. This is the only place that decides

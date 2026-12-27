@@ -12,8 +12,8 @@
 //!   a panic while it's held.
 //! - `CpuId`: a processor's logical index, the bootstrap processor being
 //!   `CpuId::BSP`, and `CpuId::index`, its position.
-//! - `WakeTarget`, `wake`: the processor an executor runs on, and making it
-//!   notice a wake-up even if it's halted.
+//! - `WakeTarget::cpu` identifies the executor's logical CPU. `wake`
+//!   makes that processor notice a wake-up even if it's halted.
 //! - `disable_interrupts` masks interrupts on this processor.
 //!
 //! Platforms with PCI pass a `PciRoot` to `kernel_main`.

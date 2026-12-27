@@ -1,113 +1,71 @@
-//! Single-processor QEMU virt with GICv2. Keep the identity mappings and
-//! device memory attributes installed by ArmVirtPkg.
+//! Single-processor QEMU virt with GICv2.
 
-use core::{arch::asm, ptr::NonNull};
-
-use aarch64_cpu::{
-    asm::{barrier, wfi},
-    generic_timer::{El1VirtualTimer, GenericTimer},
-};
-use arm_gic::{IntId, InterruptGroup::Group0, gicv2::GicV2};
-pub use driver_pl011::{Console, EmergencyConsole};
-pub use kernel_interrupts::disable_interrupts;
 use uefi::{Status, runtime::ResetType};
 
 use super::CpuId;
-use crate::{boot::BootServices, kernel_main, logln, memory::stack, work};
+use crate::{kernel_main, logln, work};
+
+mod boot;
+mod interrupts;
+
+pub(crate) use boot::{early_init, start};
+pub use driver_pl011::{Console, EmergencyConsole};
+pub use kernel_interrupts::disable_interrupts;
 
 #[derive(Clone, Copy)]
 pub struct WakeTarget;
 
-// Only the BSP runs. The executor checks its pending bit before sleeping.
-pub fn wake(_: WakeTarget) {}
-
-pub(crate) fn start(firmware: BootServices) -> ! {
-    firmware.exit(enter)
-}
-
-/// # Safety
-/// Call once after firmware exit with exclusive access to the first PL011.
-pub(crate) unsafe fn early_init() -> (Console, EmergencyConsole) {
-    let uart = NonNull::new(0x0900_0000 as *mut u8).unwrap();
-    // SAFETY: QEMU virt's firmware initialized and identity mapped this
-    // PL011. The caller guarantees exclusive access.
-    unsafe { driver_pl011::open(uart) }
-}
-
-fn enter(top: stack::Top) -> ! {
-    // SAFETY: The new, permanent stack is 16-byte aligned for AAPCS64.
-    // No arguments or references to the old stack cross this branch.
-    unsafe {
-        asm!(
-            "mov sp, {top}",
-            "br {entry}",
-            top = in(reg) top.into_ptr(),
-            entry = in(reg) run as extern "C" fn() -> !,
-            options(noreturn),
-        )
+impl WakeTarget {
+    pub(crate) fn cpu(self) -> CpuId {
+        CpuId::BSP
     }
 }
 
-// The architected virtual timer is PPI 11 (INTID 27) on QEMU virt.
-const TIMER: IntId = IntId::ppi(11);
+// Only the BSP runs. The executor checks its pending bit before sleeping.
+pub fn wake(_: WakeTarget) {}
 
-extern "C" fn run() -> ! {
+fn bsp_main(mut interrupts: interrupts::Interrupts) -> ! {
     logln!("cpu 0: online (aarch64)");
-    // SAFETY: virt's GICv2 distributor and CPU interface are identity
-    // mapped as device memory. Only the BSP runs, with IRQs masked and
-    // no firmware interrupt handlers or other drivers accessing the GIC.
-    let mut gic = unsafe { GicV2::new(0x0800_0000 as *mut _, 0x0801_0000 as *mut _) };
-    gic.enable_all_interrupts(false);
-    gic.setup();
-    gic.set_interrupt_priority(TIMER, 0x80);
-    gic.enable_interrupt(TIMER, true).unwrap();
-
-    // SAFETY: This is the only user of the BSP's virtual timer.
-    let mut timer = unsafe { El1VirtualTimer::new() };
-    let period = timer.frequency_hz().div_ceil(kernel_time::TICK_HZ as u32);
-    timer.countdown_set(period);
-    timer.enable(true);
-
     work::init(1);
-    let clock = kernel_time::Clock::take().unwrap();
-    let mut executor = work::start(CpuId::BSP, WakeTarget, async move {
-        match clock
-            .serve(async |timer| kernel_main(timer, None).await)
-            .await
-        {
-            Ok(()) => {
-                logln!("wasmos: kernel completed");
-                uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
-            }
-            Err(err) => panic!("kernel: {err}"),
-        }
-    });
+    let clock = kernel_time::Clock::take().expect("only the BSP starts the clock");
+    work::run(
+        WakeTarget,
+        |executor| interrupts.after_poll(executor.is_pending()),
+        async move {
+            let result = clock
+                .serve(async |timer| {
+                    #[cfg(debug_assertions)]
+                    check_busy_timer().await;
+                    kernel_main(timer, None).await
+                })
+                .await;
+            finish(result)
+        },
+    )
+}
 
-    loop {
-        executor.poll();
-        // IRQs stay masked so we never enter the firmware's vectors. A
-        // pending IRQ still wakes WFI. Check the GIC even when a task
-        // yielded and the executor has more work ready.
-        if !executor.is_pending() {
-            barrier::dsb(barrier::SY);
-            wfi();
+/// Keep work ready across polls. If the GIC is only checked while idle,
+/// a task that continually yields could starve every sleeping task.
+#[cfg(debug_assertions)]
+async fn check_busy_timer() {
+    let start = kernel_time::now();
+    for _ in 0..1_000_000 {
+        embassy_futures::yield_now().await;
+        if kernel_time::now() != start {
+            logln!("timer: tick while executor busy");
+            return;
         }
-        if let Some(id) = gic.get_and_acknowledge_interrupt(Group0) {
-            // SAFETY: We are handling a real, acknowledged GIC interrupt
-            // with IRQs masked. The closure ends it exactly once.
-            unsafe {
-                kernel_interrupts::handle(
-                    || gic.end_interrupt(id, Group0),
-                    |ctx| {
-                        if id == TIMER {
-                            timer.countdown_set(period);
-                            barrier::isb(barrier::SY);
-                            kernel_time::tick(ctx);
-                        }
-                    },
-                )
-            }
+    }
+    panic!("virtual timer stalled while executor busy");
+}
+
+fn finish(result: Result<(), crate::Error>) -> ! {
+    match result {
+        Ok(()) => {
+            logln!("wasmos: kernel completed");
+            uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
         }
+        Err(err) => panic!("kernel: {err}"),
     }
 }
 
