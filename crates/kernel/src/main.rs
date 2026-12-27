@@ -14,29 +14,11 @@ mod log;
 mod memory;
 mod platform;
 mod run;
+mod smoke;
 mod work;
 
 use arch::CpuId;
 use kernel_time::Timer;
-
-const WSHELL: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_WSHELL"));
-
-/// Each shell gets the kernel log and the shared tick clock.
-struct Services<'a>(&'a Timer);
-
-impl kernel_wasm::Host for Services<'_> {
-    fn print(&self, text: &str) {
-        log!("{text}");
-    }
-
-    async fn sleep(&self, ticks: u64) {
-        self.0.sleep(ticks).await;
-    }
-}
-
-async fn shell(timer: &Timer) -> Result<(), kernel_wasm::Error> {
-    kernel_wasm::run(WSHELL, &Services(timer)).await
-}
 
 /// Why the kernel proper failed.
 #[derive(Debug, Error)]
@@ -63,29 +45,22 @@ pub async fn kernel_main(
     pci: Option<PciRoot>,
     first_ap: Option<CpuId>,
 ) -> Result<(), Error> {
+    // Start the shutdown budget only when the cancellation path polls it.
+    const SHUTDOWN_TICKS: u64 = 100;
     let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
     run::supervise(
         async || devices.next_failure().await,
-        shell(timer),
+        smoke::shell(timer),
         || {
             first_ap
                 .map(|cpu| {
                     let mailbox = work::mailbox(cpu).ok_or(Error::Cancelled { cpu })?;
-                    run::Remote::spawn(cpu, mailbox, shell(timer))
+                    run::Remote::spawn(cpu, mailbox, smoke::shell(timer))
                 })
                 .transpose()
         },
-        tick_task(timer),
-        async { timer.sleep(100).await },
+        smoke::tick_task(timer),
+        async { timer.sleep(SHUTDOWN_TICKS).await },
     )
     .await
-}
-
-async fn tick_task(timer: &Timer) {
-    let mut seen = [0; 3];
-    for tick in &mut seen {
-        timer.next_tick().await;
-        *tick = kernel_time::now();
-    }
-    logln!("timer: ticks {seen:?}");
 }
