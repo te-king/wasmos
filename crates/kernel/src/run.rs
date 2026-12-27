@@ -55,7 +55,7 @@ pub(super) async fn supervise(
     mut failure: impl AsyncFnMut() -> drivers::Error,
     local: impl Future<Output = GuestResult>,
     spawn: impl FnOnce() -> Result<Option<Remote>, Error>,
-    check: impl Future<Output = ()>,
+    check: impl Future<Output = Result<(), drivers::Error>>,
     timeout: impl Future<Output = ()>,
 ) -> Result<(), Error> {
     let mut remote = None;
@@ -69,10 +69,7 @@ pub(super) async fn supervise(
                 })
             },
             Remote::join(&mut remote),
-            async {
-                check.await;
-                Ok(())
-            },
+            async { check.await.map_err(Error::Service) },
         )
         .await?;
         Ok(())

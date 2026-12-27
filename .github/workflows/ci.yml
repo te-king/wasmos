@@ -70,6 +70,8 @@ jobs:
           test "$(grep -c '^Hello, world!' target/pci-boot.log)" = 2
           test "$(grep -c '^entropy:' target/pci-boot.log)" = 1
           grep -Eq '^entropy: [[:xdigit:]:.]+ two 16-byte reads passed[[:space:]]*$' target/pci-boot.log
+          test "$(grep -c '^rng:' target/pci-boot.log)" = 1
+          awk '/^timer: ticks / {ticks=1} /^rng: .* post-start read passed/ {ok=ticks} END {exit !ok}' target/pci-boot.log
           test "$(grep -c '^edu: .*liveness passed' target/pci-boot.log)" = 2
           test "$(awk '/^edu: / {print $2}' target/pci-boot.log | sort -u | wc -l)" = 2
           # All three checks must finish before the first guest starts.
@@ -87,7 +89,7 @@ jobs:
           set -o pipefail
           cargo run --locked -- --no-virtio-rng --edu | tee target/edu-boot.log
           grep -F 'liveness passed' target/edu-boot.log
-          test "$(grep -c '^entropy:' target/edu-boot.log)" = 0
+          test "$(grep -Ec '^(entropy|rng):' target/edu-boot.log)" = 0
 
       # wasmi uses a different dispatch loop when optimised, so boot that
       # build too.
@@ -150,6 +152,9 @@ jobs:
           test "$(grep '^platform: ECAM ' target/arm-boot.log)" = "$(grep '^platform: ECAM ' target/arm-dtb.log)"
           grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' target/arm-dtb.log
           grep -Fx 'entropy: 0000:00:03.0 two 16-byte reads passed' target/arm-dtb.log
+          # Only the lowest-address RNG is used after both boot checks.
+          test "$(grep -c '^rng:' target/arm-dtb.log)" = 1
+          grep -Fx 'rng: 0000:00:02.0 post-start read passed' target/arm-dtb.log
           grep -F 'pci: delivered MSI-X on SPI ' target/arm-dtb.log
           grep -Fx 'pci: 0000:00:04.0 -> edu' target/arm-dtb.log
           grep -F 'liveness passed' target/arm-dtb.log

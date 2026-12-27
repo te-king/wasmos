@@ -84,6 +84,12 @@ ends the run and cancels any remaining guest, even if it is asleep. The
 kernel keeps healthy devices running until the remote processor confirms
 that it has dropped the guest. Later faults are logged separately.
 
+After the clock check, the boot CPU uses the entropy device with the
+lowest PCI address. It cancels one pending read and retries through
+`embedded_io_async::Read`, allowing 500 ticks to fill 16 bytes. A failed
+read or timeout ends the run. A successful read logs only the PCI address
+and status. With no bound entropy device the kernel skips this check.
+
 Cancellation is cooperative. If the remote processor fails to acknowledge
 within 100 ticks of cancellation, the kernel panics with the original error
 and the unresponsive CPU number.

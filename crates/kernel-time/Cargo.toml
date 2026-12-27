@@ -9,7 +9,6 @@ embassy-time = { version = "0.5.2", default-features = false, features = ["tick-
 embassy-time-driver = "0.2.3"
 embassy-time-queue-utils = { version = "0.3.2", default-features = false, features = ["integrated-timers"] }
 embassy-futures = "0.1.2"
-kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
 spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
 

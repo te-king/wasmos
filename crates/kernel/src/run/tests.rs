@@ -282,3 +282,27 @@ fn completed_remote_guest_is_not_joined_twice_on_late_failure() {
         }))
     ));
 }
+
+#[test]
+fn a_failed_local_device_check_cancels_and_joins_the_remote_guest() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mut run = pin!(supervise(
+        async || pending().await,
+        pending(),
+        || spawn(&mailbox, pending()),
+        async {
+            embassy_futures::yield_now().await;
+            Err(fault())
+        },
+        pending(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.driver == "test")
+    );
+}
