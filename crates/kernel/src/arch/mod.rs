@@ -14,14 +14,48 @@
 //!   notice a wake-up even if it's halted.
 //! - `disable_interrupts` masks interrupts on this processor.
 //!
-//! The boot sequence must also implement `kernel_devices::Platform`, and pass
-//! `kernel_main` the `PciRoot` made from it.
+//! Platforms with PCI pass a `PciRoot` to `kernel_main`.
+
+use core::fmt;
+
+mod mem;
+mod stack;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]
 mod imp;
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("wasmos only supports x86_64 so far (aarch64 is planned)");
+#[cfg(target_arch = "aarch64")]
+#[path = "aarch64/mod.rs"]
+mod imp;
 
-pub use imp::{Console, CpuId, EmergencyConsole, WakeTarget, disable_interrupts, wake};
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("unsupported kernel architecture");
+
+pub use imp::{Console, EmergencyConsole, WakeTarget, disable_interrupts, wake};
+
+/// A processor's logical index: the bootstrap processor is 0, and the
+/// application processors follow in the order the firmware lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuId(u32);
+
+impl CpuId {
+    pub const BSP: CpuId = CpuId(0);
+
+    /// The `index`th processor the firmware lists, counting the bootstrap
+    /// processor as 0.
+    pub const fn nth(index: u32) -> Self {
+        CpuId(index)
+    }
+
+    /// Its position among the processors the firmware lists.
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for CpuId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}

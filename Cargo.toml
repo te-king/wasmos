@@ -23,10 +23,13 @@ members = [
 
 [features]
 default = ["virtio-rng"]
-# Optional PCI drivers. The runner always uses serial output and debug-exit.
+# Optional PCI drivers. The x86_64 runner always uses serial and debug-exit.
 virtio-rng = ["kernel/virtio-rng"]
 
 [dependencies]
+# Cargo supplies the Arm image to the runner and the PC image to build.rs.
+# Separate dependency kinds let both images use the same kernel package.
+kernel = { path = "crates/kernel", artifact = "bin", target = "aarch64-unknown-uefi", default-features = false }
 ovmf-prebuilt = "0.2.9"
 tempfile = "3.27"
 anyhow = "1"

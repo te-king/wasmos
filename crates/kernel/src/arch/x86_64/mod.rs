@@ -7,6 +7,7 @@ use thiserror::Error;
 use uefi::{Status, entry, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
+use super::mem;
 use crate::{kernel_main, log, logln, work};
 
 mod boot;
@@ -15,14 +16,12 @@ mod critical;
 mod exception;
 mod gdt;
 mod int;
-mod mem;
 mod panic;
 mod pci;
 mod smp;
 mod stack;
 mod trampoline;
 
-pub use cpu::CpuId;
 pub use driver_uart16550::{Console, EmergencyConsole};
 pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::disable_interrupts;
@@ -55,7 +54,7 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
             .service
             .serve(async move |timer| {
                 startup.start(local, timer, ap_main).await?;
-                kernel_main(timer, pci).await?;
+                kernel_main(timer, Some(pci)).await?;
                 Ok::<_, KernelError>(())
             })
             .await;

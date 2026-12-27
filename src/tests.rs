@@ -30,7 +30,7 @@ fn defaults_boot_the_bundled_pc_kernel() {
     assert_eq!(options.timeout, 60);
     assert_eq!(options.arch.firmware(), Arch::X64);
     let drive = options.boot_drive().unwrap();
-    assert!(drive.path().join("EFI/BOOT/BOOTX64.EFI").is_file());
+    check_machine(&drive.path().join("disk/EFI/BOOT/BOOTX64.EFI"), 0x8664);
     let qemu = command(&options);
     assert_eq!(qemu.get_program(), "qemu-system-x86_64");
     assert!(has_arg(&qemu, "-smp", "4"));
@@ -46,8 +46,66 @@ fn defaults_boot_the_bundled_pc_kernel() {
         "-device",
         "virtio-rng-pci,disable-legacy=on"
     ));
-    assert!(has_arg(&qemu, "-drive", "format=raw,file=fat:rw:boot dir"));
+    assert!(has_arg(
+        &qemu,
+        "-drive",
+        "format=raw,file=fat:rw:boot dir/disk"
+    ));
     assert!(qemu.get_args().any(|arg| arg == "-no-reboot"));
+}
+
+// Verify the PE machine field, since Cargo builds two artifacts from one package.
+fn check_machine(path: &Path, expected: u16) {
+    let image = fs::read(path).unwrap();
+    let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&image[pe..pe + 4], b"PE\0\0");
+    assert_eq!(&image[pe + 4..pe + 6], &expected.to_le_bytes());
+}
+
+#[test]
+fn native_arm_boots_the_matching_kernel_on_virt() {
+    let options = parse(&["--arch", "aarch64"]).unwrap();
+    options.validate().unwrap();
+    let drive = options.boot_drive().unwrap();
+    check_machine(&drive.path().join("disk/EFI/BOOT/BOOTAA64.EFI"), 0xaa64);
+    let qemu = command(&options);
+    assert!(has_arg(&qemu, "-smp", "1"));
+    assert!(has_arg(&qemu, "-machine", "virt,gic-version=2"));
+    assert!(has_arg(&qemu, "-serial", "chardev:console"));
+    assert!(has_arg(
+        &qemu,
+        "-chardev",
+        "stdio,id=console,logfile=boot dir/serial.log"
+    ));
+    assert!(!has_arg(
+        &qemu,
+        "-device",
+        "virtio-rng-pci,disable-legacy=on"
+    ));
+}
+
+#[test]
+fn native_arm_rejects_unsupported_hardware() {
+    for [flag, value] in [
+        ["--cpus", "2"],
+        ["--machine", "virt,gic-version=3"],
+        ["--machine", "raspi3b"],
+    ] {
+        let options = parse(&["--arch", "aarch64", flag, value]).unwrap();
+        assert!(options.validate().is_err());
+    }
+    parse(&["--arch", "aarch64", "--no-virtio-rng"])
+        .unwrap()
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn arm_shutdown_requires_completion() {
+    assert!(check_completion(b"").is_err());
+    assert!(check_completion(b"Hello, world!\nKernel panic\n").is_err());
+    assert!(check_completion(b"wasmos: kernel completed\nKernel panic\n").is_err());
+    assert!(check_completion(b"\xffHello, world!\nwasmos: kernel completed\n").is_ok());
 }
 
 #[test]
@@ -61,15 +119,18 @@ fn arm_uses_its_own_firmware_loader_and_disk() {
         image.path().to_str().unwrap(),
     ])
     .unwrap();
+    options.validate().unwrap();
     assert_eq!(options.arch.firmware(), Arch::Aarch64);
     let drive = options.boot_drive().unwrap();
     assert_eq!(
-        fs::read(drive.path().join("EFI/BOOT/BOOTAA64.EFI")).unwrap(),
+        fs::read(drive.path().join("disk/EFI/BOOT/BOOTAA64.EFI")).unwrap(),
         b"test image"
     );
     let qemu = command(&options);
     assert_eq!(qemu.get_program(), "qemu-system-aarch64");
     assert!(has_arg(&qemu, "-machine", "virt"));
+    assert!(has_arg(&qemu, "-smp", "4"));
+    assert!(has_arg(&qemu, "-serial", "stdio"));
     assert!(has_arg(&qemu, "-cpu", "cortex-a72"));
     assert!(has_arg(&qemu, "-m", "512"));
     assert!(has_arg(
@@ -85,7 +146,7 @@ fn arm_uses_its_own_firmware_loader_and_disk() {
     assert!(has_arg(
         &qemu,
         "-drive",
-        "if=none,id=boot,format=raw,file=fat:rw:boot dir"
+        "if=none,id=boot,format=raw,file=fat:rw:boot dir/disk"
     ));
     assert!(has_arg(&qemu, "-device", "virtio-blk-pci,drive=boot"));
     assert!(
@@ -139,11 +200,7 @@ fn overrides_keep_each_argument_intact() {
 
 #[test]
 fn invalid_combinations_are_rejected_before_launch() {
-    for args in [
-        ["--arch", "aarch64"],
-        ["--ovmf-code", "code.fd"],
-        ["--ovmf-vars", "vars.fd"],
-    ] {
+    for args in [["--ovmf-code", "code.fd"], ["--ovmf-vars", "vars.fd"]] {
         assert_eq!(
             parse(&args).unwrap_err().kind(),
             ErrorKind::MissingRequiredArgument

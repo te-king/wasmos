@@ -6,36 +6,12 @@
 //! need to be `Send` or `Sync`.
 
 use alloc::boxed::Box;
-use core::{arch::asm, cell::RefCell, fmt, marker::PhantomData};
+use core::{arch::asm, cell::RefCell, marker::PhantomData};
 
 use x2apic::lapic::LocalApic;
 use x86_64::{VirtAddr, instructions::interrupts, registers::model_specific::GsBase};
 
-/// A processor's logical index: the bootstrap processor is 0, and the
-/// application processors follow in the order the firmware lists them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CpuId(u32);
-
-impl CpuId {
-    pub const BSP: CpuId = CpuId(0);
-
-    /// The `index`th processor the firmware lists, counting the bootstrap
-    /// processor as 0.
-    pub const fn nth(index: u32) -> Self {
-        CpuId(index)
-    }
-
-    /// Its position among the processors the firmware lists.
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
-impl fmt::Display for CpuId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+pub(super) use crate::arch::CpuId;
 
 /// Data owned by a single processor.
 #[repr(C)]

@@ -2,15 +2,16 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-wasmos is an experimental bare-metal kernel that boots via UEFI on x86_64 and runs WebAssembly programs (interpreted with wasmi) as its applications.
+wasmos is an experimental bare-metal kernel that boots via UEFI on x86_64 and AArch64 and runs WebAssembly programs (interpreted with wasmi) as its applications.
 
 ## Commands
 
-The toolchain is a pinned nightly (`rust-toolchain.toml`); rustup installs it and both targets automatically. Nightly is required for cargo's `bindeps` and the `x86-interrupt` ABI. When bumping it, move to a specific dated nightly, never floating `nightly`, since unstable-feature churn has broken the build before.
+The toolchain is a pinned nightly (`rust-toolchain.toml`); rustup installs it and all three targets automatically. Nightly is required for cargo's `bindeps` and the `x86-interrupt` ABI. When bumping it, move to a specific dated nightly, never floating `nightly`, since unstable-feature churn has broken the build before.
 
 ```sh
 cargo build                # builds the runner, which builds the kernel and wshell as artifact deps
 cargo run                  # boots the kernel in QEMU (needs qemu-system-x86_64)
+cargo run -- --arch aarch64 # single-CPU Arm virt with GICv2 (needs qemu-system-aarch64)
 cargo run -- --help         # clap options for architecture, machine, firmware and timeout
 cargo run -- --cpus 1       # try the single-processor path
 cargo run --no-default-features  # without optional PCI drivers
@@ -27,6 +28,7 @@ cargo fmt --all
 cargo fmt --all --check
 cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
+cargo clippy -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi --all-targets -- -D warnings
 cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
@@ -52,18 +54,22 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 ## Architecture
 
 ### Workspace and build pipeline
-- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner also boots supplied AArch64 UEFI images on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. The kernel itself remains x86_64 only.
-- `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
+- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the x86_64 kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner receives a second artifact directly from Cargo for AArch64. It boots the bundled or supplied image on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. The bundled Arm run requires QEMU status zero and a final serial completion message.
+- `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi` or `aarch64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
 - **Guests** run as futures in `crates/kernel-wasm`. Each `kernel_wasm::run` creates a fresh Wasmi store, validates the module and checks its exported `main() -> ()`. Fuel exhaustion in the entry point yields through `embassy_futures::yield_now` before resuming. The start function has a fixed budget and cannot suspend. The kernel supplies logging and tick sleeps through `kernel_wasm::Host` in `crates/kernel/src/main.rs`. It embeds the shell and schedules an additional instance on CPU 1 when available.
 - **Guest ABI** constants live in `crates/abi`. The guest library `wlib` checks its import and export literals against these constants at compile time. `crates/kernel-wasm/src/host.rs` validates guest memory and UTF-8 before passing chunks of at most 256 bytes to the host, limiting time spent with interrupts masked during logging. Invalid input traps the guest. Asynchronous calls such as `wasmos_sleep` return a private `Request` that the runtime awaits before resuming the guest.
 - `x86_64-unknown-uefi` is a Windows-style (COFF) target: `#[thread_local]` fails to link (`_tls_index`), which is why per-CPU data uses the GS base instead.
 
 ### Architecture layer (`crates/kernel/src/arch/`)
-- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `disable_interrupts` for the log. What drivers need goes through `kernel_devices::Platform` instead, which each architecture implements (`arch/x86_64/pci.rs`).
+- `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `disable_interrupts` for the log. What drivers need goes through `kernel_devices::Platform` instead, which the x86_64 PCI code implements (`arch/x86_64/pci.rs`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
 - Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and shutdown policy.
-- aarch64 is planned: `arch/aarch64/mod.rs` is a placeholder. Building for another target currently stops at a `compile_error!` in `arch/mod.rs`, after all the portable dependencies have compiled.
+- Both targets share the allocator in `arch/mem.rs`, stack allocation in `arch/stack.rs` and logical CPU IDs.
+
+### AArch64 boot (`arch/aarch64/mod.rs`)
+- Only QEMU virt with one CPU and GICv2 is supported. After ExitBootServices the kernel keeps the firmware's identity mappings, takes over the PL011 and moves to its own stack. It passes no PCI root to the shared kernel. The PL011 requires exclusive access, so a panic inside a locked log write skips the fallback diagnostic.
+- The BSP keeps IRQs masked. WFI wakes on a pending interrupt even with DAIF.I set. Between executor polls the kernel acknowledges GICv2 interrupts and rearms the virtual timer (PPI 11) before publishing ticks to Embassy. Long polls delay ticks. Adding secondary CPUs requires replacing the single-core critical section from `aarch64-cpu` and providing wake routing.
 
 ### Boot sequence (`crates/kernel/src/arch/x86_64/boot.rs`, `mod.rs`)
 The order is load-bearing, so it is enforced with typestates. Each stage is a token (zero-sized, apart from an application processor's id) that only the previous stage can produce, and each transition consumes it:

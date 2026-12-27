@@ -55,7 +55,7 @@ pub enum Error {
 
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
-pub async fn kernel_main(timer: &'static Timer, pci: PciRoot) -> Result<(), Error> {
+pub async fn kernel_main(timer: &'static Timer, pci: Option<PciRoot>) -> Result<(), Error> {
     // A second shell on another processor shows guests running there too.
     let there = work::spawn_on(SECOND_SHELL, shell(timer));
     let (here, (), drivers, there) = join4(
