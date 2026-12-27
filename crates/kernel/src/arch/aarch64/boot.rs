@@ -32,6 +32,7 @@ fn enter(top: stack::Top, platform: &Platform) -> ! {
     // stays live, and the kernel never reuses firmware stack pages.
     unsafe {
         asm!(
+            "msr spsel, #1",
             "mov sp, {top}",
             "br {entry}",
             top = in(reg) top.into_ptr(),
@@ -43,6 +44,11 @@ fn enter(top: stack::Top, platform: &Platform) -> ! {
 }
 
 extern "C" fn on_kernel_stack(platform: &Platform) -> ! {
+    // SAFETY: The BSP owns its EL1 stack, IRQs are masked, and ArmVirtPkg
+    // enables the FP/SIMD registers used by the UEFI ABI.
+    unsafe { super::exception::install() };
+    #[cfg(debug_assertions)]
+    super::exception::check(super::CpuId::BSP);
     let board = &platform.hardware;
     // SAFETY: virt's GICv2 distributor and CPU interface are identity
     // mapped as device memory. Only the BSP runs, with IRQs masked and

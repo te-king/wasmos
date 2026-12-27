@@ -11,6 +11,7 @@ use super::{CpuId, critical};
 use crate::{kernel_main, logln, work};
 
 mod boot;
+mod exception;
 mod interrupts;
 mod pci;
 mod smp;
@@ -52,9 +53,10 @@ pub fn wake(target: WakeTarget) {
 
 fn bsp_main(
     targets: Vec<u64>,
-    mut interrupts: interrupts::Interrupts,
+    interrupts: interrupts::Interrupts,
     pci: Option<kernel_devices::pci::PciRoot>,
 ) -> ! {
+    interrupts.enable();
     logln!("cpu 0: online (aarch64)");
     #[cfg(debug_assertions)]
     critical::check();
@@ -66,12 +68,12 @@ fn bsp_main(
             cpu: CpuId::BSP,
             affinity: affinity(),
         },
-        |executor| interrupts.after_poll(executor.is_pending(), smp),
+        |executor| interrupts::idle(smp, || executor.is_pending()),
         async move {
             let result = clock
                 .serve(async |timer| {
                     #[cfg(debug_assertions)]
-                    check_busy_timer().await;
+                    check_busy_timer();
                     smp::start(&targets, timer).await;
                     kernel_main(timer, pci).await
                 })
@@ -81,15 +83,16 @@ fn bsp_main(
     )
 }
 
-/// Keep work ready across polls. If the GIC is only checked while idle,
-/// a task that continually yields could starve every sleeping task.
+/// Stay inside a single poll. Only an actual timer IRQ can advance
+/// the clock here, even if the executor never reaches the idle hook.
 #[cfg(debug_assertions)]
-async fn check_busy_timer() {
+fn check_busy_timer() {
+    assert!(kernel_interrupts::interrupts_enabled());
     let start = kernel_time::now();
-    for _ in 0..1_000_000 {
-        embassy_futures::yield_now().await;
+    for _ in 0..10_000_000 {
+        core::hint::spin_loop();
         if kernel_time::now() != start {
-            logln!("timer: tick while executor busy");
+            logln!("timer: IRQ during a single poll");
             return;
         }
     }
@@ -97,6 +100,7 @@ async fn check_busy_timer() {
 }
 
 fn finish(result: Result<(), crate::Error>) -> ! {
+    disable_interrupts();
     match result {
         Ok(()) => {
             logln!("wasmos: kernel completed");

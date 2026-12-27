@@ -121,12 +121,16 @@ with GICv2. It defaults to one CPU. With `--cpus 4`, expect four
 
 The bootstrap processor discovers CPU affinities through ACPI or Device
 Tree and starts secondary CPUs with PSCI via HVC. Each CPU runs its own
-Embassy executor. The bootstrap processor handles the Arm virtual timer
-and PCI interrupts between polls, so long polls can delay both. Debug
-boots check each secondary's mailbox and timer, then test lock contention.
+Embassy executor. All CPUs use the kernel's EL1 exception vectors. The
+bootstrap processor handles virtual timer and PCI interrupts even while
+a task is running. Tasks still yield cooperatively, so a long poll can
+delay the work that an interrupt wakes.
 
+Debug boots check exception return on each CPU, timer progress within a
+single poll, secondary mailboxes and lock contention. Unexpected exceptions
+stop the boot and report the CPU affinity, vector and saved program counter.
 The kernel keeps the firmware mappings and uses PL011 for the console.
-Other boards and kernel exception vectors remain unsupported. Firmware
+Only QEMU `virt` at EL1 is supported. Firmware
 boots from a VirtIO disk and uses a temporary snapshot for its variables.
 
 To boot your own AArch64 UEFI executable, supply `--kernel`. External images
