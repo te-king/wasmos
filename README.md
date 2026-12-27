@@ -69,15 +69,18 @@ devices. Unmatched functions are listed and left alone. Missing devices
 do not fail the boot.
 
 Each matched device has 500 kernel ticks (nominally five seconds) to
-start and pass its boot check. The kernel logs each failure immediately with the
-driver name and PCI address. Other devices continue, and the first error
-fails the boot once all tasks finish or time out. The timeout is cooperative.
-Drivers must yield while waiting for hardware.
+start and pass its boot check. The timeout is cooperative. Drivers must
+yield while waiting for hardware. Once a device passes its check, the kernel
+services its interrupts without a deadline while other checks continue.
 
-Once all checks pass, the kernel runs the guest shells while servicing
-device interrupts. The startup deadline no longer applies. A device fault
-during guest execution fails the run. The kernel drops the devices when
-work finishes, on failure or on cancellation.
+If a start, check or live service fails during startup, the kernel logs the
+driver, PCI address and cause immediately and drops the failed device.
+Other checks keep their original deadlines. The first error fails the boot
+once all checks finish or time out.
+
+After successful startup, the same device services run alongside the guest
+shells. A device fault during guest execution fails the run. The kernel
+drops the devices when work finishes, on failure or on cancellation.
 
 Cargo features select drivers at build time. Runner options after `--`
 select hardware at boot. The default build includes `virtio-rng` and `edu`.

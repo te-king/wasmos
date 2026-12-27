@@ -128,8 +128,8 @@ impl Devices {
 /// Select the first matching registration for each function. Finish scanning
 /// before any claims can change configuration space. Unmatched functions
 /// stay untouched. Run all matches concurrently on the calling executor.
-/// Report each failure immediately, then return the first after all tasks
-/// have completed or timed out.
+/// Service each device as soon as its check passes. Report failures immediately,
+/// then return the first after all starts have completed or timed out.
 pub async fn start<T: Timer>(
     devices: impl IntoIterator<Item = Found>,
     drivers: &[Registration<T>],
@@ -148,13 +148,24 @@ pub async fn start<T: Timer>(
         }
     }
 
-    // Keep serving the other devices if one fails. Moving a pinned box
-    // only moves the pointer. Never poll a completed task again.
-    let mut running = Vec::with_capacity(tasks.len());
+    let mut running: Vec<Service> = Vec::with_capacity(tasks.len());
     let mut first_error = None;
     while !tasks.is_empty() {
-        let (result, index) = select_slice(Pin::new(tasks.as_mut_slice())).await;
-        drop(tasks.swap_remove(index));
+        // Poll live services first so a fault ready alongside the last
+        // startup result is still reported. Both selectors borrow their
+        // futures, so the losing side keeps its state and deadlines.
+        let services = select_slice(Pin::new(running.as_mut_slice()));
+        let starts = select_slice(Pin::new(tasks.as_mut_slice()));
+        let result = match select(services, starts).await {
+            Either::First((err, index)) => {
+                drop(running.swap_remove(index));
+                Err(err)
+            }
+            Either::Second((result, index)) => {
+                drop(tasks.swap_remove(index));
+                result
+            }
+        };
         match result {
             Ok(service) => running.push(service),
             Err(err) => {
