@@ -23,7 +23,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm
 
       - uses: Swatinem/rust-cache@v2
 
@@ -35,6 +35,7 @@ jobs:
         run: |
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --all-features -- -D warnings
           cargo clippy --locked -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
+          cargo clippy --locked -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi --all-targets -- -D warnings
           cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
@@ -68,3 +69,14 @@ jobs:
 
       - name: Boot a single CPU without the entropy device
         run: cargo run --locked --no-default-features -- --cpus 1 --no-virtio-rng
+
+      - name: Boot native AArch64 and check the Wasm guest
+        run: |
+          set -o pipefail
+          cargo run --locked -- --arch aarch64 | tee target/arm-boot.log
+          grep -Fx 'Hello, world!' target/arm-boot.log
+          grep -F 'timer: ticks [' target/arm-boot.log
+          grep -Fx 'Slept for 5 ticks' target/arm-boot.log
+
+      - name: Boot native AArch64 (release)
+        run: cargo run --locked --release -- --arch aarch64

@@ -4,6 +4,7 @@
 //! runs one at a time ([`serve`]). [`spawn_on`] hands a future to one of
 //! them, and gives back a [`JoinHandle`] to await its output.
 
+#[cfg(target_arch = "x86_64")]
 use core::convert::Infallible;
 
 use kernel_runtime::{Executor, JoinHandle, Mailbox, Runtime};
@@ -41,6 +42,7 @@ fn pend(context: *mut ()) {
 ///
 /// # Panics
 /// If [`init`] hasn't made a mailbox for `cpu`.
+#[cfg(target_arch = "x86_64")]
 pub fn open(cpu: CpuId) {
     mailbox(cpu).expect("no mailbox for this processor").open();
 }
@@ -59,6 +61,7 @@ pub fn spawn_on<T: Send + 'static>(
 ///
 /// # Panics
 /// If the mailbox is missing or its worker was already claimed.
+#[cfg(target_arch = "x86_64")]
 pub async fn serve(cpu: CpuId) -> Infallible {
     mailbox(cpu)
         .expect("no mailbox for this processor")

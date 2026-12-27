@@ -16,7 +16,7 @@ enum Architecture {
     /// PC with ISA debug-exit. Uses the bundled wasmos kernel by default.
     #[value(name = "x86_64")]
     X86_64,
-    /// ARM virt board. Requires an external AArch64 UEFI image.
+    /// Arm virt board. The bundled kernel supports one CPU and GICv2.
     Aarch64,
 }
 
@@ -33,6 +33,13 @@ impl Architecture {
             Self::X86_64 => "BOOTX64.EFI",
             Self::Aarch64 => "BOOTAA64.EFI",
         }
+    }
+
+    fn kernel(self) -> &'static Path {
+        Path::new(match self {
+            Self::X86_64 => env!("KERNEL_PATH"),
+            Self::Aarch64 => env!("CARGO_BIN_FILE_KERNEL_kernel"),
+        })
     }
 
     fn firmware(self) -> Arch {
@@ -67,12 +74,12 @@ struct Options {
     arch: Architecture,
 
     /// UEFI executable to boot. x86_64 images must signal success via ISA debug-exit.
-    #[arg(long, value_name = "EFI", required_if_eq("arch", "aarch64"))]
+    #[arg(long, value_name = "EFI")]
     kernel: Option<PathBuf>,
 
-    /// Number of virtual CPUs.
-    #[arg(long, default_value = "4")]
-    cpus: NonZeroU16,
+    /// Virtual CPUs (one for bundled AArch64, four otherwise).
+    #[arg(long)]
+    cpus: Option<NonZeroU16>,
 
     /// Guest RAM in MiB (defaults to 128 on x86_64 and 512 on aarch64).
     #[arg(long, value_name = "MIB")]
@@ -86,7 +93,7 @@ struct Options {
     #[arg(long, value_name = "TYPE", value_parser = NonEmptyStringValueParser::new())]
     machine: Option<String>,
 
-    /// Omit the entropy device. The bundled kernel then needs --no-default-features.
+    /// Omit the entropy device. The bundled x86_64 kernel then needs --no-default-features.
     #[arg(long)]
     no_virtio_rng: bool,
 
@@ -124,12 +131,7 @@ struct Options {
 
 fn main() -> Result<()> {
     let options = Options::parse();
-    if options.no_virtio_rng && options.kernel.is_none() && cfg!(feature = "virtio-rng") {
-        bail!(
-            "the bundled kernel requires virtio-rng. Use cargo run --no-default-features -- --no-virtio-rng"
-        );
-    }
-
+    options.validate()?;
     let drive = options.boot_drive()?;
     let (code, vars) = options.firmware()?;
     let mut command = options.qemu_command(&code, &vars, drive.path());
@@ -141,20 +143,50 @@ fn main() -> Result<()> {
     })?;
     let timeout = (options.timeout != 0).then(|| Duration::from_secs(options.timeout));
     let status = wait_with_timeout(&mut qemu, timeout)?;
+    options.arch.outcome(status.code())?;
+    if options.bundled_arm() {
+        check_completion(&fs::read(drive.path().join("serial.log"))?)?;
+    }
     drive.close()?;
-    options.arch.outcome(status.code())
+    Ok(())
+}
+
+// PSCI shutdown and reset with -no-reboot can both return zero.
+fn check_completion(serial: &[u8]) -> Result<()> {
+    if !serial.ends_with(b"wasmos: kernel completed\n") {
+        bail!("AArch64 kernel did not report completion");
+    }
+    Ok(())
 }
 
 impl Options {
+    fn bundled_arm(&self) -> bool {
+        matches!(self.arch, Architecture::Aarch64) && self.kernel.is_none()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.bundled_arm() {
+            if self.cpus.is_some_and(|n| n.get() != 1)
+                || !matches!(
+                    self.machine.as_deref(),
+                    None | Some("virt" | "virt,gic-version=2")
+                )
+            {
+                bail!("the bundled AArch64 kernel requires --machine virt and --cpus 1");
+            }
+        } else if self.no_virtio_rng && self.kernel.is_none() && cfg!(feature = "virtio-rng") {
+            bail!(
+                "the bundled x86_64 kernel requires virtio-rng. Use cargo run --no-default-features -- --no-virtio-rng"
+            );
+        }
+        Ok(())
+    }
+
     /// Copy the selected image to the removable-media boot path for this guest.
     fn boot_drive(&self) -> Result<TempDir> {
-        // clap requires an explicit kernel for AArch64.
-        let kernel = self
-            .kernel
-            .as_deref()
-            .unwrap_or(Path::new(env!("KERNEL_PATH")));
+        let kernel = self.kernel.as_deref().unwrap_or_else(|| self.arch.kernel());
         let dir = tempfile::Builder::new().prefix("kernel").tempdir()?;
-        let efi_boot = dir.path().join("EFI").join("BOOT");
+        let efi_boot = dir.path().join("disk").join("EFI").join("BOOT");
         fs::create_dir_all(&efi_boot)?;
         fs::copy(kernel, efi_boot.join(self.arch.boot_file()))
             .with_context(|| format!("failed to copy UEFI image {}", kernel.display()))?;
@@ -179,21 +211,32 @@ impl Options {
 
     fn qemu_command(&self, code: &Path, vars: &Path, drive: &Path) -> Command {
         let mut qemu = Command::new(self.qemu.as_deref().unwrap_or(Path::new(self.arch.qemu())));
-        qemu.args([
-            "-nodefaults",
-            "-display",
-            "none",
-            "-serial",
-            "stdio",
-            "-no-reboot",
-        ]);
-        qemu.arg("-smp").arg(self.cpus.to_string());
-        let (machine, cpu, memory) = match self.arch {
-            Architecture::X86_64 => ("pc", None, 128),
-            Architecture::Aarch64 => ("virt", Some("cortex-a72"), 512),
+        qemu.args(["-nodefaults", "-display", "none", "-no-reboot"]);
+        if self.bundled_arm() {
+            // Keep the completion log outside the FAT directory exposed to the guest.
+            qemu.arg("-chardev").arg(format!(
+                "stdio,id=console,logfile={}",
+                drive_path(&drive.join("serial.log"))
+            ));
+            qemu.args(["-serial", "chardev:console"]);
+        } else {
+            qemu.args(["-serial", "stdio"]);
+        }
+        let (machine, cpu, memory, cpus) = match self.arch {
+            Architecture::X86_64 => (self.machine.as_deref().unwrap_or("pc"), None, 128, 4),
+            Architecture::Aarch64 if self.bundled_arm() => {
+                ("virt,gic-version=2", Some("cortex-a72"), 512, 1)
+            }
+            Architecture::Aarch64 => (
+                self.machine.as_deref().unwrap_or("virt"),
+                Some("cortex-a72"),
+                512,
+                4,
+            ),
         };
-        qemu.arg("-machine")
-            .arg(self.machine.as_deref().unwrap_or(machine));
+        qemu.arg("-smp")
+            .arg(self.cpus.map_or(cpus, NonZeroU16::get).to_string());
+        qemu.arg("-machine").arg(machine);
         if let Some(cpu) = self.cpu.as_deref().or(cpu) {
             qemu.arg("-cpu").arg(cpu);
         }
@@ -211,10 +254,10 @@ impl Options {
                 drive_path(path)
             ));
         }
-        if !self.no_virtio_rng {
+        if !self.no_virtio_rng && !self.bundled_arm() {
             qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
         }
-        let disk = format!("format=raw,file=fat:rw:{}", drive_path(drive));
+        let disk = format!("format=raw,file=fat:rw:{}", drive_path(&drive.join("disk")));
         match self.arch {
             Architecture::X86_64 => {
                 qemu.arg("-device")

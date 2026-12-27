@@ -2,5 +2,5 @@
 # Pinned so that unstable-feature churn in nightly (which this project relies
 # on for bindeps and the x86-interrupt ABI) can't break the build unannounced.
 channel = "nightly-2026-09-26"
-targets = ["x86_64-unknown-uefi", "wasm32-unknown-unknown"]
+targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi", "wasm32-unknown-unknown"]
 components = ["rustfmt", "clippy"]

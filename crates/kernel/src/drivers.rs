@@ -20,7 +20,8 @@ pub enum Error {
 }
 
 /// Lists the PCI devices, then runs each driver on its own.
-pub async fn run(timer: &Timer, root: PciRoot) -> Result<(), Error> {
+pub async fn run(timer: &Timer, root: Option<PciRoot>) -> Result<(), Error> {
+    let Some(root) = root else { return Ok(()) };
     let found: Vec<_> = pci::enumerate(root).collect();
     for found in &found {
         logln!("pci: {found}");

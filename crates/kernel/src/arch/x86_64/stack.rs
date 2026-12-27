@@ -1,40 +1,12 @@
-//! Kernel stacks.
-//!
-//! A stack is only reachable through its [`Top`], which isn't `Copy`, so
-//! each stack has one user: a processor running on it or an interrupt stack
-//! table slot.
-
-use alloc::boxed::Box;
 use core::{arch::asm, mem::ManuallyDrop};
-
 use x86_64::VirtAddr;
 
-/// The stack every processor runs the kernel on. Running a guest takes
-/// about 340 KiB of it, in debug and release builds alike.
-pub const KERNEL_SIZE: usize = 1024 * 1024;
-
-/// `SIZE` bytes of stack, aligned as the System V ABI expects.
-#[repr(C, align(16))]
-struct Stack<const SIZE: usize>([u8; SIZE]);
-
-/// The top of a stack that nothing has used yet, where its stack pointer
-/// starts: stacks grow down. Owning it means owning the stack.
-pub struct Top(VirtAddr);
+pub(super) use crate::arch::stack::{KERNEL_SIZE, Top, leak};
 
 impl Top {
-    pub fn into_addr(self) -> VirtAddr {
-        self.0
+    pub(super) fn into_addr(self) -> VirtAddr {
+        VirtAddr::from_ptr(self.into_ptr())
     }
-}
-
-/// Allocates a stack of `SIZE` bytes that is never freed.
-///
-/// Nothing guards its bottom yet, so overflowing it corrupts whatever the
-/// heap put below. A guard page needs the kernel to own the page tables,
-/// since the firmware maps its own read-only.
-pub fn leak<const SIZE: usize>() -> Top {
-    let stack = Box::leak(Box::<Stack<SIZE>>::new_uninit());
-    Top(VirtAddr::from_ptr(stack.as_mut_ptr().wrapping_add(1)))
 }
 
 /// Runs `f` on `stack`, leaving the current one for good.

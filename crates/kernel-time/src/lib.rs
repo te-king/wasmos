@@ -13,6 +13,7 @@ use core::{
     task::Waker,
 };
 use embassy_futures::select::{Either, select};
+pub use embassy_time::TICK_HZ;
 use embassy_time::{Instant, Timer as Alarm};
 use embassy_time_driver::Driver;
 use embassy_time_queue_utils::queue_integrated::Queue;

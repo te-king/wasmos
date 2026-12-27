@@ -107,7 +107,7 @@ static PROBE_WAITER: AtomicU64 = AtomicU64::new(0);
 /// Hold the global section on an AP until the BSP has actually contended.
 /// No future is polled or awaited under the lock.
 #[cfg(debug_assertions)]
-pub(super) async fn check_contention(ap: super::CpuId) {
+pub(super) async fn check_contention(ap: crate::arch::CpuId) {
     use core::sync::atomic::AtomicBool;
     static LOCK: IrqMutex<()> = IrqMutex::new(());
     static INSIDE: AtomicBool = AtomicBool::new(false);
