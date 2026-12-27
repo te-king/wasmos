@@ -147,7 +147,10 @@ extern "C" fn ap_main(handoff: &'static Handoff) -> ! {
     let cpu = handoff.cpu;
     assert_eq!(affinity(), handoff.affinity, "PSCI started the wrong CPU");
     #[cfg(debug_assertions)]
-    super::critical::check();
+    {
+        super::exception::check(cpu);
+        super::critical::check();
+    }
     work::run(
         WakeTarget {
             cpu,

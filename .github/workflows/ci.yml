@@ -113,11 +113,15 @@ jobs:
           grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' target/arm-boot.log
           # Completion alone does not prove an interrupt reached the GIC.
           grep -F 'pci: delivered MSI-X on SPI ' target/arm-boot.log
+          for cpu in 0 1 2 3; do
+            grep -Fx "cpu $cpu: EL1 exception return passed" target/arm-boot.log
+          done
           for cpu in 1 2 3; do
             grep -Fx "smp: mailbox and timer passed on cpu $cpu" target/arm-boot.log
           done
           grep -Fx 'smp: critical-section contention passed on cpu 1' target/arm-boot.log
-          grep -Fx 'timer: tick while executor busy' target/arm-boot.log
+          # A non-yielding poll cannot advance a polled GIC.
+          grep -Fx 'timer: IRQ during a single poll' target/arm-boot.log
           test "$(grep -cFx 'Hello, world!' target/arm-boot.log)" = 2
           # The timer must rearm after the busy check and keep waking the guest.
           awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' target/arm-boot.log
@@ -134,6 +138,8 @@ jobs:
           cargo run --locked -- --arch aarch64 --cpus 2 --qemu target/qemu-dtb | tee target/arm-dtb.log
           grep -Fx 'platform: UEFI acpi=none dtb=true' target/arm-dtb.log
           grep -Fx 'platform: devices=DTB' target/arm-dtb.log
+          grep -Fx 'cpu 1: EL1 exception return passed' target/arm-dtb.log
+          grep -Fx 'timer: IRQ during a single poll' target/arm-dtb.log
           # Both descriptions must identify the same host bridge.
           test "$(grep '^platform: ECAM ' target/arm-boot.log)" = "$(grep '^platform: ECAM ' target/arm-dtb.log)"
           grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' target/arm-dtb.log
@@ -153,6 +159,7 @@ jobs:
           EOF
           chmod +x target/qemu-smmu
           cargo run --locked -- --arch aarch64 --qemu target/qemu-smmu | tee target/arm-smmu.log
+          grep -Fx 'timer: IRQ during a single poll' target/arm-smmu.log
           grep -F 'scanning read-only' target/arm-smmu.log
           grep -F '1af4:1044' target/arm-smmu.log
           test "$(grep -c '^pci: .* -> ' target/arm-smmu.log)" = 0

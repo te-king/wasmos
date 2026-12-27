@@ -5,7 +5,7 @@ mod mapping;
 
 use aarch64_cpu::{
     asm::barrier,
-    registers::{CurrentEL, PAR_EL1, Read},
+    registers::{PAR_EL1, Read},
 };
 use alloc::boxed::Box;
 use arm_gic::{IntId, Trigger, gicv2::GicV2};
@@ -26,28 +26,19 @@ use crate::{logln, platform::MsiFrame};
 use mapping::{Memory, mapped, spi_range};
 
 fn accessible(range: Range<u64>, memory: Memory, write: bool) -> bool {
-    let el = CurrentEL.read(CurrentEL::EL);
     mapped(range, memory, |page| {
-        // SAFETY: Probe the current translation regime without accessing
-        // the address. IRQs stay masked so nobody can overwrite PAR_EL1.
-        unsafe {
-            match (el, write) {
-                (1, false) => {
+        kernel_interrupts::without_interrupts(|_| {
+            // SAFETY: Probe the current translation regime without accessing
+            // the address. IRQs stay masked so nobody can overwrite PAR_EL1.
+            unsafe {
+                if write {
+                    asm!("at s1e1w, {}", "isb", in(reg) page, options(nostack, preserves_flags))
+                } else {
                     asm!("at s1e1r, {}", "isb", in(reg) page, options(nostack, preserves_flags))
                 }
-                (1, true) => {
-                    asm!("at s1e1w, {}", "isb", in(reg) page, options(nostack, preserves_flags))
-                }
-                (2, false) => {
-                    asm!("at s1e2r, {}", "isb", in(reg) page, options(nostack, preserves_flags))
-                }
-                (2, true) => {
-                    asm!("at s1e2w, {}", "isb", in(reg) page, options(nostack, preserves_flags))
-                }
-                _ => return 1,
             }
-        }
-        PAR_EL1.get()
+            PAR_EL1.get()
+        })
     })
 }
 

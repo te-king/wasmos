@@ -1,5 +1,5 @@
-//! Poll the GIC between executor batches. IRQs remain masked throughout
-//! because the firmware's exception vectors are still installed.
+//! Only the bootstrap CPU receives IRQs. Transfer the controller and
+//! timer to the vector handler once, before clearing DAIF.I.
 
 use super::pci::Pci;
 use aarch64_cpu::{
@@ -7,7 +7,15 @@ use aarch64_cpu::{
     generic_timer::{El1VirtualTimer, GenericTimer},
 };
 use arm_gic::{IntId, InterruptGroup::Group0, gicv2::GicV2};
+#[cfg(debug_assertions)]
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel_devices::pci::PciRoot;
+use spin::Mutex;
+
+static BSP: Mutex<Option<Interrupts>> = Mutex::new(None);
+
+#[cfg(debug_assertions)]
+static FIRST_MSI: AtomicU32 = AtomicU32::new(0);
 
 /// The BSP owns both the timer and its interrupt for the entire run.
 pub(super) struct Interrupts {
@@ -15,8 +23,6 @@ pub(super) struct Interrupts {
     timer: El1VirtualTimer,
     timer_irq: IntId,
     period: u32,
-    #[cfg(debug_assertions)]
-    reported_msi: bool,
     pci: Option<&'static Pci>,
 }
 
@@ -48,25 +54,20 @@ impl Interrupts {
                 timer,
                 timer_irq,
                 period,
-                #[cfg(debug_assertions)]
-                reported_msi: false,
             },
             root,
         )
     }
 
-    pub(super) fn after_poll(&mut self, pending: bool, smp: bool) {
-        // Pending IRQs wake both waits with DAIF.I set. Only SMP needs
-        // to wake on SEV too. Ready work must still let the GIC run.
-        debug_assert!(!kernel_interrupts::interrupts_enabled());
-        if !pending {
-            barrier::dsb(barrier::SY);
-            if smp {
-                wfe();
-            } else {
-                wfi();
-            }
-        }
+    pub(super) fn enable(self) {
+        assert!(!kernel_interrupts::interrupts_enabled());
+        assert!(BSP.lock().replace(self).is_none());
+        // SAFETY: The BSP has installed the EL1 vectors and published
+        // all handler state. The setup lock has been released.
+        unsafe { kernel_interrupts::enable_interrupts() };
+    }
+
+    fn service(&mut self) {
         let Some(id) = self.gic.get_and_acknowledge_interrupt(Group0) else {
             return;
         };
@@ -87,12 +88,46 @@ impl Interrupts {
                 },
             )
         }
-        // A fast device can complete before its driver waits. Verify real
-        // interrupt delivery independently of successful entropy reads.
+        // Record delivery independently of fast inline completions.
+        // Serial output stays in task context.
         #[cfg(debug_assertions)]
-        if signal.is_some() && !self.reported_msi {
-            self.reported_msi = true;
-            crate::logln!("pci: delivered MSI-X on SPI {}", u32::from(id));
+        if signal.is_some() {
+            let _ =
+                FIRST_MSI.compare_exchange(0, u32::from(id), Ordering::Relaxed, Ordering::Relaxed);
         }
     }
+}
+
+pub(super) fn irq() {
+    // The lock gives the handler exclusive access without a static mut.
+    // It must never wait for a preempted task or a nested handler.
+    BSP.try_lock()
+        .expect("reentered GIC handler")
+        .as_mut()
+        .expect("IRQ before GIC setup")
+        .service();
+}
+
+pub(super) fn idle(smp: bool, ready: impl FnOnce() -> bool) {
+    #[cfg(debug_assertions)]
+    {
+        let id = FIRST_MSI.load(Ordering::Relaxed);
+        if id != 0 && id != u32::MAX {
+            FIRST_MSI.store(u32::MAX, Ordering::Relaxed);
+            crate::logln!("pci: delivered MSI-X on SPI {id}");
+        }
+    }
+    // Check readiness *after* masking. Otherwise an IRQ could post work
+    // and return between the check and WFI. A masked pending interrupt
+    // wakes either wait, and SMP also needs to wake on remote SEV.
+    kernel_interrupts::without_interrupts(|_| {
+        if !ready() {
+            barrier::dsb(barrier::SY);
+            if smp {
+                wfe();
+            } else {
+                wfi();
+            }
+        }
+    });
 }
