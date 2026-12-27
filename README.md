@@ -27,11 +27,16 @@ the first compiled-in driver that supports it. A driver can handle multiple
 devices. Unmatched functions are listed and left alone. Missing devices
 do not fail the boot.
 
-Each matched driver has 500 kernel ticks (nominally five seconds) to
-finish its boot task. The kernel logs each failure immediately with the
+Each matched device has 500 kernel ticks (nominally five seconds) to
+start and pass its boot check. The kernel logs each failure immediately with the
 driver name and PCI address. Other devices continue, and the first error
 fails the boot once all tasks finish or time out. The timeout is cooperative.
 Drivers must yield while waiting for hardware.
+
+Once all checks pass, the kernel runs the guest shells while servicing
+device interrupts. The startup deadline no longer applies. A device fault
+during guest execution fails the run. The kernel drops the devices when
+work finishes, on failure or on cancellation.
 
 Cargo features select drivers at build time. Runner options after `--`
 select hardware at boot. The default build includes `virtio-rng` and `edu`.
@@ -45,9 +50,15 @@ cargo run --no-default-features -- --edu  # enumerate without binding
 cargo run --no-default-features --features edu -- --edu
 ```
 
-Look for lines such as `pci: 0000:00:03.0 -> edu`. Each EDU card reports
-its version and tests its liveness register. Each entropy device services
-two reads. Both drivers run on the bootstrap processor with Embassy.
+The kernel chooses the boot checks in [drivers.rs](crates/kernel/src/drivers.rs).
+Each result identifies the PCI function. The entropy check discards the
+bytes it reads. Both drivers run on the bootstrap processor with Embassy.
+
+```text
+pci: 0000:00:03.0 -> edu
+edu: 0000:00:03.0 version 1.0, liveness passed
+entropy: 0000:00:02.0 two 16-byte reads passed
+```
 
 Driver crates live under [drivers/](drivers/). The platform selects the
 console, PCI configuration ports and QEMU exit device during startup.

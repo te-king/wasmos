@@ -5,13 +5,10 @@
 
 use kernel_devices::{
     Timer,
-    pci::{
-        self, Found, Function,
-        driver::{Driver, Log},
-    },
+    pci::{self, Found, Function, driver::Driver},
 };
 use safe_mmio::{
-    field,
+    UniqueMmioPointer, field,
     fields::{ReadPure, ReadPureWrite},
 };
 
@@ -38,7 +35,10 @@ pub enum Error {
     Liveness,
 }
 
-pub struct Edu;
+pub struct Edu {
+    regs: UniqueMmioPointer<'static, Registers>,
+    version: (u8, u8),
+}
 
 impl Driver for Edu {
     const NAME: &'static str = "edu";
@@ -48,7 +48,7 @@ impl Driver for Edu {
         found.id() == ID
     }
 
-    async fn run(mut function: Function, _: &impl Timer, log: Log) -> Result<(), Error> {
+    async fn start(mut function: Function, _: &impl Timer) -> Result<Self, Error> {
         if function.id() != ID {
             return Err(Error::WrongDevice);
         }
@@ -59,18 +59,27 @@ impl Driver for Edu {
         if id as u16 != 0xed {
             return Err(Error::Identification(id));
         }
-        let mut live = field!(regs, liveness);
+        Ok(Self {
+            regs,
+            version: ((id >> 24) as u8, (id >> 16) as u8),
+        })
+    }
+}
+
+impl Edu {
+    pub fn version(&self) -> (u8, u8) {
+        self.version
+    }
+
+    /// Check that the liveness register inverts every bit written to it.
+    pub fn check_liveness(&mut self) -> Result<(), Error> {
+        let mut live = field!(self.regs, liveness);
         for value in [0x55aa_33cc, 0xaa55_cc33] {
             live.write(value);
             if live.read() != !value {
                 return Err(Error::Liveness);
             }
         }
-        log(format_args!(
-            "edu: version {}.{}, liveness passed",
-            id >> 24,
-            (id >> 16) & 0xff
-        ));
         Ok(())
     }
 }

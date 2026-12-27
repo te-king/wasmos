@@ -61,7 +61,15 @@ jobs:
           set -o pipefail
           cargo run --locked -- --edu --edu | tee target/pci-boot.log
           test "$(grep -c '^entropy:' target/pci-boot.log)" = 1
+          grep -Eq '^entropy: [[:xdigit:]:.]+ two 16-byte reads passed[[:space:]]*$' target/pci-boot.log
           test "$(grep -c '^edu: .*liveness passed' target/pci-boot.log)" = 2
+          test "$(awk '/^edu: / {print $2}' target/pci-boot.log | sort -u | wc -l)" = 2
+          # All three checks must finish before the first guest starts.
+          awk '
+            /^(entropy|edu): / {checks++}
+            /^Hello, world!/ {guest = 1; exit}
+            END {exit !(guest && checks == 3)}
+          ' target/pci-boot.log
 
       - name: Boot the same kernel without the entropy device
         run: |
