@@ -21,6 +21,28 @@ cargo run --release -- --machine q35 --cpu max --cpus 2 --memory 256
 cargo run --no-default-features -- --cpus 1 --no-virtio-rng
 ```
 
+## Verify a change
+
+Run [`scripts/check`](scripts/check) for the full CI suite. The same groups
+can run independently from the repository root.
+
+| Command | Coverage |
+| --- | --- |
+| `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
+| `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers and single CPU |
+| `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
+| `scripts/check faults` | x86 startup deadlines, sparse CPU IDs, guest output imitating success, guest trap and stalled entropy retry |
+
+The boot groups require Bash and the corresponding QEMU executable. Fault
+tests build modified images in a temporary directory and leave the checkout
+unchanged. The host group keeps Cargo test invocations separate to avoid
+mixing incompatible `critical-section` restore types.
+
+To run the whole suite with local firmware, set `WASMOS_OVMF_CODE` and
+`WASMOS_OVMF_VARS` for the PC and `WASMOS_ARM_OVMF_CODE` and
+`WASMOS_ARM_OVMF_VARS` for Arm. The Arm-specific pair applies only to
+`scripts/check`.
+
 ## Platform discovery
 
 The kernel reads UEFI hardware descriptions before leaving boot services.
@@ -161,10 +183,6 @@ trampoline. A timeout in either phase fails the boot, even on a CPU with
 no guest. The second shell runs on the first available secondary CPU,
 skipping disabled or unhealthy entries in the PC firmware list.
 
-Run `bash scripts/test-smp.sh` to exercise both x86_64 timeout paths
-and a boot with CPU 1 disabled. The script builds three temporary kernel
-images and leaves the checkout unchanged.
-
 The bundled AArch64 kernel supports one to eight CPUs on QEMU `virt`
 with GICv2. It defaults to one CPU. With `--cpus 4`, expect four
 `online` messages and two Wasm shells. Each prints `Hello, world!` and
@@ -191,11 +209,18 @@ retain the four-CPU default and can override the machine and CPU count.
 cargo run -- --arch aarch64 --kernel ./guest.efi --cpus 2 --memory 1024
 ```
 
-On x86_64, the runner requires an explicit success signal through
-`isa-debug-exit`, including for a replacement kernel. On AArch64, QEMU
-must exit with status zero. For the bundled kernel the runner also checks
-that each requested CPU came online and the serial log ends with the
-success message, since a reset can return zero.
+On x86_64 the runner requires the success code from `isa-debug-exit`.
+On AArch64 it requires QEMU to exit with status zero. These exit rules
+also apply to external EFI images supplied with `--kernel`.
+
+Both bundled kernels must also end the serial stream with exactly one
+[versioned result](crates/abi/src/boot.rs). For example, a four-CPU run
+ends with `wasmos/1 ready=0,1,2,3 guests=0,1 status=ok` preceded by the
+ASCII record separator (0x1e). The runner checks the exact requested CPU
+set and the guest completions. The kernel escapes the separator in every
+guest write, including writes containing newlines. Human-readable output
+alone cannot certify a boot. External EFI images have their own serial
+formats and are exempt from this check.
 
 ## Configure a run
 

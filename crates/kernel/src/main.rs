@@ -40,11 +40,12 @@ pub enum Error {
 
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
-pub async fn kernel_main(
+async fn kernel_main(
     timer: &'static Timer,
     pci: Option<PciRoot>,
-    first_ap: Option<CpuId>,
-) -> Result<(), Error> {
+    ready: alloc::vec::Vec<CpuId>,
+) -> Result<run::Completed, Error> {
+    let first_ap = ready.get(1).copied();
     // Start the shutdown budget only when the cancellation path polls it.
     const SHUTDOWN_TICKS: u64 = 100;
     // Compile once before starting live devices. Run at most two stores,
@@ -55,7 +56,7 @@ pub async fn kernel_main(
     })?;
     let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
     let reader = devices.first_interface();
-    run::supervise(
+    let remote = run::supervise(
         async || devices.next_failure().await,
         smoke::shell(shell.clone(), timer),
         || {
@@ -69,5 +70,6 @@ pub async fn kernel_main(
         smoke::checks(timer, reader),
         async { timer.sleep(SHUTDOWN_TICKS).await },
     )
-    .await
+    .await?;
+    Ok(run::Completed { ready, remote })
 }

@@ -863,6 +863,7 @@ dependencies = [
  "thiserror",
  "uefi",
  "vm-fdt",
+ "wasmos-abi",
  "wat",
  "wshell",
  "x2apic",
@@ -1839,6 +1840,7 @@ dependencies = [
  "ovmf-prebuilt",
  "tempfile",
  "wait-timeout",
+ "wasmos-abi",
 ]
 
 [[package]]

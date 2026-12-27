@@ -7,6 +7,7 @@ use thiserror::Error;
 use uefi::{Status, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
 
+#[cfg(debug_assertions)]
 use super::critical;
 use crate::{kernel_main, log, logln, work};
 
@@ -50,9 +51,10 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
         let result = clock
             .service
             .serve(async move |timer| {
-                let first_ap = startup.start(local, timer, ap_main).await?;
-                kernel_main(timer, Some(pci), first_ap).await?;
-                Ok::<_, KernelError>(())
+                let ready = startup.start(local, timer, ap_main).await?;
+                kernel_main(timer, Some(pci), ready)
+                    .await
+                    .map_err(KernelError::from)
             })
             .await;
         finish(result)
@@ -104,9 +106,10 @@ fn run(
 /// Boot services are gone, so there is no firmware left to return to. Under
 /// QEMU the debug-exit port ends the emulator. Elsewhere, success powers the
 /// machine off and failure halts, leaving the log readable.
-fn finish(result: Result<(), impl Display>) -> ! {
+fn finish(result: Result<crate::run::Completed, impl Display>) -> ! {
     match result {
-        Ok(()) => {
+        Ok(completed) => {
+            completed.report();
             #[cfg(feature = "qemu-exit")]
             // SAFETY: The runner reserves the debug-exit port for this build.
             unsafe {
@@ -115,7 +118,7 @@ fn finish(result: Result<(), impl Display>) -> ! {
             uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
         }
         Err(err) => {
-            logln!("kernel: {err}");
+            logln!("kernel: {err}\n{}", wasmos_abi::boot::FAILED);
             fail()
         }
     }

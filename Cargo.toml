@@ -26,6 +26,7 @@ virtio-rng = ["kernel/virtio-rng"]
 edu = ["kernel/edu"]
 
 [dependencies]
+wasmos-abi = { path = "crates/abi" }
 # Cargo supplies the Arm image to the runner and the PC image to build.rs.
 # Separate dependency kinds let both images use the same kernel package.
 kernel = { path = "crates/kernel", artifact = "bin", target = "aarch64-unknown-uefi", default-features = false }

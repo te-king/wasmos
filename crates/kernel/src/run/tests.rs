@@ -306,3 +306,28 @@ fn a_failed_local_device_check_cancels_and_joins_the_remote_guest() {
         matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.driver == "test")
     );
 }
+
+#[test]
+fn completion_identifies_the_joined_guest_even_with_sparse_cpu_ids() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut run = pin!(supervise(
+        async || pending().await,
+        ready(Ok(())),
+        || spawn(&mailbox, ready(Ok(()))),
+        ready(Ok(())),
+        pending(),
+    ));
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(run.poll(&mut cx), Poll::Ready(Ok(Some(AP)))));
+    let single = pin!(supervise(
+        async || pending().await,
+        ready(Ok(())),
+        || Ok(None),
+        ready(Ok(())),
+        pending(),
+    ));
+    assert!(matches!(single.poll(&mut cx), Poll::Ready(Ok(None))));
+}
