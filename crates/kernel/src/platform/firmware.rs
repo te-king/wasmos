@@ -2,7 +2,12 @@
 //! No firmware pointers or borrows survive the scan.
 
 use core::fmt;
-use uefi::{Guid, guid, table::cfg::ConfigTableEntry as Entry};
+use uefi::{
+    Guid,
+    boot::{MemoryDescriptor, MemoryType, PAGE_SIZE},
+    guid,
+    table::cfg::ConfigTableEntry as Entry,
+};
 
 // EFI_DTB_TABLE_GUID, UEFI configuration table for a flattened device tree.
 const DTB: Guid = guid!("b1b621d5-f19c-41a5-830b-d9152c69aae0");
@@ -19,13 +24,52 @@ pub(crate) struct Tables {
     device_tree: bool,
 }
 
+fn find(entries: &[Entry], guid: Guid) -> Option<usize> {
+    entries
+        .iter()
+        .find(|e| e.guid == guid && !e.address.is_null())
+        .map(|e| e.address.addr())
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn dtb(entries: &[Entry]) -> Option<usize> {
+    find(entries, DTB)
+}
+
+/// Limit individual reads to 16 MiB, including malformed length fields.
+/// Firmware data must fit in a single descriptor, even across page boundaries.
+pub(super) fn contains(d: &MemoryDescriptor, base: usize, len: usize) -> bool {
+    if !matches!(
+        d.ty,
+        MemoryType::ACPI_RECLAIM
+            | MemoryType::ACPI_NON_VOLATILE
+            | MemoryType::BOOT_SERVICES_DATA
+            | MemoryType::RUNTIME_SERVICES_DATA
+            | MemoryType::LOADER_DATA
+    ) || base == 0
+        || len == 0
+        || len > 16 * 1024 * 1024
+        || base < d.phys_start as usize
+    {
+        return false;
+    }
+    let end = d
+        .page_count
+        .checked_mul(PAGE_SIZE as u64)
+        .and_then(|size| d.phys_start.checked_add(size));
+    matches!((base.checked_add(len), end), (Some(limit), Some(end)) if limit <= end as usize)
+}
+
+// A broken extended root should not mask a valid legacy one.
+pub(super) fn rsdps(entries: &[Entry]) -> impl Iterator<Item = usize> {
+    [Entry::ACPI2_GUID, Entry::ACPI_GUID]
+        .into_iter()
+        .filter_map(|guid| find(entries, guid))
+}
+
 impl Tables {
     pub(super) fn scan(entries: &[Entry]) -> Self {
-        let present = |guid| {
-            entries
-                .iter()
-                .any(|e| e.guid == guid && !e.address.is_null())
-        };
+        let present = |guid| find(entries, guid).is_some();
         let acpi = if present(Entry::ACPI2_GUID) {
             Some(Acpi::V2)
         } else if present(Entry::ACPI_GUID) {

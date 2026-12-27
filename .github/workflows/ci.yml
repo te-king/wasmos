@@ -104,6 +104,8 @@ jobs:
           set -o pipefail
           cargo run --locked -- --arch aarch64 | tee target/arm-boot.log
           grep -F 'platform: UEFI acpi=2+' target/arm-boot.log
+          grep -Fx 'platform: devices=ACPI' target/arm-boot.log
+          grep -Ex 'platform: ECAM 0x[0-9a-f]+ buses 0-255' target/arm-boot.log
           grep -Fx 'cpu 0: online (aarch64)' target/arm-boot.log
           grep -Fx 'timer: tick while executor busy' target/arm-boot.log
           grep -Fx 'Hello, world!' target/arm-boot.log
@@ -121,6 +123,9 @@ jobs:
           chmod +x target/qemu-dtb
           cargo run --locked -- --arch aarch64 --qemu target/qemu-dtb | tee target/arm-dtb.log
           grep -Fx 'platform: UEFI acpi=none dtb=true' target/arm-dtb.log
+          grep -Fx 'platform: devices=DTB' target/arm-dtb.log
+          # Both descriptions must identify the same host bridge.
+          test "$(grep '^platform: ECAM ' target/arm-boot.log)" = "$(grep '^platform: ECAM ' target/arm-dtb.log)"
           grep -Fx 'Slept for 5 ticks' target/arm-dtb.log
 
       - name: Boot native AArch64 (release)

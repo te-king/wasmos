@@ -30,7 +30,7 @@ impl BootServices {
     /// for a guest, and the allocator may own the pages just below it.
     pub(crate) fn exit(
         self,
-        enter: impl FnOnce(stack::Top, &'static platform::Hardware) -> ! + 'static,
+        enter: impl FnOnce(stack::Top, &platform::Hardware) -> ! + 'static,
     ) -> ! {
         let platform = platform::discover(&self);
         // SAFETY: Architecture preparation closes its protocols and retains
@@ -42,9 +42,19 @@ impl BootServices {
 
         // SAFETY: Only the bootstrap processor runs. Firmware has released
         // the hardware and interrupts are masked until the kernel takes over.
-        let (console, emergency) = unsafe { arch::early_init(platform.hardware) };
+        let (console, emergency) = unsafe { arch::early_init(&platform.hardware) };
         log::install(console, emergency);
         logln!("platform: UEFI {}", platform.tables);
+
+        logln!("platform: devices={}", platform.source);
+        if let Some(ecam) = platform.ecam {
+            logln!(
+                "platform: ECAM {:#x} buses {}-{}",
+                ecam.base,
+                ecam.first,
+                ecam.last
+            );
+        }
 
         for (base, size) in map.entries().filter_map(free_region) {
             // SAFETY: Both targets retain the firmware's identity mappings.
@@ -52,7 +62,7 @@ impl BootServices {
             // has claimed them since exit. The map itself is runtime data.
             unsafe { memory::claim(base, size) };
         }
-        enter(stack::leak::<{ stack::KERNEL_SIZE }>(), platform.hardware)
+        enter(stack::leak::<{ stack::KERNEL_SIZE }>(), &platform.hardware)
     }
 }
 

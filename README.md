@@ -22,11 +22,25 @@ cargo run --no-default-features -- --cpus 1 --no-virtio-rng
 
 ## Platform discovery
 
-At startup the kernel reports which hardware descriptions UEFI advertises.
-For example, `platform: UEFI acpi=2+ dtb=false` means the firmware supplied
-an ACPI 2 or later entry and no Device Tree. The kernel still uses the
-[PC and virt board layouts](crates/kernel/src/platform/) for early hardware
-setup. It does not yet parse the contents of either table.
+The kernel reads UEFI hardware descriptions before leaving boot services.
+On AArch64 it looks for a PL011 console, GICv2 and virtual timer in ACPI,
+then tries the Device Tree if ACPI lacks a complete description. On x86_64
+it accepts an ACPI 16550 console on COM1 or COM2. The supported
+[board layouts](crates/kernel/src/platform/) supply defaults when discovery
+fails.
+
+The boot log shows which tables were available and which supplied the
+early devices. A QEMU Arm boot can report
+
+```text
+platform: UEFI acpi=2+ dtb=false
+platform: devices=ACPI
+platform: ECAM 0x4010000000 buses 0-255
+```
+
+ECAM is the PCI Express configuration window. Discovery reports the
+window without mapping it. PCI enumeration still uses the x86 configuration
+ports and remains disabled on Arm.
 
 ## PCI drivers
 
