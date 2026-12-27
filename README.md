@@ -24,8 +24,14 @@ cargo run --no-default-features -- --cpus 1 --no-virtio-rng
 
 The x86_64 kernel discovers PCI functions at boot. Each function binds to
 the first compiled-in driver that supports it. A driver can handle multiple
-devices. Unmatched functions are listed and left alone. A missing device
-is fine, while a driver that fails after claiming a device fails the boot.
+devices. Unmatched functions are listed and left alone. Missing devices
+do not fail the boot.
+
+Each matched driver has 500 kernel ticks (nominally five seconds) to
+finish its boot task. The kernel logs each failure immediately with the
+driver name and PCI address. Other devices continue, and the first error
+fails the boot once all tasks finish or time out. The timeout is cooperative.
+Drivers must yield while waiting for hardware.
 
 Cargo features select drivers at build time. Runner options after `--`
 select hardware at boot. The default build includes `virtio-rng` and `edu`.

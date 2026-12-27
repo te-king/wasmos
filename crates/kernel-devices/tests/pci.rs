@@ -635,6 +635,25 @@ fn unconfirmed_reset_retains_the_rings_even_when_bus_mastering_stops() {
 mod binding {
     use super::*;
     use kernel_devices::pci::driver::{self, Driver, Log, Registration};
+    use std::cell::Cell;
+
+    // Advance only when the test asks. Wakes and repeated polls must
+    // never restart a driver's budget.
+    #[derive(Default)]
+    struct Clock(Cell<u64>);
+
+    impl Timer for Clock {
+        async fn within(&self, periods: u64, done: impl Fn() -> bool) -> bool {
+            let end = self.0.get() + periods;
+            while self.0.get() < end {
+                if done() {
+                    return true;
+                }
+                embassy_futures::yield_now().await;
+            }
+            done()
+        }
+    }
 
     fn discover(fake: &'static Fake) -> pci::Found {
         // SAFETY: Each call below uses a fresh fake with its own registers.
@@ -684,10 +703,11 @@ mod binding {
             Registration::new::<Probe>(),
             Registration::new::<driver_virtio_rng::VirtioRng>(),
         ];
+        let clock = Clock::default();
         let mut run = pin!(driver::run(
             [discover(a), discover(b)],
             &drivers,
-            &Now,
+            &clock,
             |_| {}
         ));
         let mut cx = Context::from_waker(Waker::noop());
@@ -695,7 +715,9 @@ mod binding {
         for fake in [a, b] {
             assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
         }
+        // Both probes become ready on the deadline. Completion wins.
         // The real RNG driver would fail on these incomplete fake devices.
+        clock.0.set(driver::STARTUP_TICKS);
         assert!(matches!(run.poll(&mut cx), Poll::Ready(Ok(()))));
     }
 
@@ -720,10 +742,11 @@ mod binding {
             Registration::new::<driver_edu::Edu>(),
             Registration::new::<Probe>(),
         ];
+        let clock = Clock::default();
         let mut run = pin!(driver::run(
             [discover(bad), discover(good)],
             &drivers,
-            &Now,
+            &clock,
             |_| {}
         ));
         let mut cx = Context::from_waker(Waker::noop());
@@ -738,5 +761,97 @@ mod binding {
             err.source.downcast_ref::<driver_edu::Error>(),
             Some(driver_edu::Error::Identification(0))
         ));
+    }
+
+    #[test]
+    fn reports_each_failure_and_returns_the_first() {
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let first = Fake::at(Address::new(0, 0, 2, 0), &[(0, 0x11e8_1234)]);
+        let second = Fake::at(Address::new(0, 0, 3, 0), &[(0, 0x11e8_1234)]);
+        let drivers = [Registration::new::<driver_edu::Edu>()];
+        let run = pin!(driver::run(
+            [discover(first), discover(second)],
+            &drivers,
+            &Now,
+            |line| LOG.lock().unwrap().push(line.to_string())
+        ));
+        let Poll::Ready(Err(err)) = run.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("expected both devices to fail")
+        };
+        assert_eq!(err.address, first.location);
+        let log = LOG.lock().unwrap();
+        for device in [first, second] {
+            let expected = format!(
+                "edu at {}: invalid identification register",
+                device.location
+            );
+            assert_eq!(
+                log.iter().filter(|line| line.contains(&expected)).count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_is_a_driver_error_and_cancels_pending_dma() {
+        let stalled = rng();
+        let drivers = [Registration::new::<driver_virtio_rng::VirtioRng>()];
+        let clock = Clock::default();
+        let mut run = pin!(driver::run([discover(stalled)], &drivers, &clock, |_| {}));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_ne!(stalled.config(COMMAND) & BUS_MASTER, 0);
+        clock.0.set(driver::STARTUP_TICKS);
+        let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
+            panic!("expected a timeout")
+        };
+        assert_eq!(err.address, stalled.location);
+        assert_eq!(err.driver, "virtio-rng");
+        assert!(err.source.is::<driver::StartupTimeout>());
+        assert_eq!(stalled.config(COMMAND) & BUS_MASTER, 0);
+        assert_eq!(stalled.word(5), 0);
+    }
+
+    #[test]
+    fn reports_failure_before_stalled_rng_times_out() {
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let bad = Fake::at(Address::new(0, 0, 2, 0), &[(0, 0x11e8_1234)]);
+        let stalled = rng();
+        let drivers = [
+            Registration::new::<driver_edu::Edu>(),
+            Registration::new::<driver_virtio_rng::VirtioRng>(),
+        ];
+        let clock = Clock::default();
+        let mut run = pin!(driver::run(
+            [discover(stalled), discover(bad)],
+            &drivers,
+            &clock,
+            |line| LOG.lock().unwrap().push(line.to_string())
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_ne!(stalled.config(COMMAND) & BUS_MASTER, 0);
+        assert!(
+            LOG.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("edu at 0000:00:02.0: invalid identification register"))
+        );
+        clock.0.set(driver::STARTUP_TICKS - 1);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_ne!(stalled.config(COMMAND) & BUS_MASTER, 0);
+        clock.0.set(driver::STARTUP_TICKS);
+        let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
+            panic!("stalled device kept boot waiting")
+        };
+        assert_eq!(err.address, bad.location);
+        assert!(err.source.is::<driver_edu::Error>());
+        let log = LOG.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.contains("virtio-rng at 0000:00:00.0: startup timed out"))
+                .count(),
+            1
+        );
     }
 }
