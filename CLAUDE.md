@@ -89,7 +89,7 @@ let startup = match startup {
     Ok(startup) => startup,
     Err(err) => finish(Err(KernelError::Prepare(err))),
 };
-work::init(startup.processors.iter().count());
+work::init(startup.processors.len());
 run(local, task_context, async move {
     let result = clock.service.serve(async move |timer| {
         let ready = startup.start(local, timer, ap_main).await?;
@@ -112,6 +112,7 @@ run(local, task_context, async move {
 - Each mailbox uses an Embassy `Signal` to wake the worker. Notifications may coalesce. The queue and signal use Maitake spinlocks in task context. Interrupts keep using `IrqSignal`. Embassy clones wakers while holding a signal lock, so executor waker clones must remain free of callbacks into these signals.
 - UEFI MP Services only runs code on application processors until boot services are exited, after which the firmware parks them again. So it is only used for discovery. The kernel starts them itself with INIT and startup IPIs.
 - `smp::prepare` gathers everything before `exit()`: the processors, each startable one's IPI destination, and the trampoline page, which is only reserved if there are application processors to start. Any failure there fails the boot, so starting (`Startup::start`, which consumes the `Startup`) can only fail with `Timeout`.
+- Keep the owned UEFI `ProcessorInformation` records in firmware order except for moving the sole BSP to index zero. Assign logical CPU IDs before skipping disabled or unhealthy APs so the runtime and logs agree even when IDs have gaps.
 - A startup IPI starts a processor in real mode at a page below 1 MiB. The trampoline code (`global_asm!`) is copied into that page and takes the processor through protected mode into long mode. It uses the BSP's CR0, CR3, CR4 and EFER (minus PCIDE and LMA, which can't be set yet), then calls `trampoline::enter` on a fresh kernel stack. That switches to the kernel's boot GDT (`gdt::load_boot`), so the processor stops depending on the handoff before it signals arrival, and calls `ap_main(heap)`, whose `Heap<Ap>` carries the id.
 - The trampoline code only addresses memory relative to its page. Its data is a `repr(C)` `Handoff` at a fixed offset in the same page, whose field offsets the assembly gets from `offset_of!` `const` operands.
 - `Startup::start` is async: a loop over the processors to start, one at a time, timing each on the `Timer`. `Armed::launch` consumes the trampoline and writes the next processor's part of the handoff; the processor signals `arrived` once it no longer needs it, and only then does `Launch::land` give the trampoline back. A processor that doesn't arrive within about a second fails the boot, and its launch never gives the trampoline back, since the processor might still turn up and read its handoff.

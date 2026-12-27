@@ -7,7 +7,7 @@
 //! once boot services are exited, with INIT and startup IPIs.
 
 use alloc::vec::Vec;
-use core::{fmt, iter};
+use core::fmt;
 
 use thiserror::Error;
 use uefi::{
@@ -29,25 +29,8 @@ use kernel_time::Timer;
 /// It takes well under one; this is about a second.
 const START_TIMEOUT: u64 = 100;
 
-/// A processor found at boot.
-#[derive(Clone, Copy, Debug)]
-pub struct Processor {
-    /// Local APIC ID, which is how inter-processor interrupts address it.
-    pub apic_id: u64,
-    pub is_enabled: bool,
-    pub is_healthy: bool,
-    pub package: u32,
-    pub core: u32,
-    pub thread: u32,
-}
-
-/// The processors found at boot. There is always exactly one bootstrap
-/// processor, and it comes first, so a processor's position is its id.
-#[derive(Clone, Debug)]
-pub struct Processors {
-    pub bsp: Processor,
-    pub aps: Vec<Processor>,
-}
+/// Owned MP Services records in logical CPU order, with the BSP first.
+pub struct Processors(Vec<ProcessorInformation>);
 
 /// The processors found at boot, and what's needed to start them.
 pub struct Startup {
@@ -89,45 +72,13 @@ pub enum Timeout {
 }
 
 impl Processors {
-    /// All processors, bootstrap processor first, with their ids.
-    pub fn iter(&self) -> impl Iterator<Item = (CpuId, &Processor)> {
-        (0..)
-            .map(CpuId::nth)
-            .zip(iter::once(&self.bsp).chain(&self.aps))
+    /// Include disabled and unhealthy slots when sizing the per-CPU runtime.
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 
-    /// The application processors the kernel can start, with their ids.
-    pub fn startable(&self) -> impl Iterator<Item = (CpuId, &Processor)> {
-        self.iter()
-            .filter(|&(id, ap)| id != CpuId::BSP && ap.is_enabled && ap.is_healthy)
-    }
-}
-
-impl From<&ProcessorInformation> for Processor {
-    fn from(info: &ProcessorInformation) -> Self {
-        Processor {
-            apic_id: info.processor_id,
-            is_enabled: info.is_enabled(),
-            is_healthy: info.is_healthy(),
-            package: info.location.package,
-            core: info.location.core,
-            thread: info.location.thread,
-        }
-    }
-}
-
-impl fmt::Display for Processor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "apic {}, package {} core {} thread {}{}{}",
-            self.apic_id,
-            self.package,
-            self.core,
-            self.thread,
-            if self.is_enabled { "" } else { ", disabled" },
-            if self.is_healthy { "" } else { ", unhealthy" },
-        )
+    fn iter(&self) -> impl Iterator<Item = (CpuId, &ProcessorInformation)> {
+        (0..).map(CpuId::nth).zip(&self.0)
     }
 }
 
@@ -135,13 +86,23 @@ impl fmt::Display for Processor {
 /// the bootstrap processor.
 impl fmt::Display for Processors {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let total = 1 + self.aps.len();
+        let total = self.len();
         let plural = if total == 1 { "" } else { "s" };
-        let enabled = self.iter().filter(|(_, cpu)| cpu.is_enabled).count();
+        let enabled = self.iter().filter(|(_, cpu)| cpu.is_enabled()).count();
         writeln!(f, "smp: {total} processor{plural}, {enabled} enabled")?;
         self.iter().try_for_each(|(id, cpu)| {
             let role = if id == CpuId::BSP { " (bsp)" } else { "" };
-            writeln!(f, "smp: cpu {id}{role}: {cpu}")
+            let loc = &cpu.location;
+            writeln!(
+                f,
+                "smp: cpu {id}{role}: apic {}, package {} core {} thread {}{}{}",
+                cpu.processor_id,
+                loc.package,
+                loc.core,
+                loc.thread,
+                if cpu.is_enabled() { "" } else { ", disabled" },
+                if cpu.is_healthy() { "" } else { ", unhealthy" },
+            )
         })
     }
 }
@@ -151,9 +112,11 @@ impl fmt::Display for Processors {
 pub fn prepare(firmware: &BootServices) -> Result<Startup, PrepareError> {
     let processors = discover(firmware)?;
     let targets = processors
-        .startable()
+        .iter()
+        .skip(1)
+        .filter(|(_, ap)| ap.is_enabled() && ap.is_healthy())
         .map(|(id, ap)| {
-            let apic_id = ap.apic_id;
+            let apic_id = ap.processor_id;
             int::ipi_destination(apic_id)
                 .map(|dest| Target { id, apic_id, dest })
                 .ok_or(PrepareError::Unaddressable { id, apic_id })
@@ -176,19 +139,24 @@ fn discover(_: &BootServices) -> Result<Processors, PrepareError> {
     let mp = boot::open_protocol_exclusive::<MpServices>(handle)?;
 
     let count = mp.get_number_of_processors()?;
-    let infos = (0..count.total)
+    let mut infos = (0..count.total)
         .map(|index| mp.get_processor_info(index))
         .collect::<uefi::Result<Vec<_>>>()?;
 
-    let (bsps, aps): (Vec<_>, Vec<_>) = infos.iter().partition(|info| info.is_bsp());
-    let [bsp] = bsps[..] else {
-        return Err(PrepareError::BspCount(bsps.len()));
-    };
+    bsp_first(&mut infos, ProcessorInformation::is_bsp)?;
+    Ok(Processors(infos))
+}
 
-    Ok(Processors {
-        bsp: bsp.into(),
-        aps: aps.into_iter().map(Processor::from).collect(),
-    })
+/// Move the sole BSP to logical CPU 0 without reordering any APs.
+fn bsp_first<T>(cpus: &mut [T], is_bsp: impl Fn(&T) -> bool) -> Result<(), PrepareError> {
+    let mut bsps = cpus.iter().enumerate().filter(|(_, cpu)| is_bsp(cpu));
+    let (index, _) = bsps.next().ok_or(PrepareError::BspCount(0))?;
+    let extra = bsps.count();
+    if extra != 0 {
+        return Err(PrepareError::BspCount(1 + extra));
+    }
+    cpus[..=index].rotate_right(1);
+    Ok(())
 }
 
 impl Startup {
@@ -253,4 +221,35 @@ async fn start_one(
         }
     }
     launch.land().ok_or(Timeout::Arrival { id, apic_id })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bsp_is_first_and_aps_keep_firmware_order() {
+        for index in 0..4 {
+            let mut cpus = [8, 3, 17, 2];
+            let bsp = cpus[index];
+            let aps: Vec<_> = cpus.iter().copied().filter(|&id| id != bsp).collect();
+            bsp_first(&mut cpus, |&id| id == bsp).unwrap();
+            assert_eq!(cpus[0], bsp);
+            assert_eq!(cpus[1..], aps);
+        }
+    }
+
+    #[test]
+    fn exactly_one_bsp_is_required() {
+        for (mut cpus, expected) in [
+            (alloc::vec![], 0),
+            (alloc::vec![false, false], 0),
+            (alloc::vec![false, true, true, true], 3),
+        ] {
+            assert!(matches!(
+                bsp_first(&mut cpus, |&bsp| bsp),
+                Err(PrepareError::BspCount(count)) if count == expected
+            ));
+        }
+    }
 }
