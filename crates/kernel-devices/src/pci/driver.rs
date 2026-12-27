@@ -39,13 +39,14 @@ pub trait Driver: Sized + 'static {
     }
 }
 
-/// Boot policy is separate from binding a driver. Use `()` to skip checks.
-pub trait Diagnostic<D: Driver> {
+/// A successful check can publish a kernel-chosen interface alongside
+/// the live service. Use `()` to skip checks and publish nothing.
+pub trait Diagnostic<D: Driver, P = ()> {
     fn check(
         device: &mut D,
         address: Address,
         log: Log,
-    ) -> impl Future<Output = Result<(), D::Error>>;
+    ) -> impl Future<Output = Result<P, D::Error>>;
 }
 
 impl<D: Driver> Diagnostic<D> for () {
@@ -64,19 +65,32 @@ pub struct Error {
     pub source: Box<dyn core::error::Error>,
 }
 
-type Service = Pin<Box<dyn Future<Output = Error>>>;
-type Task<'a> = Pin<Box<dyn Future<Output = Result<Service, Error>> + 'a>>;
+struct Service<P> {
+    address: Address,
+    interface: P,
+    task: Pin<Box<dyn Future<Output = Error>>>,
+}
+
+impl<P: Unpin> Future for Service<P> {
+    type Output = Error;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<Error> {
+        self.get_mut().task.as_mut().poll(cx)
+    }
+}
+
+type Task<'a, P> = Pin<Box<dyn Future<Output = Result<Service<P>, Error>> + 'a>>;
 
 /// A table entry erases the concrete driver's future type. Allocate only
 /// for matched functions, never for each candidate during enumeration.
-pub struct Registration<T> {
+pub struct Registration<T, P = ()> {
     name: &'static str,
     supports: fn(&Found) -> bool,
-    start: fn(Found, &T, Log) -> Task<'_>,
+    start: fn(Found, &T, Log) -> Task<'_, P>,
 }
 
-impl<T: Timer> Registration<T> {
-    pub const fn new<D: Driver, C: Diagnostic<D>>() -> Self {
+impl<T: Timer, P: 'static> Registration<T, P> {
+    pub const fn new<D: Driver, C: Diagnostic<D, P>>() -> Self {
         Self {
             name: D::NAME,
             supports: D::supports,
@@ -90,19 +104,22 @@ impl<T: Timer> Registration<T> {
                     };
                     let startup = async {
                         let mut device = D::start(found.claim(), timer).await?;
-                        C::check(&mut device, address, log).await?;
-                        Ok::<_, D::Error>(device)
+                        let interface = C::check(&mut device, address, log).await?;
+                        Ok::<_, D::Error>((device, interface))
                     };
                     // Completion observed on the deadline wins. Never time
                     // out an already running device.
-                    let mut device = match select(startup, timer.sleep(STARTUP_TICKS)).await {
-                        Either::First(Ok(device)) => device,
-                        Either::First(Err(err)) => return Err(failure(Box::new(err))),
-                        Either::Second(()) => return Err(failure(Box::new(StartupTimeout))),
-                    };
-                    let service: Service =
-                        Box::pin(async move { failure(Box::new(device.service().await)) });
-                    Ok(service)
+                    let (mut device, interface) =
+                        match select(startup, timer.sleep(STARTUP_TICKS)).await {
+                            Either::First(Ok(device)) => device,
+                            Either::First(Err(err)) => return Err(failure(Box::new(err))),
+                            Either::Second(()) => return Err(failure(Box::new(StartupTimeout))),
+                        };
+                    Ok(Service {
+                        address,
+                        interface,
+                        task: Box::pin(async move { failure(Box::new(device.service().await)) }),
+                    })
                 })
             },
         }
@@ -111,9 +128,20 @@ impl<T: Timer> Registration<T> {
 
 /// Owns all successfully started devices until the kernel finishes its work.
 #[derive(Default)]
-pub struct Devices(Vec<Service>);
+pub struct Devices<P = ()>(Vec<Service<P>>);
 
-impl Devices {
+impl<P: Clone> Devices<Option<P>> {
+    /// Select by PCI address, independent of discovery and startup order.
+    pub fn first_interface(&self) -> Option<(Address, P)> {
+        self.0
+            .iter()
+            .filter_map(|s| Some((s.address, s.interface.as_ref()?)))
+            .min_by_key(|(address, _)| *address)
+            .map(|(address, interface)| (address, interface.clone()))
+    }
+}
+
+impl<P: Unpin> Devices<P> {
     /// Service all devices until one fails. Stop the failed device and
     /// leave the others with the caller for the rest of shutdown. With no
     /// devices this stays pending. Cancelling the wait preserves services.
@@ -122,16 +150,6 @@ impl Devices {
         drop(self.0.swap_remove(index));
         err
     }
-
-    /// For self-contained work, drop the work future and all devices when
-    /// either side finishes. Use [`Self::next_failure`] when the caller
-    /// must cancel and join jobs on other processors before teardown.
-    pub async fn serve<R>(mut self, work: impl Future<Output = R>) -> Result<R, Error> {
-        match select(self.next_failure(), work).await {
-            Either::First(err) => Err(err),
-            Either::Second(result) => Ok(result),
-        }
-    }
 }
 
 /// Select the first matching registration for each function. Finish scanning
@@ -139,12 +157,12 @@ impl Devices {
 /// stay untouched. Run all matches concurrently on the calling executor.
 /// Service each device as soon as its check passes. Report failures immediately,
 /// then return the first after all starts have completed or timed out.
-pub async fn start<T: Timer>(
+pub async fn start<T: Timer, P: Unpin + 'static>(
     devices: impl IntoIterator<Item = Found>,
-    drivers: &[Registration<T>],
+    drivers: &[Registration<T, P>],
     timer: &T,
     log: Log,
-) -> Result<Devices, Error> {
+) -> Result<Devices<P>, Error> {
     let mut tasks = Vec::new();
     for found in devices {
         log(format_args!("pci: {found}"));

@@ -136,7 +136,9 @@ fn interrupts_wake_startup_and_continue_during_guest_work() {
         panic!("expected both devices");
     };
     live.needs_reset();
-    let run = pin!(devices.serve(async { panic!("work ran after device failure") }));
+    let run = pin!(drive(devices, async {
+        panic!("work ran after device failure")
+    }));
     assert!(matches!(run.poll(&mut cx), Poll::Ready(Err(err)) if err.address == live.location));
     for fake in [live, slow] {
         assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);

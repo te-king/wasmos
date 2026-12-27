@@ -2,6 +2,9 @@
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::rc::{Rc, Weak};
 use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Read, ReadExactError};
 use kernel_devices::{
@@ -22,6 +25,8 @@ const MAX_CHUNK: usize = 4096;
 pub enum Error {
     #[error("not a modern virtio entropy device")]
     WrongDevice,
+    #[error("entropy device stopped")]
+    Stopped,
     #[error(transparent)]
     Virtio(#[from] virtio::Error),
     #[error(transparent)]
@@ -54,7 +59,7 @@ impl From<FillError> for Error {
 }
 
 pub struct VirtioRng {
-    entropy: Entropy,
+    entropy: Rc<Entropy>,
     interrupt: Interrupt,
 }
 
@@ -63,7 +68,7 @@ impl Driver for VirtioRng {
     type Error = Error;
 
     fn supports(found: &Found) -> bool {
-        supports(found)
+        virtio::is(found, virtio::Id::Rng)
     }
 
     async fn start(function: Function, timer: &impl Timer) -> Result<Self, Error> {
@@ -75,7 +80,7 @@ impl Driver for VirtioRng {
             .negotiate()?
             .queue(QUEUE_SIZE)?;
         Ok(Self {
-            entropy: Entropy(prepared.start()),
+            entropy: Rc::new(Entropy(prepared.start())),
             interrupt,
         })
     }
@@ -94,31 +99,41 @@ impl VirtioRng {
         &mut self,
         work: impl AsyncFnOnce(&Entropy) -> T,
     ) -> Result<T, Error> {
-        let service = self.interrupt.serve(|| self.entropy.0.finish());
-        match select(work(&self.entropy), service).await {
+        let entropy = self.entropy.clone();
+        match select(work(&entropy), self.service()).await {
             Either::First(output) => Ok(output),
-            Either::Second(broken) => Err(broken.into()),
+            Either::Second(err) => Err(err),
         }
+    }
+
+    /// Publish a BSP-local reader without keeping the DMA queue alive.
+    /// The registered driver remains the only interrupt consumer.
+    pub fn reader(&self) -> Reader {
+        Reader(Rc::downgrade(&self.entropy))
     }
 }
 
-/// Whether this driver is for `found`.
-pub fn supports(found: &Found) -> bool {
-    virtio::is(found, virtio::Id::Rng)
+/// A local reader for use alongside the registered device service.
+/// An idle handle does not own the queue. The supervisor must cancel a
+/// pending read when the service fails, releasing its temporary borrow.
+#[derive(Clone)]
+pub struct Reader(Weak<Entropy>);
+
+impl ErrorType for Reader {
+    type Error = Error;
 }
 
-/// Runs `work` with the entropy device `function`, serving its interrupts
-/// meanwhile, and returns what `work` returns. On exit the driver attempts
-/// to stop the device, retaining DMA memory if shutdown cannot be confirmed.
-pub async fn serve<T>(
-    function: Function,
-    timer: &impl Timer,
-    work: impl AsyncFnOnce(&Entropy) -> T,
-) -> Result<T, Error> {
-    VirtioRng::start(function, timer)
-        .await?
-        .with_entropy(work)
-        .await
+impl Read for Reader {
+    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
+        let queue = self.0.upgrade().ok_or(Error::Stopped)?;
+        queue.as_ref().read(dst).await
+    }
+
+    async fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), ReadExactError<Error>> {
+        // Delegate the whole read so short completions reuse the DMA buffer.
+        let queue = self.0.upgrade().ok_or(Error::Stopped)?;
+        queue.as_ref().read_exact(dst).await
+    }
 }
 
 /// A running entropy device. Use [`Entropy::random`] for a fixed-size

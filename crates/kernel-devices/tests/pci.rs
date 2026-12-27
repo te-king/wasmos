@@ -414,11 +414,23 @@ fn transport_rejects_unrelated_and_legacy_ids_before_reset() {
     }
 }
 
+async fn with_test_entropy_reader<T>(
+    function: Function,
+    timer: &impl Timer,
+    work: impl AsyncFnOnce(&driver_virtio_rng::Entropy) -> T,
+) -> Result<T, driver_virtio_rng::Error> {
+    use kernel_devices::pci::driver::Driver;
+    driver_virtio_rng::VirtioRng::start(function, timer)
+        .await?
+        .with_entropy(work)
+        .await
+}
+
 #[test]
 fn wrong_device_is_rejected_before_setup() {
     let fake = rng();
     fake.config.lock().unwrap()[0] = 0x1042_1AF4;
-    let run = pin!(driver_virtio_rng::serve(fake.claim(), &Now, async |_| ()));
+    let run = pin!(with_test_entropy_reader(fake.claim(), &Now, async |_| ()));
     assert!(matches!(
         run.poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Err(driver_virtio_rng::Error::WrongDevice))
@@ -444,7 +456,7 @@ impl Fake {
 #[test]
 fn config_interrupt_ends_pending_request_and_stops_dma() {
     let fake = rng();
-    let mut run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
         async |entropy| { entropy.random::<1>().await }
@@ -493,7 +505,7 @@ unsafe fn complete(fake: &Fake, bytes: &[u8], capacity: u32) -> usize {
 #[test]
 fn embedded_reader_returns_short_reads_and_reuses_dma_for_exact_reads() {
     let fake = rng();
-    let mut run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
         async |mut reader| {
@@ -527,7 +539,7 @@ fn embedded_reader_returns_short_reads_and_reuses_dma_for_exact_reads() {
 #[test]
 fn read_waits_for_a_cancelled_request_without_exposing_the_callers_slice() {
     let fake = rng();
-    let mut run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
         async |mut reader| {
@@ -569,7 +581,7 @@ fn read_waits_for_a_cancelled_request_without_exposing_the_callers_slice() {
 #[test]
 fn read_exact_waits_behind_another_reader_and_handles_short_completions() {
     let fake = rng();
-    let mut run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
         async |mut reader| {
@@ -606,7 +618,7 @@ fn read_exact_waits_behind_another_reader_and_handles_short_completions() {
 #[test]
 fn empty_device_completion_is_an_error_not_end_of_stream() {
     let fake = rng();
-    let mut run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
         async |mut reader| { reader.read(&mut [0; 1]).await.unwrap_err().kind() }
@@ -625,7 +637,7 @@ fn empty_device_completion_is_an_error_not_end_of_stream() {
 #[test]
 fn one_slot_reuses_the_buffer_and_truncates_the_last_completion() {
     let fake = rng();
-    let mut run = pin!(driver_virtio_rng::serve(
+    let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
         async |entropy| {
@@ -674,11 +686,24 @@ fn unconfirmed_reset_retains_the_rings_even_when_bus_mastering_stops() {
 }
 
 mod binding {
+    mod reader;
     mod service;
 
     use super::*;
     use kernel_devices::pci::driver::{self, Diagnostic, Driver, Log, Registration};
     use std::cell::Cell;
+
+    // Mirror the supervisor's service-first ordering for local test work.
+    async fn drive<P: Unpin, R>(
+        mut devices: driver::Devices<P>,
+        work: impl Future<Output = R>,
+    ) -> Result<R, driver::Error> {
+        use embassy_futures::select::{Either, select};
+        match select(devices.next_failure(), work).await {
+            Either::First(err) => Err(err),
+            Either::Second(result) => Ok(result),
+        }
+    }
 
     // Advance only when the test asks. Wakes and repeated polls must
     // never restart a driver's budget.
@@ -988,7 +1013,7 @@ mod binding {
         let Poll::Ready(Ok(devices)) = start.poll(&mut cx) else {
             panic!("diagnostic did not complete");
         };
-        let mut run = pin!(devices.serve(async {
+        let mut run = pin!(drive(devices, async {
             embassy_futures::yield_now().await;
             assert_ne!(fake.config(COMMAND) & BUS_MASTER, 0);
             42
@@ -1015,7 +1040,7 @@ mod binding {
         let fake = rng();
         {
             let devices = start_without_checks(fake);
-            let run = pin!(devices.serve(std::future::pending::<()>()));
+            let run = pin!(drive(devices, std::future::pending::<()>()));
             assert!(
                 run.poll(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
@@ -1030,7 +1055,7 @@ mod binding {
     fn interrupt_after_startup_fails_service_and_stops_dma() {
         let fake = rng();
         let devices = start_without_checks(fake);
-        let mut run = pin!(devices.serve(std::future::pending::<()>()));
+        let mut run = pin!(drive(devices, std::future::pending::<()>()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
         fake.needs_reset();
