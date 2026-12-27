@@ -79,8 +79,14 @@ Other checks keep their original deadlines. The first error fails the boot
 once all checks finish or time out.
 
 After successful startup, the same device services run alongside the guest
-shells. A device fault during guest execution fails the run. The kernel
-drops the devices when work finishes, on failure or on cancellation.
+shells. A failed device stops immediately. A device fault or guest trap
+ends the run and cancels any remaining guest, even if it is asleep. The
+kernel keeps healthy devices running until the remote processor confirms
+that it has dropped the guest. Later faults are logged separately.
+
+Cancellation is cooperative. If the remote processor fails to acknowledge
+within 100 ticks of cancellation, the kernel panics with the original error
+and the unresponsive CPU number.
 
 Cargo features select drivers at build time. Runner options after `--`
 select hardware at boot. The default build includes `virtio-rng` and `edu`.

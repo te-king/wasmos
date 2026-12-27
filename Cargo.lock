@@ -700,6 +700,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
 
 [[package]]
+name = "futures-task"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
+
+[[package]]
+name = "futures-util"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "generator"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -832,6 +849,8 @@ dependencies = [
  "driver-virtio-rng",
  "embassy-futures",
  "fdt",
+ "futures-channel",
+ "futures-util",
  "kernel-devices",
  "kernel-interrupts",
  "kernel-runtime",
@@ -843,6 +862,7 @@ dependencies = [
  "thiserror",
  "uefi",
  "vm-fdt",
+ "wat",
  "wshell",
  "x2apic",
  "x86_64",

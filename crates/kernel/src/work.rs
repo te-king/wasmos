@@ -1,12 +1,11 @@
 //! Per-CPU executor loops and work for other processors.
 //!
 //! Each application processor has a mailbox of jobs, which its executor
-//! runs one at a time ([`serve`]). [`spawn_on`] hands a future to one of
-//! them, and gives back a [`JoinHandle`] to await its output.
+//! runs one at a time ([`serve`]).
 
 use core::convert::Infallible;
 
-use kernel_runtime::{Executor, JoinHandle, Mailbox, Runtime};
+use kernel_runtime::{Executor, Mailbox, Runtime};
 use spin::Once;
 
 use crate::arch::{self, CpuId, WakeTarget};
@@ -56,10 +55,11 @@ pub async fn wait_for_worker(cpu: CpuId, timer: &kernel_time::Timer) -> bool {
 
 /// Runs `future` on processor `cpu`, after the jobs already handed to it.
 /// Returns a handle to await its output, or `None` if the mailbox is closed.
+#[cfg(debug_assertions)]
 pub fn spawn_on<T: Send + 'static>(
     cpu: CpuId,
     future: impl Future<Output = T> + Send + 'static,
-) -> Option<JoinHandle<T>> {
+) -> Option<kernel_runtime::JoinHandle<T>> {
     mailbox(cpu)?.spawn(future)
 }
 
@@ -77,6 +77,7 @@ pub async fn serve(cpu: CpuId) -> Infallible {
         .await
 }
 
-fn mailbox(cpu: CpuId) -> Option<&'static Mailbox> {
+/// The BSP uses the mailbox to submit a cancellable guest to a ready AP.
+pub fn mailbox(cpu: CpuId) -> Option<&'static Mailbox> {
     RUNTIME.get()?.mailbox(cpu.index())
 }
