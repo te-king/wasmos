@@ -53,6 +53,14 @@ pub unsafe trait Platform: Sync {
 
 /// The kernel's timer.
 pub trait Timer {
+    /// Wait for the full number of periods. Clocks with a one-shot alarm
+    /// can override this to avoid waking the executor every tick.
+    fn sleep(&self, periods: u64) -> impl Future<Output = ()> {
+        async move {
+            self.within(periods, || false).await;
+        }
+    }
+
     /// Waits for `done` to return true, checking it regularly. Returns false
     /// if it still hasn't after at least `periods` timer periods, each about
     /// 10 ms.

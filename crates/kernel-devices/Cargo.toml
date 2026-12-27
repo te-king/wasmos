@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+embassy-futures = "0.1.2"
 pci_types = "0.10.1"
 virtio-spec = { version = "0.5", features = ["pci", "zerocopy"] }
 zerocopy = { version = "0.8.66", default-features = false }
@@ -13,5 +14,6 @@ thiserror = { version = "2.0.21", default-features = false }
 virtqueue = { path = "../virtqueue" }
 
 [dev-dependencies]
+driver-edu = { path = "../../drivers/edu" }
 embedded-io-async = "0.7"
-driver-virtio-rng = { path = "../driver-virtio-rng" }
+driver-virtio-rng = { path = "../../drivers/virtio-rng" }

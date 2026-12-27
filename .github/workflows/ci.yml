@@ -38,7 +38,7 @@ jobs:
           cargo clippy --locked -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi --all-targets -- -D warnings
-          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
+          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
 
       # Host tests include WebAssembly guests, driver fakes and runtime checks.
       - name: Test
@@ -46,7 +46,7 @@ jobs:
           # Keep the runner's kernel artifact and the host tests' std
           # critical-section implementation in separate Cargo invocations.
           cargo test --locked -p wasmos
-          cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
+          cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm
           # The kernel has no host test harness. Test its page walk separately.
           rustc --edition=2024 --test crates/kernel/src/arch/x86_64/pci/paging.rs -o target/test-paging
           target/test-paging
@@ -56,16 +56,32 @@ jobs:
 
       # Fails if the kernel panics, reports failure, or hangs past the
       # runner's timeout.
-      - name: Boot kernel
-        run: cargo run --locked
+      - name: Bind multiple PCI devices with the default kernel
+        run: |
+          set -o pipefail
+          cargo run --locked -- --edu --edu | tee target/pci-boot.log
+          test "$(grep -c '^entropy:' target/pci-boot.log)" = 1
+          test "$(grep -c '^edu: .*liveness passed' target/pci-boot.log)" = 2
+
+      - name: Boot the same kernel without the entropy device
+        run: |
+          set -o pipefail
+          cargo run --locked -- --no-virtio-rng --edu | tee target/edu-boot.log
+          grep -F 'liveness passed' target/edu-boot.log
+          test "$(grep -c '^entropy:' target/edu-boot.log)" = 0
 
       # wasmi uses a different dispatch loop when optimised, so boot that
       # build too.
       - name: Boot kernel (release)
         run: cargo run --locked --release
 
-      - name: Boot kernel (no optional PCI drivers)
-        run: cargo run --locked --no-default-features
+      - name: Enumerate devices with no compiled-in PCI drivers
+        run: |
+          set -o pipefail
+          cargo run --locked --no-default-features -- --edu | tee target/no-drivers.log
+          grep -F '1234:11e8' target/no-drivers.log
+          grep -F '1af4:1044' target/no-drivers.log
+          test "$(grep -c '^pci: .* -> ' target/no-drivers.log)" = 0
 
       - name: Boot a single CPU without the entropy device
         run: cargo run --locked --no-default-features -- --cpus 1 --no-virtio-rng

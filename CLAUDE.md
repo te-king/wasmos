@@ -15,6 +15,8 @@ cargo run -- --arch aarch64 # single-CPU Arm virt with GICv2 (needs qemu-system-
 cargo run -- --help         # clap options for architecture, machine, firmware and timeout
 cargo run -- --cpus 1       # try the single-processor path
 cargo run --no-default-features  # without optional PCI drivers
+cargo run -- --edu --edu  # bind two EDU cards and one entropy device
+cargo run -- --no-virtio-rng --edu  # same kernel without the entropy device
 cargo run --release        # wasmi uses a different dispatch loop when optimised; check both
 WASMOS_TIMEOUT=10 cargo run  # QEMU is killed after N seconds (default 60, 0 = no limit)
 ```
@@ -31,7 +33,7 @@ cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D 
 cargo clippy -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi --all-targets -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
 ```
 
 ### Testing
@@ -40,12 +42,12 @@ The kernel binary has no unit-test harness. The libraries run host tests with fa
 
 ```sh
 cargo test -p wasmos  # run separately to avoid unifying critical-section restore types
-cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
+cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
 
-For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. The futures `kernel_main` joins (e.g. `tick_task`, and `drivers::run`, which fails without a virtio-rng device if that driver is built in) act as boot-time smoke tests.
+For the rest, the test is booting: after formatting and clippy, CI (`.github/workflows/ci.yml`) runs `cargo build --locked` and `cargo run --locked`, which fails on any kernel panic, reported failure or hang. CI checks that the expected drivers ran, including multiple instances. Unmatched PCI functions and absent devices are normal. A failed driver makes the boot fail.
 
 To check a specific behaviour, temporarily inject code and boot, then revert. Examples used here: a `panic!` to test the failure path, a read from an unmapped address (e.g. `0x7000_0000_0000`) or `mov rsp, <unmapped>; push rax` to test fault reports and the double-fault stack, a `hlt` loop with a short `WASMOS_TIMEOUT` to test hangs, `asm!("int 32")` to fire the timer handler, a bad pointer passed to `wlib::sys::wasmos_print` from wshell to test guest traps, a `loop {}` in wshell to check that the other futures still finish while a guest runs, and not setting `arrived` in `trampoline::enter` to test the processor startup timeout. Use `cargo run -- --cpus 1` to exercise the single-CPU path. See `README.md` for more runner configurations.
 
@@ -142,12 +144,13 @@ run(local, task_context, async move {
 - `arch/x86_64/critical.rs` supplies the global `critical-section` hooks required when linking Embassy Sync on UEFI. They mask interrupts and use the unique GS base installed by `cpu::init` for nested ownership across CPUs. Keep them out of early startup, NMI and fault handlers. Debug boots exercise interrupt restoration on every processor. When an AP is available it holds the global section until the BSP observes contention, then both check ownership and interrupt restoration.
 - Data shared across CPUs and interrupt handlers goes behind a `kernel_interrupts::IrqMutex`. It masks local interrupts around an Embassy Sync blocking mutex with a per-lock Maitake spinlock. Debug boots check interrupt restoration on each CPU and exercise `try_with` against a lock held by an AP when available. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`mem.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
 
-### Device drivers (`crates/kernel-devices`, `crates/driver-*`, `crates/virtqueue`, `drivers.rs`)
+### Device drivers (`crates/kernel-devices`, `drivers/*`, `crates/virtqueue`, `drivers.rs`)
 The rule is that whoever can stop a device owns all the memory it can reach. A borrow can't guarantee that, since safe code can leak a future, and the device would then keep writing to freed memory.
 
-- **Platform drivers** run without PCI discovery or allocation. The x86_64 boot sequence opens COM1 through `driver-uart16550` and installs both its normal TTY and its bounded emergency writer. The runner enables the kernel's `qemu-exit` feature even with `--no-default-features`. Only enable it when the debug-exit port is reserved. The runner and kernel share the port and status codes through `driver-qemu-exit`.
+- **Platform drivers** run without PCI discovery or allocation. AArch64 uses the firmware-configured PL011 via `driver-pl011`. On x86_64, `driver-pci-config` owns the configuration port pair and serializes each selector and data transaction. The x86_64 boot sequence opens COM1 through `driver-uart16550` and installs both its normal TTY and its bounded emergency writer. The runner enables the kernel's `qemu-exit` feature even with `--no-default-features`. Only enable it when the debug-exit port is reserved. The runner and kernel share the port and status codes through `driver-qemu-exit`.
 - **PCI drivers:** each driver is its own crate, which depends on `kernel-devices` (PCI, virtio transport) and never on the kernel. What those need from the kernel comes through two traits: `Platform` (configuration space, mapping, DMA, interrupts; `unsafe` to implement) and `Timer`.
-- **Adding a PCI driver:** make `crates/driver-<name>`, add it to the kernel as an optional dependency behind a feature, forward that feature from the root `Cargo.toml` (its kernel dependency has default features off), and run it from `crates/kernel/src/drivers.rs`. Every combination must build without warnings; CI checks all and none.
+- **Adding a PCI driver**. Create `drivers/<name>` with package name `driver-<name>`, implement `kernel_devices::pci::driver::Driver`, gate the optional kernel dependency with a feature and forward it from the root. Add a `Registration::new` entry in `crates/kernel/src/drivers.rs`. The workspace includes `drivers/*` and CI selects `driver-*` packages automatically.
+- **Runtime binding**. The first matching registration wins. The registry collects one pinned task per matched PCI function before any device is claimed. Embassy polls them together on the BSP. Each task races a one-shot alarm for 500 full ticks. Drivers must yield while waiting and tolerate cancellation. Log every failure immediately with the driver name and PCI address and return the first error after draining all tasks. No other driver retries a claimed device. EDU uses only the first two registers in BAR 0. It needs neither DMA nor interrupts.
 - **Finding and claiming:** `start_clock` makes the only `PciRoot` (`unsafe`, which is also where the firmware's BAR addresses are taken on trust). `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.
 - **Registers:** The unsafe `Function::registers` requires control of logical aliases across capabilities. It hands out each range of a BAR once, as a `safe-mmio` `UniqueMmioPointer`, after checking its bounds, alignment and mapping. Everything a device says about itself (offsets, lengths, indices) is checked before use. Registers that hold addresses stay private to the transport.
 - **DMA:** `Function::start_dma` is `unsafe`, and only `virtio::Stopped` calls it. Drivers use `virtqueue`, whose `Running` owns the rings and every buffer in flight, stops the device when dropped, and leaks the memory if the device won't stop. Buffers go in whole and come back in a `Filled`, so dropping a request is always safe: the queue keeps the buffer until the device returns it.
@@ -155,8 +158,8 @@ The rule is that whoever can stop a device owns all the memory it can reach. A b
 - **Entropy:** `&Entropy` implements `embedded_io_async::Read`. Nonempty reads wait for capacity with the FIFO semaphore in `Running::fill_wait`. Each descriptor stays reserved until both the device and the caller release it. `Running::fill` and `random::<N>()` still report a full queue immediately. Exact reads and `random::<N>()` reuse a bounded DMA allocation across short responses. The device never sees the caller's slice.
 - **Set-up order** is a chain of typestates, like booting: `virtio::Reset`, `Negotiated`, then `Prepared`. `Prepared::start` safely pairs the stopped transport with its negotiated queue. The low-level `Running::start` is unsafe because the caller must establish queue size and DMA compatibility.
 - **Interrupts** are MSI-X only, on vectors 48 to 63, which are never reused, so a late interrupt can't reach another driver. The handler only raises the vector's `IrqSignal`. `Interrupt::serve` runs a driver's service function first and then after every interrupt, so an event can't be missed.
-- **A driver** is a scoped `serve(function, timer, async |device| ...)`, like `kernel_time::Clock::serve`: it serves the interrupts while the work runs, and retains DMA memory if shutdown cannot be confirmed.
-- **Limits so far:** one queue per device, of single device-writable buffers; modern virtio devices only; no IOMMU. Shared driver traits should wait for a second driver to show what's common.
+- **The entropy driver** uses a scoped `serve(function, timer, async |device| ...)`, like `kernel_time::Clock::serve`: it serves the interrupts while the work runs, and retains DMA memory if shutdown cannot be confirmed.
+- **Limits so far:** one queue per device, of single device-writable buffers; modern virtio devices only; no IOMMU.
 
 ### Dependency notes
 - With `embassy-executor` 0.10.0 and `embassy-time-queue-utils` 0.3.2, Miri flags the first integrated timer registration in `TaskRef::timer_queue_item` (Stacked Borrows) or the write to `expires_at` (Tree Borrows). Recheck upgrades with `cargo miri test --locked -p kernel-time full_periods_and_coalesced_ticks` and again with `MIRIFLAGS="-Zmiri-tree-borrows"`.

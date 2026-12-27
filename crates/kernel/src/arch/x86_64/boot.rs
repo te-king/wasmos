@@ -183,6 +183,9 @@ impl Interrupts<Bsp> {
         unsafe { int::start_timer(self.1) };
         let pci = Box::leak(Box::new(Pci {
             target: WakeTarget::current(self.1),
+            // SAFETY: The BSP owns both config ports after firmware exit.
+            // This is the only handle and all CPUs run in kernel mode.
+            config: unsafe { driver_pci_config::ConfigPorts::open() },
         }));
         // SAFETY: Consuming the token means this runs once. The firmware has
         // placed the devices, and left them alone since `exit`.

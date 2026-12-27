@@ -146,6 +146,10 @@ impl Timer {
 }
 
 impl kernel_devices::Timer for Timer {
+    fn sleep(&self, periods: u64) -> impl Future<Output = ()> {
+        Timer::sleep(self, periods)
+    }
+
     fn within(&self, periods: u64, done: impl Fn() -> bool) -> impl Future<Output = bool> {
         Timer::within(self, periods, done)
     }

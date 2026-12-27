@@ -6,7 +6,10 @@ use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Read, ReadExactError};
 use kernel_devices::{
     Timer,
-    pci::{Found, Function},
+    pci::{
+        Found, Function,
+        driver::{Driver, Log},
+    },
     virtio,
 };
 use thiserror::Error;
@@ -50,6 +53,34 @@ impl From<FillError> for Error {
             FillError::Full(buffer) => Self::Full(buffer),
             FillError::Unreachable(_) => Self::Dma(DmaError::Unreachable),
         }
+    }
+}
+
+pub struct VirtioRng;
+
+impl Driver for VirtioRng {
+    const NAME: &'static str = "virtio-rng";
+    type Error = Error;
+
+    fn supports(found: &Found) -> bool {
+        supports(found)
+    }
+
+    /// Exercise two reads concurrently when the queue permits.
+    async fn run(function: Function, timer: &impl Timer, log: Log) -> Result<(), Error> {
+        use embassy_futures::join::join;
+
+        let (a, b) = serve(function, timer, async |entropy| {
+            if entropy.capacity() == 1 {
+                (entropy.random().await, entropy.random().await)
+            } else {
+                join(entropy.random(), entropy.random()).await
+            }
+        })
+        .await?;
+        let (a, b) = (u128::from_le_bytes(a?), u128::from_le_bytes(b?));
+        log(format_args!("entropy: {a:032x} {b:032x}"));
+        Ok(())
     }
 }
 

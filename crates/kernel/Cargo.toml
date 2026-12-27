@@ -4,10 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["virtio-rng"]
+default = ["virtio-rng", "edu"]
 # Device drivers.
 qemu-exit = ["dep:driver-qemu-exit"]
 virtio-rng = ["dep:driver-virtio-rng"]
+edu = ["dep:driver-edu"]
 
 [dependencies]
 uefi = "0.41.0"
@@ -22,14 +23,16 @@ kernel-time = { path = "../kernel-time" }
 kernel-wasm = { path = "../kernel-wasm" }
 
 # device drivers
-driver-virtio-rng = { path = "../driver-virtio-rng", optional = true }
+driver-edu = { path = "../../drivers/edu", optional = true }
+driver-virtio-rng = { path = "../../drivers/virtio-rng", optional = true }
 
 # os applications
 wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknown" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-driver-uart16550 = { path = "../driver-uart16550" }
-driver-qemu-exit = { path = "../driver-qemu-exit", optional = true }
+driver-pci-config = { path = "../../drivers/pci-config" }
+driver-uart16550 = { path = "../../drivers/uart16550" }
+driver-qemu-exit = { path = "../../drivers/qemu-exit", optional = true }
 critical-section = { version = "1.2", features = ["restore-state-u8"] }
 x2apic = "0.5.0"
 x86_64 = "0.15.5"
@@ -37,4 +40,4 @@ x86_64 = "0.15.5"
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu = { version = "12", features = ["critical-section-single-core"] }
 arm-gic = "0.11"
-arm-pl011-uart = { version = "0.6", default-features = false }
+driver-pl011 = { path = "../../drivers/pl011" }

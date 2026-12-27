@@ -7,6 +7,8 @@
 //! can't access memory until its driver has answered for the addresses it
 //! was given.
 
+pub mod driver;
+
 use alloc::vec::Vec;
 use core::{array, fmt, iter, ops::Range, ptr::NonNull};
 

@@ -93,7 +93,11 @@ struct Options {
     #[arg(long, value_name = "TYPE", value_parser = NonEmptyStringValueParser::new())]
     machine: Option<String>,
 
-    /// Omit the entropy device. The bundled x86_64 kernel then needs --no-default-features.
+    /// Add a QEMU EDU PCI card. Repeat for multiple cards.
+    #[arg(long, action = clap::ArgAction::Count)]
+    edu: u8,
+
+    /// Omit the entropy device without changing the compiled-in drivers.
     #[arg(long)]
     no_virtio_rng: bool,
 
@@ -174,10 +178,9 @@ impl Options {
             {
                 bail!("the bundled AArch64 kernel requires --machine virt and --cpus 1");
             }
-        } else if self.no_virtio_rng && self.kernel.is_none() && cfg!(feature = "virtio-rng") {
-            bail!(
-                "the bundled x86_64 kernel requires virtio-rng. Use cargo run --no-default-features -- --no-virtio-rng"
-            );
+            if self.edu != 0 {
+                bail!("the bundled AArch64 kernel does not yet support PCI drivers");
+            }
         }
         Ok(())
     }
@@ -256,6 +259,9 @@ impl Options {
         }
         if !self.no_virtio_rng && !self.bundled_arm() {
             qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
+        }
+        for _ in 0..self.edu {
+            qemu.args(["-device", "edu"]);
         }
         let disk = format!("format=raw,file=fat:rw:{}", drive_path(&drive.join("disk")));
         match self.arch {

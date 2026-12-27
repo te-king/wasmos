@@ -1,0 +1,76 @@
+//! QEMU EDU PCI card. Exercise the identification and liveness registers
+//! without enabling interrupts or bus mastering.
+//! <https://www.qemu.org/docs/master/specs/edu.html>
+#![no_std]
+
+use kernel_devices::{
+    Timer,
+    pci::{
+        self, Found, Function,
+        driver::{Driver, Log},
+    },
+};
+use safe_mmio::{
+    field,
+    fields::{ReadPure, ReadPureWrite},
+};
+
+const ID: (u16, u16) = (0x1234, 0x11e8);
+
+#[repr(C)]
+struct Registers {
+    identification: ReadPure<u32>,
+    liveness: ReadPureWrite<u32>,
+}
+
+// SAFETY: All bit patterns are valid for the two 32-bit registers.
+unsafe impl pci::Registers for Registers {}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("not an EDU device")]
+    WrongDevice,
+    #[error(transparent)]
+    Pci(#[from] pci::Error),
+    #[error("invalid identification register {0:#010x}")]
+    Identification(u32),
+    #[error("liveness check failed")]
+    Liveness,
+}
+
+pub struct Edu;
+
+impl Driver for Edu {
+    const NAME: &'static str = "edu";
+    type Error = Error;
+
+    fn supports(found: &Found) -> bool {
+        found.id() == ID
+    }
+
+    async fn run(mut function: Function, _: &impl Timer, log: Log) -> Result<(), Error> {
+        if function.id() != ID {
+            return Err(Error::WrongDevice);
+        }
+        // SAFETY: On EDU the first eight bytes of BAR 0 contain only the
+        // identification and liveness registers. Neither controls DMA or IRQs.
+        let mut regs = unsafe { function.registers::<Registers>(0, 0)? };
+        let id = field!(regs, identification).read();
+        if id as u16 != 0xed {
+            return Err(Error::Identification(id));
+        }
+        let mut live = field!(regs, liveness);
+        for value in [0x55aa_33cc, 0xaa55_cc33] {
+            live.write(value);
+            if live.read() != !value {
+                return Err(Error::Liveness);
+            }
+        }
+        log(format_args!(
+            "edu: version {}.{}, liveness passed",
+            id >> 24,
+            (id >> 16) & 0xff
+        ));
+        Ok(())
+    }
+}
