@@ -142,6 +142,26 @@ fn tree_with_msi(parent: u32, coherent: bool) -> Vec<u8> {
         }
         f.end_node(n).unwrap();
     }
+    let psci = f.begin_node("psci").unwrap();
+    f.property_string("compatible", "arm,psci-0.2").unwrap();
+    f.property_string("method", "hvc").unwrap();
+    f.end_node(psci).unwrap();
+    let cpus = f.begin_node("cpus").unwrap();
+    f.property_u32("#address-cells", 2).unwrap();
+    f.property_u32("#size-cells", 0).unwrap();
+    for (name, id, status) in [
+        ("cpu@101", 0x101, "disabled"),
+        ("cpu@102", 0x102, "fail"),
+        ("cpu@0", 0, "okay"),
+    ] {
+        let cpu = f.begin_node(name).unwrap();
+        f.property_string("device_type", "cpu").unwrap();
+        f.property_string("enable-method", "psci").unwrap();
+        f.property_string("status", status).unwrap();
+        f.property_u64("reg", id).unwrap();
+        f.end_node(cpu).unwrap();
+    }
+    f.end_node(cpus).unwrap();
     let timer = f.begin_node("timer").unwrap();
     f.property_string("compatible", "arm,armv8-timer").unwrap();
     f.property_array_u32("interrupts", &[1, 13, 4, 1, 14, 4, 1, 10, 4])
@@ -308,4 +328,55 @@ fn acpi_io_remapping_disables_direct_dma() {
         let tables = acpi(&bytes).unwrap();
         assert_eq!(Virt::from_acpi(&tables).unwrap().msi.is_some(), supported);
     }
+}
+
+#[test]
+fn device_tree_starts_only_usable_cpus_with_psci_hvc() {
+    let mut blob = tree();
+    let (board, _) = dtb(&blob).unwrap();
+    assert_eq!(board.processors.secondaries(0), [0x101]);
+    let method = blob.windows(4).position(|w| w == b"hvc\0").unwrap();
+    blob[method..method + 3].copy_from_slice(b"smc");
+    assert!(dtb(&blob).unwrap().0.processors.secondaries(0).is_empty());
+}
+
+#[test]
+fn madt_needs_a_valid_psci_conduit_and_enabled_cpus() {
+    let mut data = [0; 1280];
+    data[..1024].copy_from_slice(&image());
+    // Add the FADT to XSDT and move the MADT to fit a second GICC.
+    data[68] = 76;
+    data[108..116].copy_from_slice(&768u64.to_le_bytes());
+    data[132..140].copy_from_slice(&1024u64.to_le_bytes());
+    fix_sum(&mut data[64..140], 9);
+    data[1024..1028].copy_from_slice(b"FACP");
+    data[1028] = 132;
+    data.copy_within(256..428, 768);
+    data.copy_within(300..380, 940);
+    data[772] = 252;
+    data[1008..1016].copy_from_slice(&0x100u64.to_le_bytes());
+    for (flags, enabled, expect_ap) in [(3, 1, true), (1, 1, false), (2, 1, false), (3, 0, false)] {
+        data[1024 + 129] = flags;
+        fix_sum(&mut data[1024..1156], 9);
+        data[952] = enabled;
+        fix_sum(&mut data[768..1020], 9);
+        let board = Virt::from_acpi(&acpi(&data).unwrap()).unwrap();
+        assert_eq!(board.processors.secondaries(0) == [0x100], expect_ap);
+    }
+}
+
+#[test]
+fn secondary_affinities_are_unique_bounded_and_exclude_the_boot_cpu() {
+    let mut list = super::virt::Processors::default();
+    list.add(7).unwrap();
+    list.add(0x1_0000_0000).unwrap();
+    assert!(list.secondaries(0).is_empty());
+    assert!(list.add(7).is_none());
+    assert!(list.add(1 << 24).is_none());
+    assert!(list.add(1 << 40).is_none());
+    for id in 0..6 {
+        list.add(id).unwrap();
+    }
+    assert!(list.add(6).is_none());
+    assert_eq!(list.secondaries(2), [7, 0x1_0000_0000, 0, 1, 3, 4, 5]);
 }

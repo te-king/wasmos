@@ -87,7 +87,7 @@ fn native_arm_boots_the_matching_kernel_on_virt() {
 #[test]
 fn native_arm_rejects_unsupported_hardware() {
     for [flag, value] in [
-        ["--cpus", "2"],
+        ["--cpus", "9"],
         ["--machine", "virt,gic-version=3"],
         ["--machine", "raspi3b"],
     ] {
@@ -102,10 +102,31 @@ fn native_arm_rejects_unsupported_hardware() {
 
 #[test]
 fn arm_shutdown_requires_completion() {
-    assert!(check_completion(b"").is_err());
-    assert!(check_completion(b"Hello, world!\nKernel panic\n").is_err());
-    assert!(check_completion(b"wasmos: kernel completed\nKernel panic\n").is_err());
-    assert!(check_completion(b"\xffHello, world!\nwasmos: kernel completed\n").is_ok());
+    assert!(check_completion(b"", 1).is_err());
+    assert!(check_completion(b"Hello, world!\nKernel panic\n", 1).is_err());
+    assert!(
+        check_completion(
+            b"cpu 0: online (aarch64)\nwasmos: kernel completed\nKernel panic\n",
+            1
+        )
+        .is_err()
+    );
+    let single = b"\xff\ncpu 0: online (aarch64)\nwasmos: kernel completed\n";
+    check_completion(single, 1).unwrap();
+    assert!(check_completion(single, 2).is_err());
+}
+
+#[test]
+fn arm_smp_requires_all_requested_processors() {
+    for count in ["2", "4", "8"] {
+        let options = parse(&["--arch", "aarch64", "--cpus", count]).unwrap();
+        options.validate().unwrap();
+        assert!(has_arg(&command(&options), "-smp", count));
+    }
+    let two = b"cpu 0: online (aarch64)\ncpu 1: online (aarch64)\nwasmos: kernel completed\n";
+    check_completion(two, 2).unwrap();
+    let duplicate = b"cpu 0: online (aarch64)\ncpu 0: online (aarch64)\nwasmos: kernel completed\n";
+    assert!(check_completion(duplicate, 2).is_err());
 }
 
 #[test]

@@ -11,6 +11,7 @@ virtio-rng = ["dep:driver-virtio-rng"]
 edu = ["dep:driver-edu"]
 
 [dependencies]
+critical-section = { version = "1.2", features = ["restore-state-u8"] }
 uefi = "0.41.0"
 acpi = { version = "6.1.1", default-features = false }
 talc = "5.1.1"
@@ -34,12 +35,12 @@ wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknow
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 driver-uart16550 = { path = "../../drivers/uart16550" }
 driver-qemu-exit = { path = "../../drivers/qemu-exit", optional = true }
-critical-section = { version = "1.2", features = ["restore-state-u8"] }
 x2apic = "0.5.0"
 x86_64 = "0.15.5"
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-aarch64-cpu = { version = "12", features = ["critical-section-single-core"] }
+aarch64-cpu = "12"
+smccc = "0.2.3"
 arm-gic = "0.11"
 driver-pl011 = { path = "../../drivers/pl011" }
 fdt = "=0.2.0-alpha3"

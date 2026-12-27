@@ -17,6 +17,7 @@ use core::mem::{offset_of, size_of};
 pub(super) struct Acpi<'a> {
     pub spcr: Option<&'a [u8]>,
     pub madt: Option<&'a [u8]>,
+    pub fadt: Option<&'a [u8]>,
     pub gtdt: Option<&'a [u8]>,
     pub ecam: Option<Ecam>,
     pub unsupported_dma: bool,
@@ -69,7 +70,7 @@ impl<'a> Acpi<'a> {
             if !root
                 && !matches!(
                     header.get(..4)?,
-                    b"SPCR" | b"APIC" | b"GTDT" | b"MCFG" | b"IORT"
+                    b"FACP" | b"SPCR" | b"APIC" | b"GTDT" | b"MCFG" | b"IORT"
                 )
             {
                 return None;
@@ -104,6 +105,7 @@ impl<'a> Acpi<'a> {
                 continue;
             };
             match data.get(..4)? {
+                b"FACP" => tables.fadt = Some(data),
                 b"SPCR" => tables.spcr = Some(data),
                 b"APIC" => tables.madt = Some(data),
                 b"GTDT" => tables.gtdt = Some(data),

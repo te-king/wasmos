@@ -1,5 +1,6 @@
 //! QEMU virt with the GICv2 memory map.
 
+use alloc::vec::Vec;
 use core::{num::NonZeroUsize, ptr::NonNull};
 
 /// A register bank base. Alignment alone says nothing about mapping or
@@ -28,7 +29,32 @@ pub(crate) struct MsiFrame {
     pub spi_override: Option<(u16, u16)>,
 }
 
+/// MPIDR affinity bits accepted by PSCI CPU_ON. QEMU virt with GICv2
+/// supports up to eight CPUs. Keep firmware order for secondary CPUs.
+pub(crate) const AFFINITY: u64 = 0xff_00ff_ffff;
+
+#[derive(Default)]
+pub(crate) struct Processors(Vec<u64>);
+
+impl Processors {
+    pub(super) fn add(&mut self, affinity: u64) -> Option<()> {
+        if affinity & !AFFINITY != 0 || self.0.len() >= 8 || self.0.contains(&affinity) {
+            return None;
+        }
+        self.0.push(affinity);
+        Some(())
+    }
+
+    pub(crate) fn secondaries(&self, bsp: u64) -> Vec<u64> {
+        if !self.0.contains(&bsp) {
+            return Vec::new();
+        }
+        self.0.iter().copied().filter(|&a| a != bsp).collect()
+    }
+}
+
 pub(crate) struct Virt {
+    pub processors: Processors,
     pub msi: Option<MsiFrame>,
     pub pl011: Mmio,
     pub gic_distributor: Mmio,
@@ -39,6 +65,7 @@ pub(crate) struct Virt {
 
 impl Virt {
     pub(super) const DEFAULT: Self = Self {
+        processors: Processors(Vec::new()),
         msi: None,
         pl011: Mmio::new(0x0900_0000).unwrap(),
         gic_distributor: Mmio::new(0x0800_0000).unwrap(),
@@ -62,6 +89,7 @@ impl Virt {
             return None;
         }
         Some(Self {
+            processors: Processors(Vec::new()),
             msi: None,
             pl011: Mmio::new(uart)?,
             gic_distributor: Mmio::new(distributor)?,
@@ -93,6 +121,7 @@ impl Virt {
     pub(super) fn from_acpi(tables: &super::acpi::Acpi<'_>) -> Option<Self> {
         use super::acpi::{address, word};
         use ::acpi::sdt::{
+            fadt::Fadt,
             madt::{GicMsiFrameEntry, GiccEntry, GicdEntry, Madt},
             spcr::SpcrInterfaceType,
         };
@@ -106,6 +135,16 @@ impl Virt {
         let mut entries = tables.madt?.get(size_of::<Madt>()..)?;
         let (mut cpu, mut distributor) = (None, None);
         let mut frame = None;
+        // FADT Arm boot flags 0 and 1 specify PSCI via HVC. The
+        // bundled virt machine runs at EL1 and uses this conduit.
+        let mut processors = tables
+            .fadt
+            .and_then(|fadt| {
+                fadt.get(offset_of!(Fadt, arm_boot_arch)..)?
+                    .first_chunk::<2>()
+            })
+            .filter(|flags| flags[0] & 3 == 3)
+            .map(|_| Processors::default());
         while !entries.is_empty() {
             let len = usize::from(*entries.get(1)?);
             if len < 2 {
@@ -115,6 +154,10 @@ impl Virt {
             entries = rest;
             match entry[0] {
                 11 if word(entry, offset_of!(GiccEntry, flags))? & 1 != 0 => {
+                    processors = processors.and_then(|mut list| {
+                        list.add(address(entry, offset_of!(GiccEntry, mpidr))? as u64)?;
+                        Some(list)
+                    });
                     cpu = Some(address(
                         entry,
                         offset_of!(GiccEntry, gic_registers_address),
@@ -139,6 +182,7 @@ impl Virt {
             }
         }
         let mut board = Self::new(uart, distributor?, cpu?, ppi)?;
+        board.processors = processors.unwrap_or_default();
         if !tables.unsupported_dma {
             board.msi = frame.and_then(|(base, range)| board.msi_frame(base, range));
         }

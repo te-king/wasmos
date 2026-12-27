@@ -1,45 +1,78 @@
-//! Single-processor QEMU virt with GICv2.
+//! QEMU virt with GICv2 and PSCI via HVC.
 
+use aarch64_cpu::{
+    asm::{barrier, sev},
+    registers::{MPIDR_EL1, Read},
+};
+use alloc::vec::Vec;
 use uefi::{Status, runtime::ResetType};
 
-use super::CpuId;
+use super::{CpuId, critical};
 use crate::{kernel_main, logln, work};
 
 mod boot;
 mod interrupts;
 mod pci;
+mod smp;
 
 pub(crate) use boot::{early_init, start};
 pub use driver_pl011::{Console, EmergencyConsole};
 pub use kernel_interrupts::disable_interrupts;
 
 #[derive(Clone, Copy)]
-pub struct WakeTarget;
+pub struct WakeTarget {
+    cpu: CpuId,
+    affinity: u64,
+}
 
 impl WakeTarget {
     pub(crate) fn cpu(self) -> CpuId {
-        CpuId::BSP
+        self.cpu
     }
 }
 
-// Only the BSP runs. The executor checks its pending bit before sleeping.
-pub fn wake(_: WakeTarget) {}
+fn affinity() -> u64 {
+    MPIDR_EL1.get() & crate::platform::AFFINITY
+}
+
+// The global critical section reserves zero for the unlocked state.
+pub(super) fn cpu_key() -> u64 {
+    affinity() + 1
+}
+
+// Publish the executor's pending flag before broadcasting the event.
+// An event that races the readiness check remains latched until WFE.
+// Only the intended executor has work to poll.
+pub fn wake(target: WakeTarget) {
+    if target.affinity != affinity() {
+        barrier::dsb(barrier::ISHST);
+        sev();
+    }
+}
 
 fn bsp_main(
+    targets: Vec<u64>,
     mut interrupts: interrupts::Interrupts,
     pci: Option<kernel_devices::pci::PciRoot>,
 ) -> ! {
     logln!("cpu 0: online (aarch64)");
-    work::init(1);
+    #[cfg(debug_assertions)]
+    critical::check();
+    work::init(1 + targets.len());
     let clock = kernel_time::Clock::take().expect("only the BSP starts the clock");
+    let smp = !targets.is_empty();
     work::run(
-        WakeTarget,
-        |executor| interrupts.after_poll(executor.is_pending()),
+        WakeTarget {
+            cpu: CpuId::BSP,
+            affinity: affinity(),
+        },
+        |executor| interrupts.after_poll(executor.is_pending(), smp),
         async move {
             let result = clock
                 .serve(async |timer| {
                     #[cfg(debug_assertions)]
                     check_busy_timer().await;
+                    smp::start(&targets, timer).await;
                     kernel_main(timer, pci).await
                 })
                 .await;

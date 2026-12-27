@@ -16,7 +16,7 @@ enum Architecture {
     /// PC with ISA debug-exit. Uses the bundled wasmos kernel by default.
     #[value(name = "x86_64")]
     X86_64,
-    /// Arm virt board. The bundled kernel supports one CPU and GICv2.
+    /// Arm virt board. The bundled kernel supports up to eight CPUs and GICv2.
     Aarch64,
 }
 
@@ -77,7 +77,7 @@ struct Options {
     #[arg(long, value_name = "EFI")]
     kernel: Option<PathBuf>,
 
-    /// Virtual CPUs (one for bundled AArch64, four otherwise).
+    /// Virtual CPUs (bundled AArch64 defaults to one and accepts 1–8, others default to four).
     #[arg(long)]
     cpus: Option<NonZeroU16>,
 
@@ -149,16 +149,30 @@ fn main() -> Result<()> {
     let status = wait_with_timeout(&mut qemu, timeout)?;
     options.arch.outcome(status.code())?;
     if options.bundled_arm() {
-        check_completion(&fs::read(drive.path().join("serial.log"))?)?;
+        check_completion(
+            &fs::read(drive.path().join("serial.log"))?,
+            options.cpus.map_or(1, NonZeroU16::get),
+        )?;
     }
     drive.close()?;
     Ok(())
 }
 
 // PSCI shutdown and reset with -no-reboot can both return zero.
-fn check_completion(serial: &[u8]) -> Result<()> {
+fn check_completion(serial: &[u8], cpus: u16) -> Result<()> {
     if !serial.ends_with(b"wasmos: kernel completed\n") {
         bail!("AArch64 kernel did not report completion");
+    }
+    // Firmware may omit PSCI or describe an unusable topology. The kernel
+    // can still boot on the BSP, but that would miss a requested SMP run.
+    for cpu in 0..cpus {
+        let online = format!("cpu {cpu}: online (aarch64)");
+        if !serial
+            .split(|&b| b == b'\n')
+            .any(|line| line == online.as_bytes())
+        {
+            bail!("AArch64 CPU {cpu} did not come online");
+        }
     }
     Ok(())
 }
@@ -170,13 +184,13 @@ impl Options {
 
     fn validate(&self) -> Result<()> {
         if self.bundled_arm()
-            && (self.cpus.is_some_and(|n| n.get() != 1)
+            && (self.cpus.is_some_and(|n| n.get() > 8)
                 || !matches!(
                     self.machine.as_deref(),
                     None | Some("virt" | "virt,gic-version=2")
                 ))
         {
-            bail!("the bundled AArch64 kernel requires --machine virt and --cpus 1");
+            bail!("the bundled AArch64 kernel requires --machine virt and 1 to 8 CPUs");
         }
         Ok(())
     }

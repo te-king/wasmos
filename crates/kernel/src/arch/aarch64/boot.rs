@@ -67,5 +67,9 @@ extern "C" fn on_kernel_stack(platform: &Platform) -> ! {
             board.msi,
         )
     };
-    super::bsp_main(interrupts, pci)
+    super::bsp_main(
+        board.processors.secondaries(super::affinity()),
+        interrupts,
+        pci,
+    )
 }

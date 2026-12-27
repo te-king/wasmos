@@ -14,6 +14,7 @@ and verifies the firmware unless you supply local images.
 ```sh
 cargo run
 cargo run -- --arch aarch64
+cargo run -- --arch aarch64 --cpus 4
 cargo run -- --help
 cargo run -- --cpus 1
 cargo run --release -- --machine q35 --cpu max --cpus 2 --memory 256
@@ -113,16 +114,20 @@ load external code or rescan for hotplug events.
 | `x86_64` (default) | `qemu-system-x86_64`, PC, 4 CPUs, 128 MiB | Bundled kernel or `--kernel PATH` |
 | `aarch64` | `qemu-system-aarch64`, virt, Cortex-A72, 1 CPU, 512 MiB | Bundled kernel or `--kernel PATH` |
 
-The AArch64 kernel targets QEMU `virt` with GICv2 and one CPU. After leaving
-UEFI boot services it uses the PL011 serial port and the Arm virtual timer.
-The Embassy executor runs the same Wasm shell as on x86_64. You should see
-`Hello, world!`, the timer ticks and `Slept for 5 ticks` before shutdown.
+The bundled AArch64 kernel supports one to eight CPUs on QEMU `virt`
+with GICv2. It defaults to one CPU. With `--cpus 4`, expect four
+`online` messages and two Wasm shells. Each prints `Hello, world!` and
+`Slept for 5 ticks`. The remaining CPUs wait for mailbox jobs.
 
-The Arm kernel keeps the firmware mappings. It handles pending timer and
-PCI interrupts between executor polls, so long polls can delay both.
-Other boards, kernel exception vectors and secondary CPUs are not yet
-supported. The firmware uses
-a virtio disk for boot and a temporary snapshot for firmware variables.
+The bootstrap processor discovers CPU affinities through ACPI or Device
+Tree and starts secondary CPUs with PSCI via HVC. Each CPU runs its own
+Embassy executor. The bootstrap processor handles the Arm virtual timer
+and PCI interrupts between polls, so long polls can delay both. Debug
+boots check each secondary's mailbox and timer, then test lock contention.
+
+The kernel keeps the firmware mappings and uses PL011 for the console.
+Other boards and kernel exception vectors remain unsupported. Firmware
+boots from a VirtIO disk and uses a temporary snapshot for its variables.
 
 To boot your own AArch64 UEFI executable, supply `--kernel`. External images
 retain the four-CPU default and can override the machine and CPU count.
@@ -134,7 +139,8 @@ cargo run -- --arch aarch64 --kernel ./guest.efi --cpus 2 --memory 1024
 On x86_64, the runner requires an explicit success signal through
 `isa-debug-exit`, including for a replacement kernel. On AArch64, QEMU
 must exit with status zero. For the bundled kernel the runner also checks
-the final serial message, since a reset can return zero.
+that each requested CPU came online and the serial log ends with the
+success message, since a reset can return zero.
 
 ## Configure a run
 
