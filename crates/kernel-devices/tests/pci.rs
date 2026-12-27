@@ -345,7 +345,11 @@ fn a_virtio_capability_must_hold_its_registers() {
 
 /// One descriptor, with unusable alternatives before both usable capabilities.
 fn rng() -> &'static Fake {
-    let fake = Fake::new(&[
+    rng_at(Address::default())
+}
+
+fn rng_at(location: Address) -> &'static Fake {
+    let capabilities = &[
         (0x34, 0x40),
         (0x40, 0x0110_5009),
         (0x44, 1),
@@ -363,7 +367,8 @@ fn rng() -> &'static Fake {
         (0x88, 0x9811),
         (0x8C, 0x200),
         (0x98, 0x0001_0005),
-    ]);
+    ];
+    let fake = Fake::at(location, capabilities);
     fake.memory[1].store(1, Ordering::Relaxed); // VERSION_1
     fake.memory[4].store(0xFFFF, Ordering::Relaxed); // no config vector yet
     fake.memory[6].store(1, Ordering::Relaxed); // queue size
@@ -426,6 +431,11 @@ impl Fake {
         (u64::from(self.word(i)) | (u64::from(self.word(i + 1)) << 32)) as usize
     }
 
+    fn needs_reset(&self) {
+        self.memory[5].fetch_or(1 << 6, Ordering::Relaxed);
+        self.interrupt_driver();
+    }
+
     fn interrupt_driver(&self) {
         self.signal.raise();
     }
@@ -445,8 +455,7 @@ fn config_interrupt_ends_pending_request_and_stops_dma() {
     assert_eq!(fake.config(0x98) & (1 << 16), 0);
     assert_ne!(fake.config(COMMAND) & BUS_MASTER, 0);
     assert_eq!(fake.word(0x104 / 4), 0);
-    fake.memory[5].fetch_or(1 << 6, Ordering::Relaxed);
-    fake.interrupt_driver();
+    fake.needs_reset();
     assert!(matches!(
         run.poll(&mut cx),
         Poll::Ready(Err(driver_virtio_rng::Error::Broken(
@@ -665,6 +674,8 @@ fn unconfirmed_reset_retains_the_rings_even_when_bus_mastering_stops() {
 }
 
 mod binding {
+    mod service;
+
     use super::*;
     use kernel_devices::pci::driver::{self, Diagnostic, Driver, Log, Registration};
     use std::cell::Cell;
@@ -1022,8 +1033,7 @@ mod binding {
         let mut run = pin!(devices.serve(std::future::pending::<()>()));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
-        fake.memory[5].fetch_or(1 << 6, Ordering::Relaxed);
-        fake.interrupt_driver();
+        fake.needs_reset();
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("expected a runtime failure");
         };
