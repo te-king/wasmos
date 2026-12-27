@@ -9,7 +9,7 @@ wasmos-abi = { path = "../abi" }
 # validate: check guest modules before running them.
 # auto-dispatch: fall back to loop dispatch in unoptimised builds, where
 # tail-call dispatch would grow the kernel stack on every instruction.
-wasmi = { version = "2.0.0", default-features = false, features = [
+wasmi = { version = "2.0.6", default-features = false, features = [
     "validate",
     "auto-dispatch",
 ] }
