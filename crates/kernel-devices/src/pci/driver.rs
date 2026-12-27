@@ -1,15 +1,15 @@
 //! Bind compiled-in PCI drivers to the functions discovered at boot.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{fmt::Arguments, pin::Pin};
+use core::{fmt::Arguments, future::pending, pin::Pin};
 
 use embassy_futures::select::{Either, select, select_slice};
 
 use super::{Address, Found, Function};
 use crate::Timer;
 
-/// Per-function budget for the boot-time driver task, nominally five
-/// seconds. This includes any shorter, device-specific reset deadlines.
+/// Per-function budget for startup and the boot check together, nominally
+/// five seconds. This includes any shorter, device-specific reset deadlines.
 pub const STARTUP_TICKS: u64 = 500;
 
 #[derive(Debug, thiserror::Error)]
@@ -19,21 +19,39 @@ pub struct StartupTimeout;
 /// A line of diagnostic output, consumed synchronously.
 pub type Log = fn(Arguments<'_>);
 
-/// One implementation per driver. Matching is read-only. Only the selected
-/// driver gets a claimed function and may start its device.
-pub trait Driver {
+/// One live instance per claimed function. Dropping it must stop the device
+/// or retain any memory it could still access, even on cancellation.
+pub trait Driver: Sized + 'static {
     const NAME: &'static str;
     type Error: core::error::Error + 'static;
 
     fn supports(found: &Found) -> bool;
 
-    /// Startup must yield while waiting for hardware and tolerate being
-    /// dropped on timeout, including when a DMA request is outstanding.
-    fn run(
+    /// Yield while waiting for hardware. Startup can be cancelled at any await.
+    fn start(
         function: Function,
         timer: &impl Timer,
+    ) -> impl Future<Output = Result<Self, Self::Error>>;
+
+    /// Service the device until failure or shutdown. Polled devices can idle.
+    fn service(&mut self) -> impl Future<Output = Self::Error> {
+        pending()
+    }
+}
+
+/// Boot policy is separate from binding a driver. Use `()` to skip checks.
+pub trait Diagnostic<D: Driver> {
+    fn check(
+        device: &mut D,
+        address: Address,
         log: Log,
-    ) -> impl Future<Output = Result<(), Self::Error>>;
+    ) -> impl Future<Output = Result<(), D::Error>>;
+}
+
+impl<D: Driver> Diagnostic<D> for () {
+    async fn check(_: &mut D, _: Address, _: Log) -> Result<(), D::Error> {
+        Ok(())
+    }
 }
 
 /// Keep the address as well as the cause when several devices use one driver.
@@ -46,7 +64,8 @@ pub struct Error {
     pub source: Box<dyn core::error::Error>,
 }
 
-type Task<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + 'a>>;
+type Service = Pin<Box<dyn Future<Output = Error>>>;
+type Task<'a> = Pin<Box<dyn Future<Output = Result<Service, Error>> + 'a>>;
 
 /// A table entry erases the concrete driver's future type. Allocate only
 /// for matched functions, never for each candidate during enumeration.
@@ -57,30 +76,51 @@ pub struct Registration<T> {
 }
 
 impl<T: Timer> Registration<T> {
-    pub const fn new<D: Driver>() -> Self {
+    pub const fn new<D: Driver, C: Diagnostic<D>>() -> Self {
         Self {
             name: D::NAME,
             supports: D::supports,
             start: |found, timer, log| {
                 Box::pin(async move {
                     let address = found.address;
-                    // Start one alarm per task. Poll the driver first so a
-                    // completion observed on the deadline wins the race.
-                    let deadline = timer.sleep(STARTUP_TICKS);
-                    let startup = D::run(found.claim(), timer, log);
-                    let result = select(startup, deadline).await;
-                    let source: Box<dyn core::error::Error> = match result {
-                        Either::First(Ok(())) => return Ok(()),
-                        Either::First(Err(err)) => Box::new(err),
-                        Either::Second(()) => Box::new(StartupTimeout),
-                    };
-                    Err(Error {
+                    let failure = move |source| Error {
                         address,
                         driver: D::NAME,
                         source,
-                    })
+                    };
+                    let startup = async {
+                        let mut device = D::start(found.claim(), timer).await?;
+                        C::check(&mut device, address, log).await?;
+                        Ok::<_, D::Error>(device)
+                    };
+                    // Completion observed on the deadline wins. Never time
+                    // out an already running device.
+                    let mut device = match select(startup, timer.sleep(STARTUP_TICKS)).await {
+                        Either::First(Ok(device)) => device,
+                        Either::First(Err(err)) => return Err(failure(Box::new(err))),
+                        Either::Second(()) => return Err(failure(Box::new(StartupTimeout))),
+                    };
+                    let service: Service =
+                        Box::pin(async move { failure(Box::new(device.service().await)) });
+                    Ok(service)
                 })
             },
+        }
+    }
+}
+
+/// Owns all successfully started devices until the kernel finishes its work.
+#[derive(Default)]
+pub struct Devices(Vec<Service>);
+
+impl Devices {
+    /// Keep servicing interrupts for the duration of `work`. On a device
+    /// failure cancel the work and shut down the entire set.
+    pub async fn serve<R>(mut self, work: impl Future<Output = R>) -> Result<R, Error> {
+        let services = select_slice(Pin::new(self.0.as_mut_slice()));
+        match select(services, work).await {
+            Either::First((err, _)) => Err(err),
+            Either::Second(result) => Ok(result),
         }
     }
 }
@@ -90,12 +130,12 @@ impl<T: Timer> Registration<T> {
 /// stay untouched. Run all matches concurrently on the calling executor.
 /// Report each failure immediately, then return the first after all tasks
 /// have completed or timed out.
-pub async fn run<T: Timer>(
+pub async fn start<T: Timer>(
     devices: impl IntoIterator<Item = Found>,
     drivers: &[Registration<T>],
     timer: &T,
     log: Log,
-) -> Result<(), Error> {
+) -> Result<Devices, Error> {
     let mut tasks = Vec::new();
     for found in devices {
         log(format_args!("pci: {found}"));
@@ -107,14 +147,21 @@ pub async fn run<T: Timer>(
 
     // Keep serving the other devices if one fails. Moving a pinned box
     // only moves the pointer. Never poll a completed task again.
-    let mut outcome = Ok(());
+    let mut running = Vec::with_capacity(tasks.len());
+    let mut first_error = None;
     while !tasks.is_empty() {
         let (result, index) = select_slice(Pin::new(tasks.as_mut_slice())).await;
         drop(tasks.swap_remove(index));
-        if let Err(err) = &result {
-            log(format_args!("pci: {err}"));
+        match result {
+            Ok(service) => running.push(service),
+            Err(err) => {
+                log(format_args!("pci: {err}"));
+                first_error.get_or_insert(err);
+            }
         }
-        outcome = outcome.and(result);
     }
-    outcome
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(Devices(running)),
+    }
 }

@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use embassy_futures::join::join4;
+use embassy_futures::join::join3;
 use kernel_devices::pci::PciRoot;
 use thiserror::Error;
 
@@ -51,27 +51,31 @@ pub enum Error {
     Cancelled { cpu: CpuId },
     // Each driver's error was already logged as it happened.
     #[error("PCI driver startup failed")]
-    Driver(#[from] drivers::Error),
+    Driver(#[source] drivers::Error),
+    #[error("PCI device failed: {0}")]
+    Service(#[source] drivers::Error),
 }
 
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
 pub async fn kernel_main(timer: &'static Timer, pci: Option<PciRoot>) -> Result<(), Error> {
+    let devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
+    devices
+        .serve(run_guests(timer))
+        .await
+        .map_err(Error::Service)?
+}
+
+async fn run_guests(timer: &'static Timer) -> Result<(), Error> {
     // A second shell on another processor shows guests running there too.
     let there = work::spawn_on(SECOND_SHELL, shell(timer));
-    let (here, (), drivers, there) = join4(
-        shell(timer),
-        tick_task(timer),
-        drivers::run(timer, pci),
-        async move {
-            match there {
-                Some(job) => Some(job.await),
-                None => None,
-            }
-        },
-    )
+    let (here, (), there) = join3(shell(timer), tick_task(timer), async move {
+        match there {
+            Some(job) => Some(job.await),
+            None => None,
+        }
+    })
     .await;
-    drivers?;
     here.map_err(|error| Error::Guest {
         cpu: CpuId::BSP,
         error,

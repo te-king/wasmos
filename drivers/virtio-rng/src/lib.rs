@@ -6,10 +6,7 @@ use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Read, ReadExactError};
 use kernel_devices::{
     Timer,
-    pci::{
-        Found, Function,
-        driver::{Driver, Log},
-    },
+    pci::{Found, Function, Interrupt, driver::Driver},
     virtio,
 };
 use thiserror::Error;
@@ -56,7 +53,10 @@ impl From<FillError> for Error {
     }
 }
 
-pub struct VirtioRng;
+pub struct VirtioRng {
+    entropy: Entropy,
+    interrupt: Interrupt,
+}
 
 impl Driver for VirtioRng {
     const NAME: &'static str = "virtio-rng";
@@ -66,21 +66,39 @@ impl Driver for VirtioRng {
         supports(found)
     }
 
-    /// Exercise two reads concurrently when the queue permits.
-    async fn run(function: Function, timer: &impl Timer, log: Log) -> Result<(), Error> {
-        use embassy_futures::join::join;
-
-        let (a, b) = serve(function, timer, async |entropy| {
-            if entropy.capacity() == 1 {
-                (entropy.random().await, entropy.random().await)
-            } else {
-                join(entropy.random(), entropy.random()).await
-            }
+    async fn start(function: Function, timer: &impl Timer) -> Result<Self, Error> {
+        if !virtio::is_claimed(&function, virtio::Id::Rng) {
+            return Err(Error::WrongDevice);
+        }
+        let (prepared, interrupt) = virtio::Reset::new(function, timer)
+            .await?
+            .negotiate()?
+            .queue(QUEUE_SIZE)?;
+        Ok(Self {
+            entropy: Entropy(prepared.start()),
+            interrupt,
         })
-        .await?;
-        let (a, b) = (u128::from_le_bytes(a?), u128::from_le_bytes(b?));
-        log(format_args!("entropy: {a:032x} {b:032x}"));
-        Ok(())
+    }
+
+    async fn service(&mut self) -> Error {
+        self.interrupt
+            .serve(|| self.entropy.0.finish())
+            .await
+            .into()
+    }
+}
+
+impl VirtioRng {
+    /// Service queue completions while a caller borrows the entropy source.
+    pub async fn with_entropy<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&Entropy) -> T,
+    ) -> Result<T, Error> {
+        let service = self.interrupt.serve(|| self.entropy.0.finish());
+        match select(work(&self.entropy), service).await {
+            Either::First(output) => Ok(output),
+            Either::Second(broken) => Err(broken.into()),
+        }
     }
 }
 
@@ -97,18 +115,10 @@ pub async fn serve<T>(
     timer: &impl Timer,
     work: impl AsyncFnOnce(&Entropy) -> T,
 ) -> Result<T, Error> {
-    if !virtio::is_claimed(&function, virtio::Id::Rng) {
-        return Err(Error::WrongDevice);
-    }
-    let (prepared, mut interrupt) = virtio::Reset::new(function, timer)
+    VirtioRng::start(function, timer)
         .await?
-        .negotiate()?
-        .queue(QUEUE_SIZE)?;
-    let entropy = Entropy(prepared.start());
-    match select(work(&entropy), interrupt.serve(|| entropy.0.finish())).await {
-        Either::First(output) => Ok(output),
-        Either::Second(broken) => Err(broken.into()),
-    }
+        .with_entropy(work)
+        .await
 }
 
 /// A running entropy device. Use [`Entropy::random`] for a fixed-size
