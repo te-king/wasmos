@@ -47,15 +47,21 @@ pub async fn kernel_main(
 ) -> Result<(), Error> {
     // Start the shutdown budget only when the cancellation path polls it.
     const SHUTDOWN_TICKS: u64 = 100;
+    // Compile once before starting live devices. Run at most two stores,
+    // one here and one on the first available AP.
+    let shell = kernel_wasm::Program::compile(smoke::WSHELL).map_err(|error| Error::Guest {
+        cpu: CpuId::BSP,
+        error,
+    })?;
     let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
     run::supervise(
         async || devices.next_failure().await,
-        smoke::shell(timer),
+        smoke::shell(shell.clone(), timer),
         || {
             first_ap
                 .map(|cpu| {
                     let mailbox = work::mailbox(cpu).ok_or(Error::Cancelled { cpu })?;
-                    run::Remote::spawn(cpu, mailbox, smoke::shell(timer))
+                    run::Remote::spawn(cpu, mailbox, smoke::shell(shell, timer))
                 })
                 .transpose()
         },

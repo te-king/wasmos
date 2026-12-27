@@ -7,7 +7,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use kernel_wasm::{Error, Host, run};
+use kernel_wasm::{Error, Host, Program, run};
 use wasmi::TrapCode;
 
 #[derive(Default)]
@@ -223,10 +223,11 @@ fn a_bulk_operation_larger_than_one_slice_makes_progress() {
 }
 
 #[test]
-fn interleaved_guests_keep_memory_and_output_separate() {
+fn shared_program_keeps_full_stores_and_output_separate() {
     let wasm = module(
         r#"
-        (memory (export "memory") 1)
+        (memory (export "memory") 32)
+        (table 256 funcref)
         (data (i32.const 0) "A")
         (func (export "main")
             i32.const 0 i32.const 1 call $print
@@ -234,10 +235,12 @@ fn interleaved_guests_keep_memory_and_output_separate() {
             i64.const 1 call $sleep
             i32.const 0 i32.const 1 call $print)"#,
     );
+    let program = Program::compile(&wasm).unwrap();
+    let other = program.clone();
     let a = TestHost::default();
     let b = TestHost::default();
-    let mut first = pin!(run(&wasm, &a));
-    let mut second = pin!(run(&wasm, &b));
+    let mut first = pin!(program.run(&a));
+    let mut second = pin!(other.run(&b));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(second.as_mut().poll(&mut cx).is_pending());
@@ -394,4 +397,56 @@ fn start_traps_before_an_over_budget_print() {
             .contains("start")
     );
     assert_eq!(host.output.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn oversized_image_is_rejected_before_parsing() {
+    let bytes = vec![0; 4 * 1024 * 1024 + 1];
+    let err = immediate(&bytes, &TestHost::default()).unwrap_err();
+    assert!(err.to_string().contains("4 MiB"));
+}
+
+#[test]
+fn resource_limits_apply_before_start_and_rejection_leaves_the_host_usable() {
+    let host = TestHost::default();
+    for resources in [
+        "(memory 33)",
+        "(memory 1) (memory 1)",
+        "(table 257 funcref)",
+        "(table 1 funcref) (table 1 funcref)",
+    ] {
+        let wasm = module(&format!(
+            r#"{resources}
+            (func $init unreachable) (start $init) (func (export "main"))"#
+        ));
+        let err = immediate(&wasm, &host).expect_err(resources);
+        assert_ne!(
+            err.as_trap_code(),
+            Some(TrapCode::UnreachableCodeReached),
+            "{resources}"
+        );
+    }
+    immediate(&module(r#"(memory 1) (func (export "main"))"#), &host).unwrap();
+}
+
+#[test]
+fn growth_up_to_the_limit_succeeds_and_excess_returns_minus_one() {
+    // Exercise both start and main. A rejected grow must preserve the size.
+    let wasm = module(
+        r#"
+        (memory 31)
+        (table 255 funcref)
+        (func $init
+            i32.const 1 memory.grow i32.const 31 i32.ne if unreachable end
+            ref.null func i32.const 1 table.grow i32.const 255 i32.ne if unreachable end
+            i32.const 1 memory.grow i32.const -1 i32.ne if unreachable end
+            ref.null func i32.const 1 table.grow i32.const -1 i32.ne if unreachable end)
+        (start $init)
+        (func (export "main")
+            i32.const 1 memory.grow i32.const -1 i32.ne if unreachable end
+            ref.null func i32.const 1 table.grow i32.const -1 i32.ne if unreachable end
+            memory.size i32.const 32 i32.ne if unreachable end
+            table.size i32.const 256 i32.ne if unreachable end)"#,
+    );
+    immediate(&wasm, &TestHost::default()).unwrap();
 }

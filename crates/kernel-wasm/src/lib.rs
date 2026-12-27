@@ -9,7 +9,10 @@ mod host;
 
 use host::Request;
 pub use wasmi::Error;
-use wasmi::{CompilationMode, Config, Engine, Func, Module, ResumableCall, Store};
+use wasmi::{
+    CompilationMode, Config, EnforcedLimits, Engine, Func, Module, ResumableCall, Store,
+    StoreLimits, StoreLimitsBuilder,
+};
 
 /// Services available to one guest. The host chooses where output goes and
 /// which clock supplies the guest's ticks.
@@ -29,6 +32,7 @@ struct State<'h, H> {
     host: &'h H,
     writes: usize,
     starting: bool,
+    limits: StoreLimits,
 }
 
 /// The fuel a guest runs on between yields. Under QEMU without KVM, wasmi
@@ -45,34 +49,91 @@ const START_FUEL: u64 = 100 * SLICE;
 /// Invalid modules, failed host calls and guest traps return an error.
 /// Dropping the future drops the guest and any pending sleep.
 pub async fn run(wasm: &[u8], host: &impl Host) -> Result<(), Error> {
-    let (mut store, entry) = instantiate(wasm, host)?;
-    let mut call = entry.call_resumable(&mut store, &[], &mut [])?;
-    loop {
-        call = match call {
-            ResumableCall::Finished => return Ok(()),
-            ResumableCall::OutOfFuel(call) => {
-                embassy_futures::yield_now().await;
-                store.data_mut().writes = WRITES;
-                store.set_fuel(refill(call.required_fuel()))?;
-                call.resume(&mut store, &mut [])?
-            }
-            ResumableCall::HostTrap(call) => {
-                // Only requests suspend the guest. Invalid guest input is
-                // a real trap and must propagate to the caller.
-                match call.host_error().downcast_ref::<Request>().copied() {
-                    Some(Request::Sleep(ticks)) => host.sleep(ticks).await,
-                    Some(Request::Print(mut output)) => loop {
-                        embassy_futures::yield_now().await;
-                        store.data_mut().writes = WRITES;
-                        if output.write((&mut store).into())? {
-                            break;
-                        }
-                    },
-                    None => return Err(call.into_host_error()),
+    Program::compile(wasm)?.run(host).await
+}
+
+/// Eagerly validated guest code. Clones share the compiled module and engine.
+/// Each invocation has its own memory, tables, host state and fuel.
+#[derive(Clone)]
+pub struct Program(Module);
+
+impl Program {
+    /// Bound the input before parsing, including any debug sections.
+    pub fn compile(wasm: &[u8]) -> Result<Self, Error> {
+        if wasm.len() > 4 * 1024 * 1024 {
+            return Err(Error::new("guest module exceeds 4 MiB"));
+        }
+        // Lazy compilation can run out of fuel in a non-resumable call.
+        let engine = Engine::new(
+            Config::default()
+                .enforced_limits(EnforcedLimits::strict())
+                .consume_fuel(true)
+                .compilation_mode(CompilationMode::Eager),
+        );
+        Module::new(&engine, wasm).map(Self)
+    }
+
+    /// Run a fresh instance through its start function and `main`.
+    pub async fn run(&self, host: &impl Host) -> Result<(), Error> {
+        let (mut store, entry) = self.instantiate(host)?;
+        let mut call = entry.call_resumable(&mut store, &[], &mut [])?;
+        loop {
+            call = match call {
+                ResumableCall::Finished => return Ok(()),
+                ResumableCall::OutOfFuel(call) => {
+                    embassy_futures::yield_now().await;
+                    store.data_mut().writes = WRITES;
+                    store.set_fuel(refill(call.required_fuel()))?;
+                    call.resume(&mut store, &mut [])?
                 }
-                call.resume(&mut store, &[], &mut [])?
-            }
-        };
+                ResumableCall::HostTrap(call) => {
+                    // Only requests suspend the guest. Invalid guest input is
+                    // a real trap and must propagate to the caller.
+                    match call.host_error().downcast_ref::<Request>().copied() {
+                        Some(Request::Sleep(ticks)) => host.sleep(ticks).await,
+                        Some(Request::Print(mut output)) => loop {
+                            embassy_futures::yield_now().await;
+                            store.data_mut().writes = WRITES;
+                            if output.write((&mut store).into())? {
+                                break;
+                            }
+                        },
+                        None => return Err(call.into_host_error()),
+                    }
+                    call.resume(&mut store, &[], &mut [])?
+                }
+            };
+        }
+    }
+
+    fn instantiate<'h, H: Host>(&self, host: &'h H) -> Result<(Store<State<'h, H>>, Func), Error> {
+        let engine = self.0.engine();
+        let limits = StoreLimitsBuilder::new()
+            .instances(1)
+            .memories(1)
+            .memory_size(2 * 1024 * 1024)
+            .tables(1)
+            .table_elements(256)
+            .build();
+        let mut store = Store::new(
+            engine,
+            State {
+                host,
+                writes: WRITES,
+                starting: true,
+                limits,
+            },
+        );
+        store.limiter(|state| &mut state.limits);
+        store.set_fuel(START_FUEL)?;
+        let instance = host::linker(engine)?.instantiate_and_start(&mut store, &self.0)?;
+        // Typed, to check the entry point's signature.
+        let entry = *instance
+            .get_typed_func::<(), ()>(&store, wasmos_abi::ENTRY)?
+            .func();
+        store.data_mut().starting = false;
+        store.set_fuel(SLICE)?;
+        Ok((store, entry))
     }
 }
 
@@ -81,38 +142,4 @@ pub async fn run(wasm: &[u8], host: &impl Host) -> Result<(), Error> {
 /// fuel per byte), and a guest refilled with less would never progress.
 fn refill(required: u64) -> u64 {
     SLICE.max(required)
-}
-
-/// A fresh instance of `wasm`, whose start function has run, and its entry
-/// point. Its store holds the fuel for the entry point's first slice.
-fn instantiate<'h, H: Host>(
-    wasm: &[u8],
-    host: &'h H,
-) -> Result<(Store<State<'h, H>>, Func), Error> {
-    // Compiled eagerly, when the module is created: compiling a function
-    // lazily, on its first call, burns fuel too, and running out there is an
-    // error rather than a call that can be resumed.
-    let engine = Engine::new(
-        Config::default()
-            .consume_fuel(true)
-            .compilation_mode(CompilationMode::Eager),
-    );
-    let module = Module::new(&engine, wasm)?;
-    let mut store = Store::new(
-        &engine,
-        State {
-            host,
-            writes: WRITES,
-            starting: true,
-        },
-    );
-    store.set_fuel(START_FUEL)?;
-    let instance = host::linker(&engine)?.instantiate_and_start(&mut store, &module)?;
-    // Typed, to check the entry point's signature.
-    let entry = *instance
-        .get_typed_func::<(), ()>(&store, wasmos_abi::ENTRY)?
-        .func();
-    store.data_mut().starting = false;
-    store.set_fuel(SLICE)?;
-    Ok((store, entry))
 }

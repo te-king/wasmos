@@ -3,7 +3,7 @@
 use crate::{log, logln};
 use kernel_time::Timer;
 
-const WSHELL: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_WSHELL"));
+pub(super) const WSHELL: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_WSHELL"));
 
 /// Each shell gets the kernel log and the shared tick clock.
 struct Services<'a>(&'a Timer);
@@ -18,8 +18,11 @@ impl kernel_wasm::Host for Services<'_> {
     }
 }
 
-pub(super) async fn shell(timer: &Timer) -> Result<(), kernel_wasm::Error> {
-    kernel_wasm::run(WSHELL, &Services(timer)).await
+pub(super) async fn shell(
+    program: kernel_wasm::Program,
+    timer: &Timer,
+) -> Result<(), kernel_wasm::Error> {
+    program.run(&Services(timer)).await
 }
 
 pub(super) async fn tick_task(timer: &Timer) {
