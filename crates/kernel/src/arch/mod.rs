@@ -1,10 +1,12 @@
 //! Architecture support.
 //!
-//! Each architecture has its own module, which owns the entry point, the boot
+//! Each architecture has its own module, which owns its hardware boot
 //! sequence, interrupt handling and the panic handler. The rest of the kernel
 //! only uses the interface re-exported here, never an architecture's crates
 //! directly, so a new architecture must provide exactly these items:
 //!
+//! - `start` prepares hardware and switches stacks through `BootServices::exit`.
+//! - `early_init` takes over the console with interrupts masked.
 //! - `Console`: the serial port type the kernel log writes to.
 //! - `EmergencyConsole`: writes to the same port without the log's lock, for
 //!   a panic while it's held.
@@ -18,9 +20,6 @@
 
 use core::fmt;
 
-mod mem;
-mod stack;
-
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64/mod.rs"]
 mod imp;
@@ -33,6 +32,7 @@ mod imp;
 compile_error!("unsupported kernel architecture");
 
 pub use imp::{Console, EmergencyConsole, WakeTarget, disable_interrupts, wake};
+pub(crate) use imp::{early_init, start};
 
 /// A processor's logical index: the bootstrap processor is 0, and the
 /// application processors follow in the order the firmware lists them.

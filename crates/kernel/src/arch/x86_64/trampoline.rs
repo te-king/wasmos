@@ -21,7 +21,7 @@ use core::{
 };
 
 use uefi::{
-    boot::{self, AllocateType},
+    boot::{self, AllocateType, PAGE_SIZE},
     mem::memory_map::MemoryType,
 };
 use x86_64::{
@@ -34,12 +34,11 @@ use x86_64::{
 };
 
 use super::{
-    boot::{Ap, BootServices, Heap},
+    boot::{Ap, Heap},
     cpu::CpuId,
-    gdt,
-    mem::PAGE_SIZE,
-    stack,
+    gdt, stack,
 };
+use crate::boot::BootServices;
 
 /// Where the [`Handoff`] sits in the trampoline page, after the code.
 const HANDOFF: usize = 0x800;

@@ -33,3 +33,12 @@ pub fn leak<const SIZE: usize>() -> Top {
     let stack = Box::leak(Box::<Stack<SIZE>>::new_uninit());
     Top(stack.as_mut_ptr().wrapping_add(1).cast())
 }
+
+#[test]
+fn kernel_stacks_are_separate_and_abi_aligned() {
+    let first = leak::<KERNEL_SIZE>().into_ptr().addr();
+    let second = leak::<KERNEL_SIZE>().into_ptr().addr();
+    assert!(first.is_multiple_of(16));
+    assert!(second.is_multiple_of(16));
+    assert!(first.abs_diff(second) >= KERNEL_SIZE);
+}

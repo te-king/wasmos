@@ -10,10 +10,10 @@ use aarch64_cpu::{
 use arm_gic::{IntId, InterruptGroup::Group0, gicv2::GicV2};
 pub use driver_pl011::{Console, EmergencyConsole};
 pub use kernel_interrupts::disable_interrupts;
-use uefi::{Status, mem::memory_map::MemoryType, runtime::ResetType};
+use uefi::{Status, runtime::ResetType};
 
-use super::{CpuId, mem, stack};
-use crate::{kernel_main, log, logln, work};
+use super::CpuId;
+use crate::{boot::BootServices, kernel_main, logln, memory::stack, work};
 
 #[derive(Clone, Copy)]
 pub struct WakeTarget;
@@ -21,21 +21,20 @@ pub struct WakeTarget;
 // Only the BSP runs. The executor checks its pending bit before sleeping.
 pub fn wake(_: WakeTarget) {}
 
-#[uefi::entry]
-fn main() -> Status {
-    // SAFETY: We have opened no protocols and never use boot services again.
-    let map = unsafe { uefi::boot::exit_boot_services(Some(MemoryType::RUNTIME_SERVICES_DATA)) };
-    disable_interrupts();
+pub(crate) fn start(firmware: BootServices) -> ! {
+    firmware.exit(enter)
+}
 
+/// # Safety
+/// Call once after firmware exit with exclusive access to the first PL011.
+pub(crate) unsafe fn early_init() -> (Console, EmergencyConsole) {
     let uart = NonNull::new(0x0900_0000 as *mut u8).unwrap();
-    // SAFETY: The virt board's first PL011 is identity mapped, initialized
-    // by the firmware and exclusively ours after ExitBootServices.
-    let (console, emergency) = unsafe { driver_pl011::open(uart) };
-    log::install(console, emergency);
-    // SAFETY: No conventional pages have been used since ExitBootServices.
-    unsafe { mem::install_memory_map(map) };
+    // SAFETY: QEMU virt's firmware initialized and identity mapped this
+    // PL011. The caller guarantees exclusive access.
+    unsafe { driver_pl011::open(uart) }
+}
 
-    let top = stack::leak::<{ stack::KERNEL_SIZE }>();
+fn enter(top: stack::Top) -> ! {
     // SAFETY: The new, permanent stack is 16-byte aligned for AAPCS64.
     // No arguments or references to the old stack cross this branch.
     unsafe {
@@ -112,8 +111,9 @@ extern "C" fn run() -> ! {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    log::log_panic(format_args!("Kernel panic: {info}\n"));
+    crate::log::log_panic(format_args!("Kernel panic: {info}\n"));
     uefi::runtime::reset(ResetType::SHUTDOWN, Status::ABORTED, None)
 }

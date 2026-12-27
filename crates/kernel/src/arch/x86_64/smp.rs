@@ -16,11 +16,12 @@ use uefi::{
 };
 
 use super::{
-    boot::{Ap, BootServices, Heap},
+    boot::{Ap, Heap},
     cpu::{CpuId, Local},
     int::{self, Ipi, IpiDestination},
     trampoline::{Armed, Trampoline},
 };
+use crate::boot::BootServices;
 use crate::work;
 use kernel_time::Timer;
 

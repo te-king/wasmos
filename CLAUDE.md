@@ -28,6 +28,7 @@ Lint and format. The kernel and the wasm crates must be checked against their ow
 ```sh
 cargo fmt --all
 cargo fmt --all --check
+cargo clippy -p kernel --tests -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi -- -D warnings
 cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D warnings
 cargo clippy -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
@@ -38,9 +39,10 @@ cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -
 
 ### Testing
 
-The kernel binary has no unit-test harness. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
+The kernel binary runs host tests for UEFI memory selection, stack allocation and the x86 page walk. The harness uses the host allocator and panic handler. Boot in QEMU to test the kernel allocator, firmware exit and CPU startup. The libraries run host tests with fake devices and real WebAssembly modules. Only the tests use `wat` to compile guest fixtures.
 
 ```sh
+cargo test -p kernel --bin kernel
 cargo test -p wasmos  # run separately to avoid unifying critical-section restore types
 cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*' -p kernel-time -p kernel-runtime -p kernel-wasm
 # After changing its unsafe code (needs the miri and rust-src components):
@@ -66,21 +68,27 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 ### Architecture layer (`crates/kernel/src/arch/`)
 - `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Console` (the log's serial port type), `EmergencyConsole` (the same port without the lock, for a panic while the log is held), `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `disable_interrupts` for the log. What drivers need goes through `kernel_devices::Platform` instead, which the x86_64 PCI code implements (`arch/x86_64/pci.rs`).
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
-- Each architecture module owns its entry point, boot sequence, interrupt handling, panic handler and shutdown policy.
-- Both targets share the allocator in `arch/mem.rs`, stack allocation in `arch/stack.rs` and logical CPU IDs.
+- Each architecture owns its preparation before firmware exit, early hardware initialization, stack switch, interrupt handling, panic handler and shutdown policy.
+- Both targets share the UEFI entry point in `boot.rs`, the allocator in `memory/mod.rs`, stack allocation in `memory/stack.rs` and logical CPU IDs.
+
+### Shared UEFI handoff (`crates/kernel/src/boot.rs`)
+- The entry point passes the only `BootServices` token to `arch::start`. Borrow it for discovery and close all protocols before passing it to `exit`. The token stays on the bootstrap processor.
+- `BootServices::exit` consumes the token, takes the final memory map, masks interrupts and calls `arch::early_init` to take over the console. It installs logging before adding usable conventional pages to the heap. Both targets retain the firmware's identity mappings.
+- The architecture receives a fresh stack through a non-returning continuation. Switch stacks immediately. A guest needs about 340 KiB, while OVMF supplies a 128 KiB stack and the allocator can own the memory below it.
 
 ### AArch64 boot (`arch/aarch64/mod.rs`)
 - Only QEMU virt with one CPU and GICv2 is supported. After ExitBootServices the kernel keeps the firmware's identity mappings, takes over the PL011 and moves to its own stack. It passes no PCI root to the shared kernel. The PL011 requires exclusive access, so a panic inside a locked log write skips the fallback diagnostic.
 - The BSP keeps IRQs masked. WFI wakes on a pending interrupt even with DAIF.I set. Between executor polls the kernel acknowledges GICv2 interrupts and rearms the virtual timer (PPI 11) before publishing ticks to Embassy. Long polls delay ticks. Adding secondary CPUs requires replacing the single-core critical section from `aarch64-cpu` and providing wake routing.
 
-### Boot sequence (`crates/kernel/src/arch/x86_64/boot.rs`, `mod.rs`)
+### x86_64 boot sequence (`crates/kernel/src/arch/x86_64/boot.rs`, `mod.rs`)
 The order is load-bearing, so it is enforced with typestates. Each stage is a token (zero-sized, apart from an application processor's id) that only the previous stage can produce, and each transition consumes it:
 
 ```rust
-let firmware = unsafe { boot::BootServices::start() };
-let startup = smp::prepare(&firmware); // needs boot services: MP Services, and a page below 1 MiB
-firmware.exit(|heap| bsp_main(heap, startup)); // exit boot services, mask legacy PIC, serial log,
-                                                // memory map -> allocator, then leave the firmware's stack for good
+// In x86_64's start(firmware)
+let startup = smp::prepare(&firmware); // MP Services and a page below 1 MiB
+firmware.exit(move |top| {
+    stack::run_on(top, move || super::bsp_main(Heap(Bsp(())), startup))
+});
 // in bsp_main:
 let (clock, pci) = heap
     .init_cpu()           // own GDT + TSS, per-CPU block, then IDT, LAPIC (timer stopped), sti; logs "online"
@@ -96,7 +104,7 @@ work::init(startup.processors.iter().count());
 run(local, task_context, async move {
     let result = clock.service.serve(async move |timer| {
         startup.start(local, timer, ap_main).await?;
-        kernel_main(timer, pci).await?;
+        kernel_main(timer, Some(pci)).await?;
         Ok::<_, KernelError>(())
     }).await;
     finish(result)
@@ -105,11 +113,10 @@ run(local, task_context, async move {
 
 - Anything that needs a stage should take its token (as `smp::prepare` takes `&BootServices`) rather than rely on call order. The `unsafe` steps live inside the transitions, each with its own `SAFETY` comment.
 - `finish` turns the `Result` of preparing and starting the processors and running `kernel_main` into the QEMU exit code. It's the only place the kernel decides success or failure. It never returns: after `exit()` there is no firmware to return to, so outside QEMU it powers off (runtime `ResetSystem`) on success and halts on failure. The panic handler halts too.
-- Before `exit()`, allocation is served only by a 1 MiB static early heap (`mem.rs`, talc `Claim` source). A panic there is silent, because the serial port isn't up yet.
+- Before `exit()`, allocation is served only by a 1 MiB static early heap (`memory/mod.rs`, talc `Claim` source). A panic there is silent, because the serial port isn't up yet.
 - Reaching a CPU's block before `cpu::init` on that CPU is undefined behaviour, so safe code can only do it with the `Local` that `init` returns (see Per-CPU data).
-- The BSP leaves the firmware's stack inside `exit()`, which only hands over `Heap<Bsp>` to its continuation on a kernel stack, so the switch can't be skipped. That stack is 128 KiB under OVMF with no guard page, and the allocator claims the conventional memory right below it. Running a guest takes about 340 KiB of stack, so staying on it silently corrupted the heap.
-- Stacks (`stack.rs`) are 1 MiB (`KERNEL_SIZE`) on every processor. `stack::leak` returns a `Top`, which isn't `Copy`, so each stack has one user, and `stack::run_on` can safely switch to it. Nothing guards their bottoms yet: that needs the kernel to own the page tables, which OVMF maps read-only.
-- Tokens carry a role, `Bsp` or `Ap`. `exit()` gives `Heap<Bsp>`; application processors run the same chain from `Heap<Ap>` to `Interrupts<Ap>`, started after `exit()`, so `trampoline::enter` makes their token (`Heap::application_processor(id)`, unsafe) and passes it to `ap_main`. The role holds the processor's `CpuId` (the BSP is `CpuId::BSP`), so `init_cpu` takes no argument. BSP-only steps exist only for `Bsp`: `start_clock` on `Interrupts<Bsp>`, so an AP can't reach `Clock` at all.
+- Stacks (`memory/stack.rs`) are 1 MiB (`KERNEL_SIZE`) on every processor. `stack::leak` returns a `Top`, which isn't `Copy`, so each stack has one user, and `stack::run_on` can safely switch to it. Nothing guards their bottoms yet: that needs the kernel to own the page tables, which OVMF maps read-only.
+- Tokens carry a role, `Bsp` or `Ap`. The continuation creates `Heap<Bsp>` on the new stack. Application processors run the same chain from `Heap<Ap>` to `Interrupts<Ap>`, started after `exit()`, so `trampoline::enter` makes their token (`Heap::application_processor(id)`, unsafe) and passes it to `ap_main`. The role holds the processor's `CpuId` (the BSP is `CpuId::BSP`), so `init_cpu` takes no argument. BSP-only steps exist only for `Bsp`: `start_clock` on `Interrupts<Bsp>`, so an AP can't reach `Clock` at all.
 
 ### Application processors (`smp.rs`, `trampoline.rs`)
 - Every application processor joins an executor on startup: `ap_main` brings it online, then runs `work::serve(id)` as its root future. That runs the jobs in the processor's mailbox one at a time, and halts in between (its timer is stopped, so only a wake-up IPI ends the halt). `work::spawn_on(cpu, future)` hands a `Send` future to a processor and returns a `JoinHandle` for its output, or `None` if that processor hasn't started. `bsp_main` sets up the runtime and mailboxes with `work::init` before the first spawn. `Startup::start` opens each AP mailbox on arrival with `work::open`, so jobs can queue before the worker polls.
@@ -142,7 +149,7 @@ run(local, task_context, async move {
 - Register the CPU's `WakeTarget` in an Embassy Sync `OnceLock` before spawning, since spawn immediately calls `__pender`. The callback in `work.rs` uses the logical CPU index to look up the target without locking, sets readiness and calls `arch::wake`. A remote wake sends an IPI on vector 35. The handler only acknowledges it.
 - Only the owning CPU polls the executor. `Executor::poll` clears readiness before polling so wakes during the poll survive. The platform loop checks `is_pending` with interrupts masked in `kernel_interrupts::wait_for_interrupt` before enabling interrupts and halting. Keep polling out of `__pender` and interrupt handlers.
 - `arch/x86_64/critical.rs` supplies the global `critical-section` hooks required when linking Embassy Sync on UEFI. They mask interrupts and use the unique GS base installed by `cpu::init` for nested ownership across CPUs. Keep them out of early startup, NMI and fault handlers. Debug boots exercise interrupt restoration on every processor. When an AP is available it holds the global section until the BSP observes contention, then both check ownership and interrupt restoration.
-- Data shared across CPUs and interrupt handlers goes behind a `kernel_interrupts::IrqMutex`. It masks local interrupts around an Embassy Sync blocking mutex with a per-lock Maitake spinlock. Debug boots check interrupt restoration on each CPU and exercise `try_with` against a lock held by an AP when available. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`mem.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
+- Data shared across CPUs and interrupt handlers goes behind a `kernel_interrupts::IrqMutex`. It masks local interrupts around an Embassy Sync blocking mutex with a per-lock Maitake spinlock. Debug boots check interrupt restoration on each CPU and exercise `try_with` against a lock held by an AP when available. Its data is only reachable in a closure (`with`), not through a guard, so locks and critical sections always end in reverse order. If the log is held when the kernel panics (`try_with`), the message goes through `arch::EmergencyConsole` instead. The allocator (`memory/mod.rs`) and the log use it, so handlers may allocate, free and log. Per-CPU data keeps `RefCell` behind `Local::with` instead: there, contention can only be re-entry on the same processor, which a `RefCell` reports and a spin lock would hang on.
 
 ### Device drivers (`crates/kernel-devices`, `drivers/*`, `crates/virtqueue`, `drivers.rs`)
 The rule is that whoever can stop a device owns all the memory it can reach. A borrow can't guarantee that, since safe code can leak a future, and the device would then keep writing to freed memory.
