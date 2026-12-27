@@ -12,6 +12,9 @@ pub const MODULE: &str = "host";
 /// starting at `ptr` in the guest's `memory` export, to the kernel log.
 pub const PRINT: &str = "wasmos_print";
 
+/// Maximum byte length of one raw print import. Larger requests trap.
+pub const MAX_PRINT_BYTES: usize = 4096;
+
 /// `wasmos_sleep(ticks: i64)`: returns once at least `ticks` full timer
 /// periods (about 10 ms each under QEMU, not calibrated) have passed. The
 /// guest is suspended meanwhile, so the rest of the kernel runs.

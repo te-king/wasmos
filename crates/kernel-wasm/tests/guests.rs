@@ -89,8 +89,8 @@ fn invalid_utf8_is_rejected_before_any_output() {
     let wasm = module(
         r#"
         (memory (export "memory") 1)
-        (data (i32.const 256) "\ff")
-        (func (export "main") i32.const 0 i32.const 257 call $print)"#,
+        (data (i32.const 4095) "\ff")
+        (func (export "main") i32.const 0 i32.const 4096 call $print)"#,
     );
     let host = TestHost::default();
     assert!(
@@ -280,4 +280,118 @@ fn cancelling_a_guest_releases_its_pending_sleep() {
     assert_eq!(Arc::strong_count(&registrations), 2);
     drop(guest);
     assert_eq!(Arc::strong_count(&registrations), 1);
+}
+
+#[test]
+fn excessive_print_length_traps_before_utf8_validation_or_output() {
+    let host = TestHost::default();
+    for len in [4097, 1048576] {
+        let wasm = module(&format!(
+            r#"
+            (memory (export "memory") 16)
+            (data (i32.const 0) "\ff")
+            (func (export "main") i32.const 0 i32.const {len} call $print)"#
+        ));
+        assert!(
+            immediate(&wasm, &host)
+                .unwrap_err()
+                .to_string()
+                .contains("length")
+        );
+    }
+    assert!(host.output.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_large_print_yields_to_a_ready_peer_and_resumes_on_character_boundaries() {
+    let text = format!("{}🦀{}", "a".repeat(1023), "z".repeat(3069));
+    let wasm = module(&format!(
+        r#"
+        (memory (export "memory") 1)
+        (data (i32.const 7) "{text}")
+        (func (export "main")
+            i32.const 7 i32.const 4096 call $print
+            i32.const 7 i32.const 1 call $print)"#
+    ));
+    let host = TestHost::default();
+    let peer = async { assert_eq!(host.output.lock().unwrap().len(), 4) };
+    let mut both = pin!(embassy_futures::join::join(run(&wasm, &host), peer));
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    for turn in 1..=5 {
+        let result = both.as_mut().poll(&mut Context::from_waker(&waker));
+        if turn < 5 {
+            assert!(result.is_pending());
+            assert_eq!(wakes.0.load(Ordering::Relaxed), turn);
+            assert_eq!(host.output.lock().unwrap().len(), turn * 4);
+        } else {
+            assert!(matches!(result, Poll::Ready((Ok(()), ()))));
+        }
+    }
+    let chunks = host.output.lock().unwrap();
+    assert!(chunks.iter().all(|s| s.len() <= 256));
+    assert_eq!(chunks.concat(), text + "a");
+}
+
+#[test]
+fn cancelling_a_suspended_print_drops_the_remaining_output() {
+    let host = TestHost::default();
+    let wasm = module(
+        r#"
+        (memory (export "memory") 1)
+        (func (export "main")
+            i32.const 0 i32.const 4096 call $print
+            i64.const 1 call $sleep)"#,
+    );
+    let mut guest = Box::pin(run(&wasm, &host));
+    assert!(
+        guest
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(guest);
+    assert_eq!(host.output.lock().unwrap().len(), 4);
+    assert!(host.sleeps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn start_and_small_prints_share_the_first_poll_allowance() {
+    let one = "i32.const 0 i32.const 1 call $print ";
+    let wasm = module(&format!(
+        r#"
+        (memory (export "memory") 1)
+        (func $init {one}) (start $init)
+        (func (export "main") {})"#,
+        one.repeat(8)
+    ));
+    let host = TestHost::default();
+    let mut guest = pin!(run(&wasm, &host));
+    let mut cx = Context::from_waker(Waker::noop());
+    for count in [4, 8] {
+        assert!(guest.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(host.output.lock().unwrap().len(), count);
+    }
+    assert!(matches!(guest.poll(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(host.output.lock().unwrap().len(), 9);
+}
+
+#[test]
+fn start_traps_before_an_over_budget_print() {
+    let wasm = module(
+        r#"
+        (memory (export "memory") 1)
+        (func $init
+            i32.const 0 i32.const 1 call $print
+            i32.const 0 i32.const 1024 call $print)
+        (start $init) (func (export "main"))"#,
+    );
+    let host = TestHost::default();
+    assert!(
+        immediate(&wasm, &host)
+            .unwrap_err()
+            .to_string()
+            .contains("start")
+    );
+    assert_eq!(host.output.lock().unwrap().len(), 1);
 }

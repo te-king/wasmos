@@ -21,6 +21,16 @@ pub trait Host {
     fn sleep(&self, ticks: u64) -> impl Future<Output = ()> + Send;
 }
 
+/// All imports share this allowance, including the start function and
+/// the first slice of main. Refill only after a guaranteed yield.
+const WRITES: usize = 4;
+
+struct State<'h, H> {
+    host: &'h H,
+    writes: usize,
+    starting: bool,
+}
+
 /// The fuel a guest runs on between yields. Under QEMU without KVM, wasmi
 /// gets through about 300,000 a second, so this is about 35 ms; on hardware
 /// it's far less, and a smaller slice would spend more time resuming.
@@ -42,6 +52,7 @@ pub async fn run(wasm: &[u8], host: &impl Host) -> Result<(), Error> {
             ResumableCall::Finished => return Ok(()),
             ResumableCall::OutOfFuel(call) => {
                 embassy_futures::yield_now().await;
+                store.data_mut().writes = WRITES;
                 store.set_fuel(refill(call.required_fuel()))?;
                 call.resume(&mut store, &mut [])?
             }
@@ -50,6 +61,13 @@ pub async fn run(wasm: &[u8], host: &impl Host) -> Result<(), Error> {
                 // a real trap and must propagate to the caller.
                 match call.host_error().downcast_ref::<Request>().copied() {
                     Some(Request::Sleep(ticks)) => host.sleep(ticks).await,
+                    Some(Request::Print(mut output)) => loop {
+                        embassy_futures::yield_now().await;
+                        store.data_mut().writes = WRITES;
+                        if output.write((&mut store).into())? {
+                            break;
+                        }
+                    },
                     None => return Err(call.into_host_error()),
                 }
                 call.resume(&mut store, &[], &mut [])?
@@ -67,7 +85,10 @@ fn refill(required: u64) -> u64 {
 
 /// A fresh instance of `wasm`, whose start function has run, and its entry
 /// point. Its store holds the fuel for the entry point's first slice.
-fn instantiate<'h, H: Host>(wasm: &[u8], host: &'h H) -> Result<(Store<&'h H>, Func), Error> {
+fn instantiate<'h, H: Host>(
+    wasm: &[u8],
+    host: &'h H,
+) -> Result<(Store<State<'h, H>>, Func), Error> {
     // Compiled eagerly, when the module is created: compiling a function
     // lazily, on its first call, burns fuel too, and running out there is an
     // error rather than a call that can be resumed.
@@ -77,13 +98,21 @@ fn instantiate<'h, H: Host>(wasm: &[u8], host: &'h H) -> Result<(Store<&'h H>, F
             .compilation_mode(CompilationMode::Eager),
     );
     let module = Module::new(&engine, wasm)?;
-    let mut store = Store::new(&engine, host);
+    let mut store = Store::new(
+        &engine,
+        State {
+            host,
+            writes: WRITES,
+            starting: true,
+        },
+    );
     store.set_fuel(START_FUEL)?;
     let instance = host::linker(&engine)?.instantiate_and_start(&mut store, &module)?;
     // Typed, to check the entry point's signature.
     let entry = *instance
         .get_typed_func::<(), ()>(&store, wasmos_abi::ENTRY)?
         .func();
+    store.data_mut().starting = false;
     store.set_fuel(SLICE)?;
     Ok((store, entry))
 }
