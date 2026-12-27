@@ -7,9 +7,6 @@ edition = "2024"
 resolver = "3"
 members = [
     "crates/abi",
-    "crates/driver-qemu-exit",
-    "crates/driver-uart16550",
-    "crates/driver-virtio-rng",
     "crates/kernel",
     "crates/kernel-devices",
     "crates/kernel-interrupts",
@@ -19,6 +16,7 @@ members = [
     "crates/virtqueue",
     "crates/wlib",
     "crates/wshell",
+    "drivers/*",
 ]
 
 [features]
@@ -33,7 +31,7 @@ kernel = { path = "crates/kernel", artifact = "bin", target = "aarch64-unknown-u
 ovmf-prebuilt = "0.2.9"
 tempfile = "3.27"
 anyhow = "1"
-driver-qemu-exit = { path = "crates/driver-qemu-exit" }
+driver-qemu-exit = { path = "drivers/qemu-exit" }
 wait-timeout = "0.2.1"
 clap = { version = "4.6", features = ["derive", "env"] }
 

@@ -22,14 +22,14 @@ kernel-time = { path = "../kernel-time" }
 kernel-wasm = { path = "../kernel-wasm" }
 
 # device drivers
-driver-virtio-rng = { path = "../driver-virtio-rng", optional = true }
+driver-virtio-rng = { path = "../../drivers/virtio-rng", optional = true }
 
 # os applications
 wshell = { path = "../wshell", artifact = "bin", target = "wasm32-unknown-unknown" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-driver-uart16550 = { path = "../driver-uart16550" }
-driver-qemu-exit = { path = "../driver-qemu-exit", optional = true }
+driver-uart16550 = { path = "../../drivers/uart16550" }
+driver-qemu-exit = { path = "../../drivers/qemu-exit", optional = true }
 critical-section = { version = "1.2", features = ["restore-state-u8"] }
 x2apic = "0.5.0"
 x86_64 = "0.15.5"
