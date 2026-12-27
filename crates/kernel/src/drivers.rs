@@ -8,18 +8,40 @@ use kernel_time::Timer;
 
 pub use driver::Error;
 
-const DRIVERS: &[Registration<Timer>] = &[
+#[cfg(feature = "virtio-rng")]
+pub type Reader = driver_virtio_rng::Reader;
+#[cfg(not(feature = "virtio-rng"))]
+pub type Reader = core::convert::Infallible;
+
+type Interface = Option<Reader>;
+
+struct DeviceTimer(&'static Timer);
+
+impl kernel_devices::Timer for DeviceTimer {
+    fn sleep(&self, periods: u64) -> impl Future<Output = ()> {
+        self.0.sleep(periods)
+    }
+
+    fn within(&self, periods: u64, done: impl Fn() -> bool) -> impl Future<Output = bool> {
+        self.0.within(periods, done)
+    }
+}
+
+const DRIVERS: &[Registration<DeviceTimer, Interface>] = &[
     #[cfg(feature = "virtio-rng")]
     Registration::new::<driver_virtio_rng::VirtioRng, Boot>(),
     #[cfg(feature = "edu")]
     Registration::new::<driver_edu::Edu, Boot>(),
 ];
 
-pub async fn start(timer: &Timer, root: Option<PciRoot>) -> Result<Devices, Error> {
+pub async fn start(
+    timer: &'static Timer,
+    root: Option<PciRoot>,
+) -> Result<Devices<Interface>, Error> {
     let Some(root) = root else {
         return Ok(Devices::default());
     };
-    driver::start(pci::enumerate(root), DRIVERS, timer, |line| {
+    driver::start(pci::enumerate(root), DRIVERS, &DeviceTimer(timer), |line| {
         crate::logln!("{line}")
     })
     .await
@@ -29,28 +51,28 @@ pub async fn start(timer: &Timer, root: Option<PciRoot>) -> Result<Devices, Erro
 struct Boot;
 
 #[cfg(feature = "edu")]
-impl driver::Diagnostic<driver_edu::Edu> for Boot {
+impl driver::Diagnostic<driver_edu::Edu, Interface> for Boot {
     async fn check(
         device: &mut driver_edu::Edu,
         address: pci::Address,
         log: driver::Log,
-    ) -> Result<(), driver_edu::Error> {
+    ) -> Result<Interface, driver_edu::Error> {
         let (major, minor) = device.version();
         device.check_liveness()?;
         log(format_args!(
             "edu: {address} version {major}.{minor}, liveness passed"
         ));
-        Ok(())
+        Ok(None)
     }
 }
 
 #[cfg(feature = "virtio-rng")]
-impl driver::Diagnostic<driver_virtio_rng::VirtioRng> for Boot {
+impl driver::Diagnostic<driver_virtio_rng::VirtioRng, Interface> for Boot {
     async fn check(
         device: &mut driver_virtio_rng::VirtioRng,
         address: pci::Address,
         log: driver::Log,
-    ) -> Result<(), driver_virtio_rng::Error> {
+    ) -> Result<Interface, driver_virtio_rng::Error> {
         use embassy_futures::join::join;
 
         let (a, b) = device
@@ -65,6 +87,6 @@ impl driver::Diagnostic<driver_virtio_rng::VirtioRng> for Boot {
         a?;
         b?;
         log(format_args!("entropy: {address} two 16-byte reads passed"));
-        Ok(())
+        Ok(Some(device.reader()))
     }
 }

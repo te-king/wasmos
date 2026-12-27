@@ -54,6 +54,7 @@ pub async fn kernel_main(
         error,
     })?;
     let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
+    let reader = devices.first_interface();
     run::supervise(
         async || devices.next_failure().await,
         smoke::shell(shell.clone(), timer),
@@ -65,7 +66,7 @@ pub async fn kernel_main(
                 })
                 .transpose()
         },
-        smoke::tick_task(timer),
+        smoke::checks(timer, reader),
         async { timer.sleep(SHUTDOWN_TICKS).await },
     )
     .await

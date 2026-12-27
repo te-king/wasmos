@@ -1,6 +1,7 @@
-//! Embedded guest and clock check for the default boot smoke test.
+//! Embedded guest, clock and live entropy checks for the default boot smoke test.
 
-use crate::{log, logln};
+use crate::{drivers, log, logln};
+use kernel_devices::pci::Address;
 use kernel_time::Timer;
 
 pub(super) const WSHELL: &[u8] = include_bytes!(env!("CARGO_BIN_FILE_WSHELL"));
@@ -25,11 +26,93 @@ pub(super) async fn shell(
     program.run(&Services(timer)).await
 }
 
-pub(super) async fn tick_task(timer: &Timer) {
+pub(super) async fn checks(
+    timer: &Timer,
+    reader: Option<(Address, drivers::Reader)>,
+) -> Result<(), drivers::Error> {
     let mut seen = [0; 3];
     for tick in &mut seen {
         timer.next_tick().await;
         *tick = kernel_time::now();
     }
     logln!("timer: ticks {seen:?}");
+    #[cfg(not(feature = "virtio-rng"))]
+    let _ = reader;
+    #[cfg(feature = "virtio-rng")]
+    if let Some((address, reader)) = reader {
+        const READ_TICKS: u64 = 500;
+        check_entropy(address, reader, timer.sleep(READ_TICKS)).await?;
+        logln!("rng: {address} post-start read passed");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "virtio-rng")]
+async fn check_entropy(
+    address: Address,
+    mut reader: impl embedded_io_async::Read<Error = driver_virtio_rng::Error>,
+    deadline: impl Future<Output = ()>,
+) -> Result<(), drivers::Error> {
+    use alloc::boxed::Box;
+    use driver_virtio_rng::VirtioRng;
+    use embassy_futures::select::{Either, select};
+    use kernel_devices::pci::driver::Driver;
+
+    let failure = |source| drivers::Error {
+        address,
+        driver: VirtioRng::NAME,
+        source,
+    };
+    // Submit once and drop the pending read. The retry must progress even
+    // on a one-slot queue after the abandoned descriptor is returned.
+    if let core::task::Poll::Ready(result) = embassy_futures::poll_once(reader.read(&mut [0; 16])) {
+        result.map_err(|err| failure(Box::new(err)))?;
+    }
+    match select(reader.read_exact(&mut [0; 16]), deadline).await {
+        Either::First(Ok(())) => Ok(()),
+        Either::First(Err(err)) => Err(failure(Box::new(err))),
+        Either::Second(()) => Err(failure("post-start entropy read timed out".into())),
+    }
+}
+
+#[cfg(all(test, feature = "virtio-rng"))]
+mod tests {
+    use super::*;
+    use core::{
+        cell::Cell,
+        future::{pending, ready},
+        task::Poll,
+    };
+    use driver_virtio_rng::Error;
+    use embassy_futures::poll_once;
+    use embedded_io_async::{ErrorType, Read};
+
+    struct Stalled<'a>(&'a Cell<usize>);
+    impl ErrorType for Stalled<'_> {
+        type Error = Error;
+    }
+
+    impl Read for Stalled<'_> {
+        async fn read(&mut self, _: &mut [u8]) -> Result<usize, Error> {
+            self.0.set(self.0.get() + 1);
+            pending().await
+        }
+    }
+
+    #[test]
+    fn stalled_retry_has_its_own_deadline_and_device_identity() {
+        let address = Address::new(0, 0, 3, 0);
+        let calls = Cell::new(0);
+        let Poll::Ready(Err(err)) = poll_once(check_entropy(address, Stalled(&calls), ready(())))
+        else {
+            panic!("stalled read exceeded the deadline");
+        };
+        assert_eq!(calls.get(), 2);
+        assert_eq!(err.address, address);
+        assert_eq!(err.driver, "virtio-rng");
+        assert_eq!(
+            alloc::format!("{}", err.source),
+            "post-start entropy read timed out"
+        );
+    }
 }

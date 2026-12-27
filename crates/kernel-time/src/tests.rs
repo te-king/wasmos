@@ -71,9 +71,9 @@ fn full_periods_and_coalesced_ticks() {
 }
 
 #[test]
-fn device_sleep_wakes_only_at_the_deadline() {
+fn sleep_wakes_only_at_the_deadline() {
     let _guard = SERIAL.lock().unwrap();
-    let mut task = Task::start(kernel_devices::Timer::sleep(&TIMER, 3));
+    let mut task = Task::start(TIMER.sleep(3));
     assert!(task.poll().is_pending());
     advance(1);
     assert!(!task.cpu.is_pending());
@@ -135,7 +135,7 @@ fn within_checks_now_and_at_deadline() {
     let mut task = Task::start(async move {
         assert!(TIMER.within(1, || true).await);
         assert_eq!(now(), end - 2);
-        let success = kernel_devices::Timer::within(&TIMER, 1, || now() == end);
+        let success = TIMER.within(1, || now() == end);
         let timeout = TIMER.within(1, || false);
         assert_eq!(join(success, timeout).await, (true, false));
     });
