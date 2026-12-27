@@ -15,29 +15,30 @@ pub(crate) fn start(firmware: BootServices) -> ! {
 }
 
 /// # Safety
-/// Call once after firmware exit with exclusive access to the first PL011.
+/// Call once after firmware exit with exclusive access to the selected PL011.
 pub(crate) unsafe fn early_init(board: &Hardware) -> (Console, EmergencyConsole) {
     // SAFETY: QEMU virt's firmware initialized and identity mapped this
     // PL011. The caller guarantees exclusive access.
     unsafe { driver_pl011::open(board.pl011.base()) }
 }
 
-fn enter(top: stack::Top, board: &'static Hardware) -> ! {
+fn enter(top: stack::Top, board: &Hardware) -> ! {
     // SAFETY: The new, permanent stack is 16-byte aligned for AAPCS64.
-    // The first argument in x0 refers to static data outside both stacks.
+    // x0 borrows the board description on the previous stack. That frame
+    // stays live, and the kernel never reuses firmware stack pages.
     unsafe {
         asm!(
             "mov sp, {top}",
             "br {entry}",
             top = in(reg) top.into_ptr(),
-            entry = in(reg) on_kernel_stack as extern "C" fn(&'static Hardware) -> !,
+            entry = in(reg) on_kernel_stack as extern "C" fn(&Hardware) -> !,
             in("x0") board,
             options(noreturn),
         )
     }
 }
 
-extern "C" fn on_kernel_stack(board: &'static Hardware) -> ! {
+extern "C" fn on_kernel_stack(board: &Hardware) -> ! {
     // SAFETY: virt's GICv2 distributor and CPU interface are identity
     // mapped as device memory. Only the BSP runs, with IRQs masked and
     // no firmware interrupt handlers or other drivers accessing the GIC.

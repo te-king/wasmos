@@ -80,9 +80,9 @@ pub(crate) fn start(firmware: BootServices) -> ! {
 
 /// # Safety
 /// Call once after firmware exit, with interrupts masked and exclusive
-/// access to the legacy PICs and COM1.
+/// access to the legacy PICs and the selected PC serial port.
 pub(crate) unsafe fn early_init(board: &Hardware) -> (Console, EmergencyConsole) {
-    // SAFETY: The firmware no longer drives the PICs or COM1.
+    // SAFETY: The firmware no longer drives the PICs or the serial port.
     unsafe { int::disable_legacy_pic() };
     // SAFETY: The caller hands us exclusive access to the serial port.
     unsafe { uart::open(board.uart16550) }.unwrap()

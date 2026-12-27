@@ -1,0 +1,230 @@
+use super::{Ecam, acpi::Acpi, dtb, firmware, virt::Virt};
+use alloc::vec::Vec;
+use uefi::boot::{MemoryDescriptor, MemoryType};
+use vm_fdt::FdtWriter;
+
+#[test]
+fn firmware_reads_must_fit_one_data_descriptor() {
+    let mut d = MemoryDescriptor {
+        ty: MemoryType::ACPI_RECLAIM,
+        phys_start: 0x1000,
+        page_count: 1,
+        ..Default::default()
+    };
+    assert!(firmware::contains(&d, 0x1ff0, 16));
+    for (base, len) in [
+        (0, 1),
+        (0xfff, 2),
+        (0x1ff0, 17),
+        (usize::MAX, 8),
+        (0x1000, 0),
+    ] {
+        assert!(!firmware::contains(&d, base, len));
+    }
+    for ty in [
+        MemoryType::CONVENTIONAL,
+        MemoryType::MMIO,
+        MemoryType::RESERVED,
+    ] {
+        d.ty = ty;
+        assert!(!firmware::contains(&d, 0x1000, 1));
+    }
+}
+
+fn fix_sum(bytes: &mut [u8], offset: usize) {
+    bytes[offset] = 0;
+    bytes[offset] = bytes.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+}
+
+// Small physical memory image. Use wire offsets independent of the parser.
+fn image() -> [u8; 1024] {
+    let mut data = [0u8; 1024];
+    data[..8].copy_from_slice(b"RSD PTR ");
+    data[15] = 2;
+    data[20] = 36;
+    data[24..32].copy_from_slice(&64u64.to_le_bytes());
+    fix_sum(&mut data[..20], 8);
+    fix_sum(&mut data[..36], 32);
+
+    let mut table = |base: usize, len: usize, sig: &[u8; 4], fill: fn(&mut [u8])| {
+        let t = &mut data[base..base + len];
+        t[..4].copy_from_slice(sig);
+        t[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        fill(t);
+        fix_sum(t, 9);
+    };
+    table(64, 68, b"XSDT", |t| {
+        for (ptr, addr) in t[36..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([160u64, 256, 448, 576])
+        {
+            ptr.copy_from_slice(&addr.to_le_bytes());
+        }
+    });
+    table(160, 80, b"SPCR", |t| {
+        t[36] = 3;
+        t[44..52].copy_from_slice(&0x0901_0000u64.to_le_bytes());
+    });
+    table(256, 148, b"APIC", |t| {
+        let cpu = &mut t[44..124];
+        cpu[..2].copy_from_slice(&[11, 80]);
+        cpu[12] = 1;
+        cpu[32..40].copy_from_slice(&0x0803_0000u64.to_le_bytes());
+        let dist = &mut t[124..];
+        dist[..2].copy_from_slice(&[12, 24]);
+        dist[8..16].copy_from_slice(&0x0802_0000u64.to_le_bytes());
+        dist[20] = 2;
+    });
+    table(448, 96, b"GTDT", |t| t[64] = 26);
+    table(576, 60, b"MCFG", |t| {
+        t[44..52].copy_from_slice(&0x40_1000_0000u64.to_le_bytes());
+        t[55] = 255;
+    });
+    data
+}
+
+fn acpi(bytes: &[u8]) -> Option<Acpi<'_>> {
+    Acpi::parse(0, |base, len| bytes.get(base..)?.get(..len))
+}
+
+fn tree() -> Vec<u8> {
+    let mut f = FdtWriter::new().unwrap();
+    let root = f.begin_node("").unwrap();
+    f.property_u32("#address-cells", 2).unwrap();
+    f.property_u32("#size-cells", 2).unwrap();
+    for (name, compatible, regs) in [
+        ("serial@9010000", "arm,pl011", &[0x0901_0000, 4096][..]),
+        (
+            "intc@8020000",
+            "arm,gic-400",
+            &[0x0802_0000, 4096, 0x0803_0000, 8192],
+        ),
+        (
+            "pci@4010000000",
+            "pci-host-ecam-generic",
+            &[0x40_1000_0000, 1 << 28],
+        ),
+    ] {
+        let n = f.begin_node(name).unwrap();
+        f.property_string("compatible", compatible).unwrap();
+        f.property_array_u64("reg", regs).unwrap();
+        if name.starts_with("pci") {
+            f.property_array_u32("bus-range", &[0, 255]).unwrap();
+        }
+        f.end_node(n).unwrap();
+    }
+    let timer = f.begin_node("timer").unwrap();
+    f.property_string("compatible", "arm,armv8-timer").unwrap();
+    f.property_array_u32("interrupts", &[1, 13, 4, 1, 14, 4, 1, 10, 4])
+        .unwrap();
+    f.end_node(timer).unwrap();
+    f.end_node(root).unwrap();
+    f.finish().unwrap()
+}
+
+fn dtb(data: &[u8]) -> Option<(Virt, Option<Ecam>)> {
+    dtb::parse(0, |base, len| data.get(base..)?.get(..len))
+}
+
+#[test]
+fn both_formats_supply_nondefault_devices_and_high_ecam() {
+    let bytes = image();
+    let tables = acpi(&bytes).unwrap();
+    let (board, window) = dtb(&tree()).unwrap();
+    for hw in [Virt::from_acpi(&tables).unwrap(), board] {
+        assert_eq!(hw.pl011.base().addr().get(), 0x0901_0000);
+        assert_eq!(hw.gic_distributor.base().addr().get(), 0x0802_0000);
+        assert_eq!(hw.gic_cpu_interface.base().addr().get(), 0x0803_0000);
+        assert_eq!(hw.virtual_timer_ppi, 10);
+    }
+    assert_eq!(window, Ecam::new(0x40_1000_0000, 0, 255));
+    assert_eq!(tables.ecam, window);
+}
+
+#[test]
+fn invalid_checksums_and_short_reads_never_supply_devices() {
+    for offset in [8, 32, 64 + 9, 160 + 9, 256 + 9, 448 + 9] {
+        let mut bytes = image();
+        bytes[offset] ^= 1;
+        assert!(acpi(&bytes).as_ref().and_then(Virt::from_acpi).is_none());
+    }
+    assert!(acpi(&image()[..35]).is_none());
+    assert!(acpi(&image()[..132]).is_some());
+    assert!(acpi(&image()[..131]).is_none());
+    assert!(acpi(&image()[..635]).unwrap().ecam.is_none());
+}
+
+#[test]
+fn invalid_madt_entries_and_non_ppi_timers_are_rejected() {
+    for (offset, value) in [(45, 0), (45, 1), (45, 255), (56, 0), (144, 3)] {
+        let mut bytes = image();
+        bytes[256 + offset] = value;
+        fix_sum(&mut bytes[256..404], 9);
+        assert!(Virt::from_acpi(&acpi(&bytes).unwrap()).is_none());
+    }
+    for irq in [15, 32] {
+        let mut bytes = image();
+        bytes[448 + 64] = irq;
+        fix_sum(&mut bytes[448..544], 9);
+        assert!(Virt::from_acpi(&acpi(&bytes).unwrap()).is_none());
+    }
+}
+
+#[test]
+fn malformed_tree_offsets_and_truncation_fail_cleanly() {
+    let mut blob = tree();
+    assert!(dtb(&blob[..blob.len() - 1]).is_none());
+    let structure = u32::from_be_bytes(blob[8..12].try_into().unwrap()) as usize;
+    // BEGIN_NODE and empty root name precede the first property header.
+    blob[structure + 16..structure + 20].fill(0xff);
+    assert!(dtb(&blob).is_none());
+    blob[12..16].fill(0xff);
+    assert!(dtb(&blob).is_none());
+}
+
+#[test]
+fn aliasing_register_banks_and_invalid_windows_are_rejected() {
+    for uart in [0x0800_0000, 0x0801_1000, 0x0900_0001, 0x4000_0000] {
+        assert!(Virt::new(uart, 0x0800_0000, 0x0801_0000, 11).is_none());
+    }
+    assert!(Ecam::new(0x1000, 0, 255).is_none());
+    assert!(Ecam::new(0xe000_0000, 8, 7).is_none());
+    assert!(Ecam::new(usize::MAX << 20, 0, 255).is_none());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn legacy_rsdt_redirects_only_to_a_standard_pc_serial_port() {
+    use super::pc::Pc;
+    let mut bytes = image();
+    bytes[15] = 0;
+    bytes[16..20].copy_from_slice(&64u32.to_le_bytes());
+    fix_sum(&mut bytes[..20], 8);
+    bytes[64..68].copy_from_slice(b"RSDT");
+    bytes[68] = 40;
+    fix_sum(&mut bytes[64..104], 9);
+    for (space, port, expected) in [
+        (1, 0x2f8u64, Some(0x2f8)),
+        (0, 0x3f8, None),
+        (1, 0xcf8, None),
+    ] {
+        bytes[160 + 36] = 0;
+        bytes[160 + 40] = space;
+        bytes[160 + 44..160 + 52].copy_from_slice(&port.to_le_bytes());
+        fix_sum(&mut bytes[160..240], 9);
+        let pc = Pc::from_acpi(&acpi(&bytes).unwrap());
+        assert_eq!(pc.map(|pc| pc.uart16550), expected);
+    }
+}
+
+#[test]
+fn broken_optional_mcfg_does_not_discard_working_devices() {
+    let mut bytes = image();
+    bytes[576 + 52] = 1;
+    fix_sum(&mut bytes[576..636], 9);
+    let tables = acpi(&bytes).unwrap();
+    assert!(tables.ecam.is_none());
+    assert!(Virt::from_acpi(&tables).is_some());
+}

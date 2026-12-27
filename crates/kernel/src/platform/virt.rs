@@ -36,6 +36,70 @@ impl Virt {
         gic_cpu_interface: Mmio::new(0x0801_0000).unwrap(),
         virtual_timer_ppi: 11,
     };
+
+    // QEMU virt's low peripheral window is below RAM. Firmware describes
+    // the devices within it. Never turn a RAM address into a register bank.
+    pub(super) fn new(uart: usize, distributor: usize, cpu: usize, ppi: u32) -> Option<Self> {
+        let banks = [uart, distributor, cpu];
+        // GICC_DIR lies on the second page of the CPU interface.
+        let cpu_pages = cpu..cpu.checked_add(8192)?;
+        if ppi >= 16
+            || !banks.iter().all(|a| (0x0800_0000..0x1000_0000).contains(a))
+            || uart == distributor
+            || cpu_pages.end > 0x1000_0000
+            || cpu_pages.contains(&uart)
+            || cpu_pages.contains(&distributor)
+        {
+            return None;
+        }
+        Some(Self {
+            pl011: Mmio::new(uart)?,
+            gic_distributor: Mmio::new(distributor)?,
+            gic_cpu_interface: Mmio::new(cpu)?,
+            virtual_timer_ppi: ppi,
+        })
+    }
+
+    pub(super) fn from_acpi(tables: &super::acpi::Acpi<'_>) -> Option<Self> {
+        use super::acpi::{address, word};
+        use ::acpi::sdt::{
+            madt::{GiccEntry, GicdEntry, Madt},
+            spcr::SpcrInterfaceType,
+        };
+        use core::mem::{offset_of, size_of};
+
+        let (SpcrInterfaceType::ArmPL011, 0, uart) = tables.console()? else {
+            return None;
+        };
+        // ACPI GTDT, Virtual Timer GSIV. GIC private interrupts start at 16.
+        let ppi = word(tables.gtdt?, 64)?.checked_sub(16)?;
+        let mut entries = tables.madt?.get(size_of::<Madt>()..)?;
+        let (mut cpu, mut distributor) = (None, None);
+        while !entries.is_empty() {
+            let len = usize::from(*entries.get(1)?);
+            if len < 2 {
+                return None;
+            }
+            let (entry, rest) = entries.split_at_checked(len)?;
+            entries = rest;
+            match entry[0] {
+                11 if word(entry, offset_of!(GiccEntry, flags))? & 1 != 0 => {
+                    cpu = Some(address(
+                        entry,
+                        offset_of!(GiccEntry, gic_registers_address),
+                    )?);
+                }
+                12 if *entry.get(offset_of!(GicdEntry, gic_version))? == 2 => {
+                    distributor = Some(address(
+                        entry,
+                        offset_of!(GicdEntry, physical_base_address),
+                    )?);
+                }
+                _ => {}
+            }
+        }
+        Self::new(uart, distributor?, cpu?, ppi)
+    }
 }
 
 #[test]
