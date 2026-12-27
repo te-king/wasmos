@@ -74,8 +74,8 @@ fn bsp_main(
                 .serve(async |timer| {
                     #[cfg(debug_assertions)]
                     check_busy_timer();
-                    smp::start(&targets, timer).await;
-                    kernel_main(timer, pci).await
+                    let first_ap = smp::start(&targets, timer).await;
+                    kernel_main(timer, pci, first_ap).await
                 })
                 .await;
             finish(result)

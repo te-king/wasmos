@@ -39,6 +39,7 @@ enum WorkerState {
     #[default]
     Available,
     Claimed,
+    Running,
     Stopped,
 }
 
@@ -57,6 +58,21 @@ impl Mailbox {
     pub fn open(&self) {
         self.queue
             .lock(|queue| queue.open = queue.worker != WorkerState::Stopped);
+    }
+
+    /// Open for submissions only after the worker has polled its service.
+    /// Return false if the worker hasn't started, has stopped, or the queue
+    /// is busy. Never spin on a CPU that might have stalled during startup.
+    pub fn try_open_running(&self) -> bool {
+        self.queue
+            .try_lock(|queue| {
+                if queue.worker != WorkerState::Running {
+                    return false;
+                }
+                queue.open = true;
+                true
+            })
+            .unwrap_or(false)
     }
 
     /// Claim this mailbox's only worker, before or after [`Self::open`].
@@ -108,6 +124,9 @@ impl Worker<'_> {
     /// Run jobs one at a time. Dropping this future also drops the worker,
     /// even if it was never polled.
     pub async fn serve(self) -> Infallible {
+        self.0
+            .queue
+            .lock(|queue| queue.worker = WorkerState::Running);
         loop {
             // Release the queue lock before polling a job. A producer that
             // races the empty check leaves a signal for the next wait.

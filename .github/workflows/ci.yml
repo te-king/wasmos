@@ -64,6 +64,9 @@ jobs:
           grep -F 'platform: UEFI acpi=2+' target/pci-boot.log
           # MP Services discovery must survive the move to the kernel stack.
           test "$(grep -c '^cpu [0-9]*: online' target/pci-boot.log)" = 4
+          for cpu in 0 1 2 3; do
+            grep -Eq "^cpu $cpu: online[[:space:]]*$" target/pci-boot.log
+          done
           test "$(grep -c '^Hello, world!' target/pci-boot.log)" = 2
           test "$(grep -c '^entropy:' target/pci-boot.log)" = 1
           grep -Eq '^entropy: [[:xdigit:]:.]+ two 16-byte reads passed[[:space:]]*$' target/pci-boot.log
@@ -75,6 +78,9 @@ jobs:
             /^Hello, world!/ {guest = 1; exit}
             END {exit !(guest && checks == 3)}
           ' target/pci-boot.log
+
+      - name: Check x86 CPU startup deadlines and disabled CPUs
+        run: bash scripts/test-smp.sh
 
       - name: Boot the same kernel without the entropy device
         run: |

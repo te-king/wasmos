@@ -50,8 +50,8 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
         let result = clock
             .service
             .serve(async move |timer| {
-                startup.start(local, timer, ap_main).await?;
-                kernel_main(timer, Some(pci)).await?;
+                let first_ap = startup.start(local, timer, ap_main).await?;
+                kernel_main(timer, Some(pci), first_ap).await?;
                 Ok::<_, KernelError>(())
             })
             .await;

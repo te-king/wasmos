@@ -47,13 +47,11 @@ fn pend(context: *mut ()) {
     }
 }
 
-/// Opens `cpu`'s mailbox, once it has started: from then on, its jobs are
-/// waiting for [`serve`] on it.
-///
-/// # Panics
-/// If [`init`] hasn't made a mailbox for `cpu`.
-pub fn open(cpu: CpuId) {
-    mailbox(cpu).expect("no mailbox for this processor").open();
+/// The BSP alone admits work. A late AP can start its worker after a
+/// timeout, but the mailbox stays closed if the BSP has stopped waiting.
+pub async fn wait_for_worker(cpu: CpuId, timer: &kernel_time::Timer) -> bool {
+    let mailbox = mailbox(cpu).expect("no mailbox for this processor");
+    timer.within(100, || mailbox.try_open_running()).await
 }
 
 /// Runs `future` on processor `cpu`, after the jobs already handed to it.

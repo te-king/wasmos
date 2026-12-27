@@ -12,7 +12,6 @@ use alloc::boxed::Box;
 use core::{
     arch::{asm, naked_asm},
     mem::offset_of,
-    sync::atomic::{AtomicBool, Ordering},
 };
 use kernel_time::Timer;
 use smccc::{Hvc, psci};
@@ -32,14 +31,13 @@ struct Handoff {
     sctlr: u64,
     affinity: u64,
     cpu: CpuId,
-    online: AtomicBool,
 }
 
 /// Bring up one CPU at a time. Each handoff and stack stays reserved
 /// even after a timeout, since PSCI may still transfer control to it.
-pub(super) async fn start(targets: &[u64], timer: &Timer) {
+pub(super) async fn start(targets: &[u64], timer: &Timer) -> Option<CpuId> {
     if targets.is_empty() {
-        return;
+        return None;
     }
     assert_eq!(CurrentEL.read(CurrentEL::EL), 1, "PSCI HVC requires EL1");
     for (index, &target) in targets.iter().enumerate() {
@@ -57,7 +55,6 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) {
             sctlr: SCTLR_EL1.get(),
             affinity: target,
             cpu,
-            online: AtomicBool::new(false),
         }));
         let context = core::ptr::from_ref(handoff).expose_provenance();
         // The first loads on the new CPU bypass its cache. Clean the
@@ -77,12 +74,9 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) {
         psci::cpu_on::<Hvc>(target, trampoline as *const () as u64, context as u64)
             .unwrap_or_else(|e| panic!("cpu {cpu}: PSCI CPU_ON({target:#x}): {e}"));
         assert!(
-            timer
-                .within(100, || handoff.online.load(Ordering::Acquire))
-                .await,
-            "cpu {cpu}: startup timed out (MPIDR {target:#x})"
+            work::wait_for_worker(cpu, timer).await,
+            "cpu {cpu}: mailbox worker timed out (MPIDR {target:#x})"
         );
-        work::open(cpu);
         #[cfg(debug_assertions)]
         {
             // Exercise every mailbox, including CPUs without a guest.
@@ -97,8 +91,10 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) {
             logln!("smp: mailbox and timer passed on cpu {cpu}");
         }
     }
+    let first = CpuId::nth(1);
     #[cfg(debug_assertions)]
-    super::critical::check_contention(CpuId::nth(1)).await;
+    super::critical::check_contention(first).await;
+    Some(first)
 }
 
 /// # Safety
@@ -164,7 +160,6 @@ extern "C" fn ap_main(handoff: &'static Handoff) -> ! {
         },
         async move {
             logln!("cpu {cpu}: online (aarch64)");
-            handoff.online.store(true, Ordering::Release);
             work::serve(cpu).await
         },
     )
