@@ -268,3 +268,38 @@ fn submission_racing_worker_drop_never_strands_a_handle() {
         assert!(mailbox.spawn(async {}).is_none());
     });
 }
+
+#[test]
+fn opening_for_cpu_startup_requires_a_polled_worker() {
+    let mailbox = Mailbox::default();
+    assert!(!mailbox.try_open_running());
+    let mut service = Box::pin(mailbox.take_worker().unwrap().serve());
+    assert!(!mailbox.try_open_running());
+    assert!(mailbox.spawn(async {}).is_none());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(service.as_mut().poll(&mut cx).is_pending());
+    assert!(mailbox.try_open_running());
+    let job = mailbox.spawn(async { 42 }).unwrap();
+    assert!(service.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(pin!(job).poll(&mut cx), Poll::Ready(Ok(42)));
+
+    drop(service);
+    assert!(!mailbox.try_open_running());
+    assert!(mailbox.spawn(async {}).is_none());
+}
+
+#[test]
+fn a_worker_arriving_after_the_bsp_stops_waiting_cannot_admit_jobs() {
+    let mailbox = Mailbox::default();
+    assert!(!mailbox.try_open_running());
+    let mut service = pin!(mailbox.take_worker().unwrap().serve());
+    assert!(
+        service
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    // Only the BSP can admit work, and it has already timed out.
+    assert!(mailbox.spawn(async {}).is_none());
+}

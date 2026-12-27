@@ -114,6 +114,17 @@ load external code or rescan for hotplug events.
 | `x86_64` (default) | `qemu-system-x86_64`, PC, 4 CPUs, 128 MiB | Bundled kernel or `--kernel PATH` |
 | `aarch64` | `qemu-system-aarch64`, virt, Cortex-A72, 1 CPU, 512 MiB | Bundled kernel or `--kernel PATH` |
 
+On both architectures the bootstrap processor waits up to 100 ticks for
+each secondary CPU to poll its mailbox worker before admitting jobs. On
+x86_64 this follows a separate wait for the CPU to release the startup
+trampoline. A timeout in either phase fails the boot, even on a CPU with
+no guest. The second shell runs on the first available secondary CPU,
+skipping disabled or unhealthy entries in the PC firmware list.
+
+Run `bash scripts/test-smp.sh` to exercise both x86_64 timeout paths
+and a boot with CPU 1 disabled. The script builds three temporary kernel
+images and leaves the checkout unchanged.
+
 The bundled AArch64 kernel supports one to eight CPUs on QEMU `virt`
 with GICv2. It defaults to one CPU. With `--cpus 4`, expect four
 `online` messages and two Wasm shells. Each prints `Hello, world!` and

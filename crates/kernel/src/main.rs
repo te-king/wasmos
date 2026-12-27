@@ -38,9 +38,6 @@ async fn shell(timer: &Timer) -> Result<(), kernel_wasm::Error> {
     kernel_wasm::run(WSHELL, &Services(timer)).await
 }
 
-/// Where the kernel runs a second shell, if that processor has started.
-const SECOND_SHELL: CpuId = CpuId::nth(1);
-
 /// Why the kernel proper failed.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -61,21 +58,28 @@ pub enum Error {
 
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
-pub async fn kernel_main(timer: &'static Timer, pci: Option<PciRoot>) -> Result<(), Error> {
+pub async fn kernel_main(
+    timer: &'static Timer,
+    pci: Option<PciRoot>,
+    first_ap: Option<CpuId>,
+) -> Result<(), Error> {
     let devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
     devices
-        .serve(run_guests(timer))
+        .serve(run_guests(timer, first_ap))
         .await
         .map_err(Error::Service)?
 }
 
-async fn run_guests(timer: &'static Timer) -> Result<(), Error> {
-    // A second shell on another processor shows guests running there too.
-    let there = work::spawn_on(SECOND_SHELL, shell(timer));
+async fn run_guests(timer: &'static Timer, first_ap: Option<CpuId>) -> Result<(), Error> {
+    let there = first_ap.map(|cpu| (cpu, work::spawn_on(cpu, shell(timer))));
     let (here, (), there) = join3(shell(timer), tick_task(timer), async move {
         match there {
-            Some(job) => Some(job.await),
-            None => None,
+            Some((cpu, Some(job))) => job
+                .await
+                .map_err(|_| Error::Cancelled { cpu })?
+                .map_err(|error| Error::Guest { cpu, error }),
+            Some((cpu, None)) => Err(Error::Cancelled { cpu }),
+            None => Ok(()),
         }
     })
     .await;
@@ -83,15 +87,7 @@ async fn run_guests(timer: &'static Timer) -> Result<(), Error> {
         cpu: CpuId::BSP,
         error,
     })?;
-    if let Some(result) = there {
-        result
-            .map_err(|_| Error::Cancelled { cpu: SECOND_SHELL })?
-            .map_err(|error| Error::Guest {
-                cpu: SECOND_SHELL,
-                error,
-            })?;
-    }
-    Ok(())
+    there
 }
 
 async fn tick_task(timer: &Timer) {

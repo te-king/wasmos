@@ -79,12 +79,13 @@ pub enum PrepareError {
     Trampoline(uefi::Error),
 }
 
-/// An application processor didn't enter the kernel in time.
+/// The handoff and the first executor poll have separate deadlines.
 #[derive(Debug, Error)]
-#[error("cpu {id}: apic {apic_id} didn't start")]
-pub struct Timeout {
-    id: CpuId,
-    apic_id: u64,
+pub enum Timeout {
+    #[error("cpu {id}: apic {apic_id} trampoline arrival timed out")]
+    Arrival { id: CpuId, apic_id: u64 },
+    #[error("cpu {id}: apic {apic_id} mailbox worker timed out")]
+    Worker { id: CpuId, apic_id: u64 },
 }
 
 impl Processors {
@@ -192,9 +193,8 @@ fn discover(_: &BootServices) -> Result<Processors, PrepareError> {
 
 impl Startup {
     /// Starts the application processors, one at a time, each running
-    /// `main` with its first boot stage, which carries its id. Makes every
-    /// processor a mailbox for work, and opens each one's once it has
-    /// started.
+    /// `main` with its first boot stage. Returns the first available AP
+    /// once every targeted CPU has polled its mailbox worker.
     ///
     /// Needs the timer, since the delays between IPIs are timed in ticks.
     pub async fn start(
@@ -202,20 +202,28 @@ impl Startup {
         local: Local,
         timer: &Timer,
         main: fn(Heap<Ap>) -> !,
-    ) -> Result<(), Timeout> {
+    ) -> Result<Option<CpuId>, Timeout> {
         let Some((trampoline, targets)) = self.launch else {
-            return Ok(());
+            return Ok(None);
         };
+        let first = targets.first().map(|target| target.id);
         let mut trampoline = trampoline.arm(main);
         for target in targets {
             trampoline = start_one(local, timer, trampoline, target).await?;
-            work::open(target.id);
+            // Arrival releases the shared trampoline. CPU initialization
+            // and the first poll on the new executor still lie ahead.
+            if !work::wait_for_worker(target.id, timer).await {
+                return Err(Timeout::Worker {
+                    id: target.id,
+                    apic_id: target.apic_id,
+                });
+            }
         }
         #[cfg(debug_assertions)]
-        if let Some((ap, _)) = self.processors.startable().next() {
+        if let Some(ap) = first {
             super::critical::check_contention(ap).await;
         }
-        Ok(())
+        Ok(first)
     }
 }
 
@@ -243,5 +251,5 @@ async fn start_one(
             break;
         }
     }
-    launch.land().ok_or(Timeout { id, apic_id })
+    launch.land().ok_or(Timeout::Arrival { id, apic_id })
 }
