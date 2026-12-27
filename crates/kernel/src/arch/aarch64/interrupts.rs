@@ -7,28 +7,35 @@ use aarch64_cpu::{
 };
 use arm_gic::{IntId, InterruptGroup::Group0, gicv2::GicV2};
 
-// QEMU virt routes the virtual timer to PPI 11 (INTID 27).
-const TIMER: IntId = IntId::ppi(11);
-
 /// The BSP owns both the timer and its interrupt for the entire run.
 pub(super) struct Interrupts {
     gic: GicV2<'static>,
     timer: El1VirtualTimer,
+    timer_irq: IntId,
     period: u32,
 }
 
 impl Interrupts {
-    pub(super) fn start(mut gic: GicV2<'static>, mut timer: El1VirtualTimer) -> Self {
+    pub(super) fn start(
+        mut gic: GicV2<'static>,
+        mut timer: El1VirtualTimer,
+        timer_irq: IntId,
+    ) -> Self {
         gic.enable_all_interrupts(false);
         gic.setup();
-        gic.set_interrupt_priority(TIMER, 0x80);
-        gic.enable_interrupt(TIMER, true)
+        gic.set_interrupt_priority(timer_irq, 0x80);
+        gic.enable_interrupt(timer_irq, true)
             .expect("virtual timer PPI");
 
         let period = timer.frequency_hz().div_ceil(kernel_time::TICK_HZ as u32);
         timer.countdown_set(period);
         timer.enable(true);
-        Self { gic, timer, period }
+        Self {
+            gic,
+            timer,
+            timer_irq,
+            period,
+        }
     }
 
     pub(super) fn after_poll(&mut self, pending: bool) {
@@ -48,7 +55,7 @@ impl Interrupts {
             kernel_interrupts::handle(
                 || self.gic.end_interrupt(id, Group0),
                 |ctx| {
-                    if id == TIMER {
+                    if id == self.timer_irq {
                         self.timer.countdown_set(self.period);
                         barrier::isb(barrier::SY);
                         kernel_time::tick(ctx);

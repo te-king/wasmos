@@ -13,6 +13,7 @@ mod boot;
 mod drivers;
 mod log;
 mod memory;
+mod platform;
 mod work;
 
 use arch::CpuId;
