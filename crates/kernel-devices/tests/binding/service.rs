@@ -170,3 +170,29 @@ fn cancelling_startup_stops_both_running_and_checking_devices() {
         assert_eq!(fake.word(5), 0);
     }
 }
+
+#[test]
+fn a_failed_device_stops_without_tearing_down_its_healthy_peer() {
+    let a = rng();
+    let b = rng_at(Address::new(0, 0, 2, 0));
+    let clock = Clock::default();
+    let mut cx = Context::from_waker(Waker::noop());
+    let start = pin!(driver::start([a, b].map(discover), RNGS, &clock, |_| {}));
+    let Poll::Ready(Ok(mut devices)) = start.poll(&mut cx) else {
+        panic!("expected both devices");
+    };
+    // Dropping a wait leaves the services available to the shutdown path.
+    assert!(pin!(devices.next_failure()).poll(&mut cx).is_pending());
+    a.needs_reset();
+    assert!(
+        matches!(pin!(devices.next_failure()).poll(&mut cx), Poll::Ready(err) if err.address == a.location)
+    );
+    assert_eq!(a.config(COMMAND) & BUS_MASTER, 0);
+    assert_ne!(b.config(COMMAND) & BUS_MASTER, 0);
+    b.needs_reset();
+    assert!(
+        matches!(pin!(devices.next_failure()).poll(&mut cx), Poll::Ready(err) if err.address == b.location)
+    );
+    assert_eq!(b.config(COMMAND) & BUS_MASTER, 0);
+    assert!(pin!(devices.next_failure()).poll(&mut cx).is_pending());
+}

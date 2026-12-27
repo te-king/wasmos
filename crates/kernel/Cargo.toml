@@ -18,6 +18,8 @@ talc = "5.1.1"
 spin = "0.12.3"
 thiserror = { version = "2.0.21", default-features = false }
 embassy-futures = "0.1.2"
+futures-channel = { version = "0.3.34", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false }
 kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
 kernel-runtime = { path = "../kernel-runtime" }
@@ -48,3 +50,4 @@ fdt = "=0.2.0-alpha3"
 [dev-dependencies]
 fdt = "=0.2.0-alpha3"
 vm-fdt = "0.3.0"
+wat = { version = "1.228.0", default-features = false }

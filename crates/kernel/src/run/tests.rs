@@ -1,0 +1,284 @@
+//! Step the BSP and AP independently to exercise shutdown order.
+extern crate std;
+
+use super::*;
+use alloc::{boxed::Box, sync::Arc};
+use core::{
+    cell::Cell,
+    future::{pending, ready},
+    pin::pin,
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    task::{Context, Poll, Waker},
+};
+use std::task::Wake;
+
+const AP: CpuId = CpuId::nth(2);
+
+fn mailbox() -> Mailbox {
+    let mailbox = Mailbox::default();
+    mailbox.open();
+    mailbox
+}
+
+fn fault() -> drivers::Error {
+    drivers::Error {
+        driver: "test",
+        address: Default::default(),
+        source: Box::new(core::fmt::Error),
+    }
+}
+
+fn spawn(
+    mailbox: &Mailbox,
+    guest: impl Future<Output = GuestResult> + Send + 'static,
+) -> Result<Option<Remote>, Error> {
+    Remote::spawn(AP, mailbox, guest).map(Some)
+}
+
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+#[test]
+fn queued_guest_never_runs_after_device_failure_and_shutdown_waits_for_drop() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let failed = Cell::new(false);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Dropped(dropped.clone());
+    let mut run = pin!(supervise(
+        async || core::future::poll_fn(|_| {
+            if failed.take() {
+                Poll::Ready(fault())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await,
+        pending(),
+        || spawn(&mailbox, async move {
+            let _guard = guard;
+            panic!("cancelled job started")
+        }),
+        pending(),
+        pending(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    failed.set(true);
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(!dropped.load(SeqCst));
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(dropped.load(SeqCst));
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Err(Error::Service(_)))
+    ));
+}
+
+struct Alarm(AtomicBool);
+
+impl Wake for Alarm {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+#[test]
+fn cancellation_wakes_sleeping_worker_and_acknowledgement_wakes_bsp() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let (fail, failed) = oneshot::channel::<()>();
+    let mut run = pin!(supervise(
+        async || pending().await,
+        async {
+            failed.await.unwrap();
+            Err(kernel_wasm::Error::new("trap"))
+        },
+        || spawn(&mailbox, pending()),
+        pending(),
+        pending(),
+    ));
+    let bsp = Arc::new(Alarm(AtomicBool::new(false)));
+    let ap = Arc::new(Alarm(AtomicBool::new(false)));
+    let bsp_waker = Waker::from(bsp.clone());
+    let ap_waker = Waker::from(ap.clone());
+    let mut here = Context::from_waker(&bsp_waker);
+    let mut there = Context::from_waker(&ap_waker);
+    assert!(run.as_mut().poll(&mut here).is_pending());
+    assert!(worker.as_mut().poll(&mut there).is_pending());
+    fail.send(()).unwrap();
+    assert!(bsp.0.swap(false, SeqCst));
+    assert!(run.as_mut().poll(&mut here).is_pending());
+    assert!(ap.0.swap(false, SeqCst));
+    assert!(worker.as_mut().poll(&mut there).is_pending());
+    assert!(bsp.0.load(SeqCst));
+    assert!(matches!(
+        run.poll(&mut here),
+        Poll::Ready(Err(Error::Guest {
+            cpu: CpuId::BSP,
+            ..
+        }))
+    ));
+}
+
+struct Host;
+impl kernel_wasm::Host for Host {
+    fn print(&self, _: &str) {}
+    async fn sleep(&self, _: u64) {
+        pending().await
+    }
+}
+
+fn guest(body: &str) -> impl Future<Output = GuestResult> + Send + 'static {
+    let wasm = wat::parse_str(alloc::format!(r#"(module (func (export "main") {body}))"#)).unwrap();
+    async move { kernel_wasm::run(&wasm, &Host).await }
+}
+
+#[test]
+fn remote_trap_stops_fuel_yielding_local_guest_and_tick_check() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mut run = pin!(supervise(
+        async || pending().await,
+        guest("(loop br 0)"),
+        || spawn(&mailbox, guest("unreachable")),
+        pending(),
+        async { panic!("completed job must not be drained again") },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Err(Error::Guest { cpu: AP, .. }))
+    ));
+}
+
+#[test]
+fn local_trap_cancels_fuel_yielding_remote_guest() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mut run = pin!(supervise(
+        async || pending().await,
+        async {
+            embassy_futures::yield_now().await;
+            guest("unreachable").await
+        },
+        || spawn(&mailbox, guest("(loop br 0)")),
+        pending(),
+        pending(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Err(Error::Guest {
+            cpu: CpuId::BSP,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn pending_device_fault_prevents_submission() {
+    let run = pin!(supervise(
+        async || fault(),
+        async { panic!("local guest started") },
+        || panic!("remote guest submitted"),
+        pending(),
+        pending(),
+    ));
+    assert!(matches!(
+        run.poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(Error::Service(_)))
+    ));
+}
+
+#[test]
+#[should_panic(expected = "cpu 2: guest shutdown timed out")]
+fn unresponsive_worker_forces_fatal_shutdown() {
+    let mailbox = mailbox();
+    let run = pin!(supervise(
+        async || pending().await,
+        ready(Err(kernel_wasm::Error::new("trap"))),
+        || spawn(&mailbox, pending()),
+        pending(),
+        ready(()),
+    ));
+    let _ = run.poll(&mut Context::from_waker(Waker::noop()));
+}
+
+#[test]
+fn later_fault_during_shutdown_preserves_first_cause_and_deadline() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let faults = Cell::new(0);
+    let started = Cell::new(false);
+    let mut run = pin!(supervise(
+        async || {
+            if faults.get() == 2 {
+                return pending().await;
+            }
+            let mut error = fault();
+            if faults.get() == 0 {
+                embassy_futures::yield_now().await;
+                error.driver = "first";
+            }
+            faults.set(faults.get() + 1);
+            error
+        },
+        pending(),
+        || spawn(&mailbox, pending()),
+        pending(),
+        async {
+            assert!(!started.replace(true));
+            pending().await
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(!started.get());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(started.get());
+    assert_eq!(faults.get(), 2);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.driver == "first")
+    );
+}
+
+#[test]
+fn completed_remote_guest_is_not_joined_twice_on_late_failure() {
+    let mailbox = mailbox();
+    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mut run = pin!(supervise(
+        async || pending().await,
+        async {
+            embassy_futures::yield_now().await;
+            embassy_futures::yield_now().await;
+            Err(kernel_wasm::Error::new("late trap"))
+        },
+        || spawn(&mailbox, ready(Ok(()))),
+        pending(),
+        async { panic!("completed guest needs no deadline") },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        run.poll(&mut cx),
+        Poll::Ready(Err(Error::Guest {
+            cpu: CpuId::BSP,
+            ..
+        }))
+    ));
+}

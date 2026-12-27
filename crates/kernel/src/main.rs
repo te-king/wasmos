@@ -4,7 +4,6 @@
 
 extern crate alloc;
 
-use embassy_futures::join::join3;
 use kernel_devices::pci::PciRoot;
 use thiserror::Error;
 
@@ -14,6 +13,7 @@ mod drivers;
 mod log;
 mod memory;
 mod platform;
+mod run;
 mod work;
 
 use arch::CpuId;
@@ -63,31 +63,22 @@ pub async fn kernel_main(
     pci: Option<PciRoot>,
     first_ap: Option<CpuId>,
 ) -> Result<(), Error> {
-    let devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
-    devices
-        .serve(run_guests(timer, first_ap))
-        .await
-        .map_err(Error::Service)?
-}
-
-async fn run_guests(timer: &'static Timer, first_ap: Option<CpuId>) -> Result<(), Error> {
-    let there = first_ap.map(|cpu| (cpu, work::spawn_on(cpu, shell(timer))));
-    let (here, (), there) = join3(shell(timer), tick_task(timer), async move {
-        match there {
-            Some((cpu, Some(job))) => job
-                .await
-                .map_err(|_| Error::Cancelled { cpu })?
-                .map_err(|error| Error::Guest { cpu, error }),
-            Some((cpu, None)) => Err(Error::Cancelled { cpu }),
-            None => Ok(()),
-        }
-    })
-    .await;
-    here.map_err(|error| Error::Guest {
-        cpu: CpuId::BSP,
-        error,
-    })?;
-    there
+    let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
+    run::supervise(
+        async || devices.next_failure().await,
+        shell(timer),
+        || {
+            first_ap
+                .map(|cpu| {
+                    let mailbox = work::mailbox(cpu).ok_or(Error::Cancelled { cpu })?;
+                    run::Remote::spawn(cpu, mailbox, shell(timer))
+                })
+                .transpose()
+        },
+        tick_task(timer),
+        async { timer.sleep(100).await },
+    )
+    .await
 }
 
 async fn tick_task(timer: &Timer) {
