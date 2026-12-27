@@ -116,6 +116,31 @@ console, PCI configuration ports and QEMU exit device during startup.
 Only PCI functions participate in runtime binding. The kernel does not
 load external code or rescan for hotplug events.
 
+## WebAssembly limits
+
+The kernel compiles the embedded shell once before starting PCI drivers.
+At most two guests run concurrently. They share compiled code and have
+separate Wasmi stores, memory, tables, fuel and output allowances.
+
+| Resource | Limit |
+| --- | --- |
+| Module before validation | 4 MiB including debug sections |
+| Linear memory per guest | One memory of up to 32 standard pages (2 MiB) |
+| Table per guest | One table of up to 256 entries |
+| Raw `wasmos_print` import | 4,096 bytes of valid UTF-8 |
+| Guest output per poll | Four writes of up to 256 bytes each |
+
+Wasmi applies its strict module checks. Oversized initial resources fail
+before the start function runs. Growth beyond a limit returns `-1` and
+leaves the previous size intact. These limits cover guest resources.
+Compilation and interpreter overhead also consume kernel memory.
+
+Use `wlib::print` for longer strings. It splits them at character boundaries.
+The kernel validates each import before writing any of its text. During
+`main`, output yields when the allowance runs out and resumes from the
+next character. The start function shares the first poll's allowance and
+cannot suspend, so an import that would exceed it traps before writing.
+
 ## Choose a guest
 
 | `--arch` | QEMU defaults | Boot image |

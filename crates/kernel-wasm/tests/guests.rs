@@ -7,7 +7,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use kernel_wasm::{Error, Host, run};
+use kernel_wasm::{Error, Host, Program, run};
 use wasmi::TrapCode;
 
 #[derive(Default)]
@@ -89,8 +89,8 @@ fn invalid_utf8_is_rejected_before_any_output() {
     let wasm = module(
         r#"
         (memory (export "memory") 1)
-        (data (i32.const 256) "\ff")
-        (func (export "main") i32.const 0 i32.const 257 call $print)"#,
+        (data (i32.const 4095) "\ff")
+        (func (export "main") i32.const 0 i32.const 4096 call $print)"#,
     );
     let host = TestHost::default();
     assert!(
@@ -223,10 +223,11 @@ fn a_bulk_operation_larger_than_one_slice_makes_progress() {
 }
 
 #[test]
-fn interleaved_guests_keep_memory_and_output_separate() {
+fn shared_program_keeps_full_stores_and_output_separate() {
     let wasm = module(
         r#"
-        (memory (export "memory") 1)
+        (memory (export "memory") 32)
+        (table 256 funcref)
         (data (i32.const 0) "A")
         (func (export "main")
             i32.const 0 i32.const 1 call $print
@@ -234,10 +235,12 @@ fn interleaved_guests_keep_memory_and_output_separate() {
             i64.const 1 call $sleep
             i32.const 0 i32.const 1 call $print)"#,
     );
+    let program = Program::compile(&wasm).unwrap();
+    let other = program.clone();
     let a = TestHost::default();
     let b = TestHost::default();
-    let mut first = pin!(run(&wasm, &a));
-    let mut second = pin!(run(&wasm, &b));
+    let mut first = pin!(program.run(&a));
+    let mut second = pin!(other.run(&b));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(second.as_mut().poll(&mut cx).is_pending());
@@ -280,4 +283,170 @@ fn cancelling_a_guest_releases_its_pending_sleep() {
     assert_eq!(Arc::strong_count(&registrations), 2);
     drop(guest);
     assert_eq!(Arc::strong_count(&registrations), 1);
+}
+
+#[test]
+fn excessive_print_length_traps_before_utf8_validation_or_output() {
+    let host = TestHost::default();
+    for len in [4097, 1048576] {
+        let wasm = module(&format!(
+            r#"
+            (memory (export "memory") 16)
+            (data (i32.const 0) "\ff")
+            (func (export "main") i32.const 0 i32.const {len} call $print)"#
+        ));
+        assert!(
+            immediate(&wasm, &host)
+                .unwrap_err()
+                .to_string()
+                .contains("length")
+        );
+    }
+    assert!(host.output.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_large_print_yields_to_a_ready_peer_and_resumes_on_character_boundaries() {
+    let text = format!("{}🦀{}", "a".repeat(1023), "z".repeat(3069));
+    let wasm = module(&format!(
+        r#"
+        (memory (export "memory") 1)
+        (data (i32.const 7) "{text}")
+        (func (export "main")
+            i32.const 7 i32.const 4096 call $print
+            i32.const 7 i32.const 1 call $print)"#
+    ));
+    let host = TestHost::default();
+    let peer = async { assert_eq!(host.output.lock().unwrap().len(), 4) };
+    let mut both = pin!(embassy_futures::join::join(run(&wasm, &host), peer));
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    for turn in 1..=5 {
+        let result = both.as_mut().poll(&mut Context::from_waker(&waker));
+        if turn < 5 {
+            assert!(result.is_pending());
+            assert_eq!(wakes.0.load(Ordering::Relaxed), turn);
+            assert_eq!(host.output.lock().unwrap().len(), turn * 4);
+        } else {
+            assert!(matches!(result, Poll::Ready((Ok(()), ()))));
+        }
+    }
+    let chunks = host.output.lock().unwrap();
+    assert!(chunks.iter().all(|s| s.len() <= 256));
+    assert_eq!(chunks.concat(), text + "a");
+}
+
+#[test]
+fn cancelling_a_suspended_print_drops_the_remaining_output() {
+    let host = TestHost::default();
+    let wasm = module(
+        r#"
+        (memory (export "memory") 1)
+        (func (export "main")
+            i32.const 0 i32.const 4096 call $print
+            i64.const 1 call $sleep)"#,
+    );
+    let mut guest = Box::pin(run(&wasm, &host));
+    assert!(
+        guest
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(guest);
+    assert_eq!(host.output.lock().unwrap().len(), 4);
+    assert!(host.sleeps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn start_and_small_prints_share_the_first_poll_allowance() {
+    let one = "i32.const 0 i32.const 1 call $print ";
+    let wasm = module(&format!(
+        r#"
+        (memory (export "memory") 1)
+        (func $init {one}) (start $init)
+        (func (export "main") {})"#,
+        one.repeat(8)
+    ));
+    let host = TestHost::default();
+    let mut guest = pin!(run(&wasm, &host));
+    let mut cx = Context::from_waker(Waker::noop());
+    for count in [4, 8] {
+        assert!(guest.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(host.output.lock().unwrap().len(), count);
+    }
+    assert!(matches!(guest.poll(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(host.output.lock().unwrap().len(), 9);
+}
+
+#[test]
+fn start_traps_before_an_over_budget_print() {
+    let wasm = module(
+        r#"
+        (memory (export "memory") 1)
+        (func $init
+            i32.const 0 i32.const 1 call $print
+            i32.const 0 i32.const 1024 call $print)
+        (start $init) (func (export "main"))"#,
+    );
+    let host = TestHost::default();
+    assert!(
+        immediate(&wasm, &host)
+            .unwrap_err()
+            .to_string()
+            .contains("start")
+    );
+    assert_eq!(host.output.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn oversized_image_is_rejected_before_parsing() {
+    let bytes = vec![0; 4 * 1024 * 1024 + 1];
+    let err = immediate(&bytes, &TestHost::default()).unwrap_err();
+    assert!(err.to_string().contains("4 MiB"));
+}
+
+#[test]
+fn resource_limits_apply_before_start_and_rejection_leaves_the_host_usable() {
+    let host = TestHost::default();
+    for resources in [
+        "(memory 33)",
+        "(memory 1) (memory 1)",
+        "(table 257 funcref)",
+        "(table 1 funcref) (table 1 funcref)",
+    ] {
+        let wasm = module(&format!(
+            r#"{resources}
+            (func $init unreachable) (start $init) (func (export "main"))"#
+        ));
+        let err = immediate(&wasm, &host).expect_err(resources);
+        assert_ne!(
+            err.as_trap_code(),
+            Some(TrapCode::UnreachableCodeReached),
+            "{resources}"
+        );
+    }
+    immediate(&module(r#"(memory 1) (func (export "main"))"#), &host).unwrap();
+}
+
+#[test]
+fn growth_up_to_the_limit_succeeds_and_excess_returns_minus_one() {
+    // Exercise both start and main. A rejected grow must preserve the size.
+    let wasm = module(
+        r#"
+        (memory 31)
+        (table 255 funcref)
+        (func $init
+            i32.const 1 memory.grow i32.const 31 i32.ne if unreachable end
+            ref.null func i32.const 1 table.grow i32.const 255 i32.ne if unreachable end
+            i32.const 1 memory.grow i32.const -1 i32.ne if unreachable end
+            ref.null func i32.const 1 table.grow i32.const -1 i32.ne if unreachable end)
+        (start $init)
+        (func (export "main")
+            i32.const 1 memory.grow i32.const -1 i32.ne if unreachable end
+            ref.null func i32.const 1 table.grow i32.const -1 i32.ne if unreachable end
+            memory.size i32.const 32 i32.ne if unreachable end
+            table.size i32.const 256 i32.ne if unreachable end)"#,
+    );
+    immediate(&wasm, &TestHost::default()).unwrap();
 }

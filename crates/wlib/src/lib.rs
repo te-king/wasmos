@@ -8,7 +8,7 @@ pub mod sys {
     unsafe extern "C" {
         /// Writes `len` bytes of UTF-8 text starting at `ptr` to the kernel
         /// log. The kernel traps the guest if the range is out of bounds or
-        /// isn't valid UTF-8.
+        /// isn't valid UTF-8, or if `len` exceeds `wasmos_abi::MAX_PRINT_BYTES`.
         pub fn wasmos_print(ptr: *const u8, len: usize);
 
         /// Returns once at least `ticks` full timer periods have passed.
@@ -36,10 +36,14 @@ macro_rules! entry {
 }
 
 /// Writes `text` to the kernel log.
-pub fn print(text: &str) {
-    // SAFETY: `text` is valid UTF-8 and its `len` bytes at `ptr` stay valid
-    // for the call, which is all the host reads.
-    unsafe { sys::wasmos_print(text.as_ptr(), text.len()) }
+pub fn print(mut text: &str) {
+    while !text.is_empty() {
+        let (piece, rest) = text.split_at(text.floor_char_boundary(abi::MAX_PRINT_BYTES));
+        text = rest;
+        // SAFETY: `piece` is valid UTF-8 and its `len` bytes at `ptr` stay valid
+        // for the call, which is all the host reads.
+        unsafe { sys::wasmos_print(piece.as_ptr(), piece.len()) }
+    }
 }
 
 /// Returns once at least `ticks` full timer periods (about 10 ms each under
