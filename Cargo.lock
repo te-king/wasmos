@@ -429,6 +429,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-pci-config"
+version = "0.1.0"
+dependencies = [
+ "kernel-interrupts",
+ "pci_types",
+ "x86_64",
+]
+
+[[package]]
+name = "driver-pl011"
+version = "0.1.0"
+dependencies = [
+ "arm-pl011-uart",
+]
+
+[[package]]
 name = "driver-qemu-exit"
 version = "0.1.0"
 dependencies = [
@@ -778,8 +794,9 @@ version = "0.1.0"
 dependencies = [
  "aarch64-cpu",
  "arm-gic",
- "arm-pl011-uart",
  "critical-section",
+ "driver-pci-config",
+ "driver-pl011",
  "driver-qemu-exit",
  "driver-uart16550",
  "driver-virtio-rng",

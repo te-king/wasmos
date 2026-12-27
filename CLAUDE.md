@@ -31,7 +31,7 @@ cargo clippy -p kernel --target x86_64-unknown-uefi --no-default-features -- -D 
 cargo clippy -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
 cargo clippy -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p wasmos -p wasmos-abi --all-targets -- -D warnings
-cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
+cargo clippy -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-pci-config -p driver-pl011 -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
 ```
 
 ### Testing
@@ -40,7 +40,7 @@ The kernel binary has no unit-test harness. The libraries run host tests with fa
 
 ```sh
 cargo test -p wasmos  # run separately to avoid unifying critical-section restore types
-cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
+cargo test -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-pci-config -p driver-pl011 -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
 # After changing its unsafe code (needs the miri and rust-src components):
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
@@ -145,7 +145,7 @@ run(local, task_context, async move {
 ### Device drivers (`crates/kernel-devices`, `drivers/*`, `crates/virtqueue`, `drivers.rs`)
 The rule is that whoever can stop a device owns all the memory it can reach. A borrow can't guarantee that, since safe code can leak a future, and the device would then keep writing to freed memory.
 
-- **Platform drivers** run without PCI discovery or allocation. The x86_64 boot sequence opens COM1 through `driver-uart16550` and installs both its normal TTY and its bounded emergency writer. The runner enables the kernel's `qemu-exit` feature even with `--no-default-features`. Only enable it when the debug-exit port is reserved. The runner and kernel share the port and status codes through `driver-qemu-exit`.
+- **Platform drivers** run without PCI discovery or allocation. AArch64 uses the firmware-configured PL011 via `driver-pl011`. On x86_64, `driver-pci-config` owns the configuration port pair and serializes each selector and data transaction. The x86_64 boot sequence opens COM1 through `driver-uart16550` and installs both its normal TTY and its bounded emergency writer. The runner enables the kernel's `qemu-exit` feature even with `--no-default-features`. Only enable it when the debug-exit port is reserved. The runner and kernel share the port and status codes through `driver-qemu-exit`.
 - **PCI drivers:** each driver is its own crate, which depends on `kernel-devices` (PCI, virtio transport) and never on the kernel. What those need from the kernel comes through two traits: `Platform` (configuration space, mapping, DMA, interrupts; `unsafe` to implement) and `Timer`.
 - **Adding a PCI driver:** make `drivers/<name>`, add it to the kernel as an optional dependency behind a feature, forward that feature from the root `Cargo.toml` (its kernel dependency has default features off), and run it from `crates/kernel/src/drivers.rs`. Every combination must build without warnings; CI checks all and none.
 - **Finding and claiming:** `start_clock` makes the only `PciRoot` (`unsafe`, which is also where the firmware's BAR addresses are taken on trust). `pci::enumerate` consumes it and yields each function once, as a `Found`, which can only be looked at. `Found::claim` consumes that, stops whatever the firmware had the device doing, and returns the driver's `Function`.

@@ -7,14 +7,14 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use driver_pci_config::ConfigPorts;
 use kernel_devices::{
     Dma, Platform,
     pci::{Address, Message},
 };
-use kernel_interrupts::{IrqMutex, IrqSignal};
+use kernel_interrupts::IrqSignal;
 use x86_64::{
     VirtAddr,
-    instructions::port::Port,
     registers::control::{Cr3, Cr4, Cr4Flags},
     structures::idt::{InterruptDescriptorTable, InterruptStackFrame},
 };
@@ -27,6 +27,7 @@ use super::{
 /// This machine's PCI devices, all of which interrupt one processor.
 pub struct Pci {
     pub target: WakeTarget,
+    pub config: ConfigPorts,
 }
 
 // SAFETY: The configuration ports reach the function they're given. Only
@@ -37,27 +38,12 @@ pub struct Pci {
 // signal.
 unsafe impl Platform for Pci {
     fn config_read(&self, address: Address, offset: u8) -> u32 {
-        let Some(register) = selector(address, offset) else {
-            return u32::MAX;
-        };
-        // SAFETY: These are the standard configuration ports, and reading a
-        // configuration register has no effect on memory.
-        CONFIG_PORTS.with(|(select, data)| unsafe {
-            select.write(register);
-            data.read()
-        })
+        self.config.read(address, offset)
     }
 
     unsafe fn config_write(&self, address: Address, offset: u8, value: u32) {
-        let Some(register) = selector(address, offset) else {
-            return;
-        };
-        // SAFETY: These are the standard configuration ports, and the caller
-        // answers for what the write does.
-        CONFIG_PORTS.with(|(select, data)| unsafe {
-            select.write(register);
-            data.write(value);
-        });
+        // SAFETY: The caller guarantees that this configuration write is safe.
+        unsafe { self.config.write(address, offset, value) }
     }
 
     fn map(&self, physical: Range<u64>) -> Option<NonNull<u8>> {
@@ -95,27 +81,6 @@ unsafe impl Platform for Pci {
         };
         Some((message, &SIGNALS[index]))
     }
-}
-
-/// The ports that reach configuration space: the first selects a register,
-/// and the second then accesses it, so the pair has to be used together.
-static CONFIG_PORTS: IrqMutex<(Port<u32>, Port<u32>)> =
-    IrqMutex::new((Port::new(0xCF8), Port::new(0xCFC)));
-
-/// What selects the register at `offset`, rounded down to a multiple of 4.
-fn selector(address: Address, offset: u8) -> Option<u32> {
-    // The legacy ports can only address segment zero. Other segments
-    // must never alias a function on the same bus in segment zero.
-    if address.segment() != 0 {
-        return None;
-    }
-    Some(
-        (1 << 31)
-            | (u32::from(address.bus()) << 16)
-            | (u32::from(address.device()) << 11)
-            | (u32::from(address.function()) << 8)
-            | u32::from(offset & !3),
-    )
 }
 
 /// The first interrupt vector for devices.

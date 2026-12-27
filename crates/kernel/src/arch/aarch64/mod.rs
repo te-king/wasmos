@@ -1,32 +1,19 @@
 //! Single-processor QEMU virt with GICv2. Keep the identity mappings and
 //! device memory attributes installed by ArmVirtPkg.
 
-use core::{arch::asm, fmt, ptr::NonNull};
+use core::{arch::asm, ptr::NonNull};
 
 use aarch64_cpu::{
     asm::{barrier, wfi},
     generic_timer::{El1VirtualTimer, GenericTimer},
 };
 use arm_gic::{IntId, InterruptGroup::Group0, gicv2::GicV2};
-use arm_pl011_uart::{PL011Registers, Uart, UniqueMmioPointer};
+pub use driver_pl011::{Console, EmergencyConsole};
 pub use kernel_interrupts::disable_interrupts;
 use uefi::{Status, mem::memory_map::MemoryType, runtime::ResetType};
 
 use super::{CpuId, mem, stack};
 use crate::{kernel_main, log, logln, work};
-
-pub type Console = Uart<'static>;
-
-// The PL011 driver owns its registers exclusively. If a panic occurs
-// inside a log write, skip the diagnostic instead of aliasing the port.
-#[derive(Clone, Copy)]
-pub struct EmergencyConsole;
-
-impl fmt::Write for EmergencyConsole {
-    fn write_str(&mut self, _: &str) -> fmt::Result {
-        Err(fmt::Error)
-    }
-}
 
 #[derive(Clone, Copy)]
 pub struct WakeTarget;
@@ -40,11 +27,11 @@ fn main() -> Status {
     let map = unsafe { uefi::boot::exit_boot_services(Some(MemoryType::RUNTIME_SERVICES_DATA)) };
     disable_interrupts();
 
-    let uart = NonNull::new(0x0900_0000 as *mut PL011Registers).unwrap();
+    let uart = NonNull::new(0x0900_0000 as *mut u8).unwrap();
     // SAFETY: The virt board's first PL011 is identity mapped, initialized
     // by the firmware and exclusively ours after ExitBootServices.
-    let console = Uart::new(unsafe { UniqueMmioPointer::new(uart) });
-    log::install(console, EmergencyConsole);
+    let (console, emergency) = unsafe { driver_pl011::open(uart) };
+    log::install(console, emergency);
     // SAFETY: No conventional pages have been used since ExitBootServices.
     unsafe { mem::install_memory_map(map) };
 

@@ -38,7 +38,7 @@ jobs:
           cargo clippy --locked -p kernel --target aarch64-unknown-uefi --all-features -- -D warnings
           cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p wasmos -p wasmos-abi --all-targets -- -D warnings
-          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
+          cargo clippy --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-pci-config -p driver-pl011 -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm --all-targets -- -D warnings
 
       # Host tests include WebAssembly guests, driver fakes and runtime checks.
       - name: Test
@@ -46,7 +46,7 @@ jobs:
           # Keep the runner's kernel artifact and the host tests' std
           # critical-section implementation in separate Cargo invocations.
           cargo test --locked -p wasmos
-          cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
+          cargo test --locked -p virtqueue -p kernel-interrupts -p kernel-devices -p driver-pci-config -p driver-pl011 -p driver-virtio-rng -p driver-uart16550 -p driver-qemu-exit -p kernel-time -p kernel-runtime -p kernel-wasm
           # The kernel has no host test harness. Test its page walk separately.
           rustc --edition=2024 --test crates/kernel/src/arch/x86_64/pci/paging.rs -o target/test-paging
           target/test-paging
