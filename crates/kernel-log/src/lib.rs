@@ -61,7 +61,7 @@ impl fmt::Display for Record {
 }
 
 /// Start at boot. If records were overwritten, the first read reports the gap.
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor(u64);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,6 +106,21 @@ impl<const N: usize> History<N> {
     /// Subscribe to future records, skipping existing history.
     pub fn tail(&self) -> Cursor {
         self.with(|ring| Cursor(ring.next))
+    }
+
+    /// Copy the retained boot history to a temporary output. Snapshot
+    /// the end first so logging by the writer cannot prolong replay.
+    pub fn replay(&self, output: &mut impl Write) -> fmt::Result {
+        let end = self.tail();
+        let mut cursor = Cursor::default();
+        while cursor.0 < end.0 {
+            match self.read(&mut cursor) {
+                Ok(Some(record)) => write!(output, "{record}")?,
+                Err(Lost(n)) => writeln!(output, "log: lost {n} records")?,
+                Ok(None) => break,
+            }
+        }
+        Ok(())
     }
 
     /// Return an owned snapshot. On loss, position the cursor at the oldest

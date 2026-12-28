@@ -22,7 +22,9 @@ pub(crate) struct BootServices(PhantomData<*mut ()>);
 #[uefi::entry]
 fn main() -> Status {
     log::init();
-    arch::start(BootServices(PhantomData))
+    let firmware = BootServices(PhantomData);
+    ::log::info!("wasmos: entering UEFI boot");
+    arch::start(firmware)
 }
 
 impl BootServices {
@@ -34,6 +36,7 @@ impl BootServices {
         enter: impl FnOnce(stack::Top, &platform::Platform) -> ! + 'static,
     ) -> ! {
         let platform = platform::discover(&self);
+        log::firmware(&self);
         // SAFETY: Architecture preparation closes its protocols and retains
         // no boot-services allocations that require firmware cleanup. The
         // continuation cannot borrow this token or return to the firmware.
@@ -44,7 +47,6 @@ impl BootServices {
         // SAFETY: Only the bootstrap processor runs. Firmware has released
         // the hardware and interrupts are masked until the kernel takes over.
         let (console, emergency) = unsafe { arch::early_init(&platform.hardware) };
-        log::install(console, emergency);
         logln!("platform: UEFI {}", platform.tables);
 
         logln!("platform: devices={}", platform.source);
@@ -57,6 +59,8 @@ impl BootServices {
                 buses.end()
             );
         }
+
+        log::install(console, emergency);
 
         for (base, size) in map.entries().filter_map(free_region) {
             // SAFETY: Both targets retain the firmware's identity mappings.

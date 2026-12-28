@@ -44,6 +44,12 @@ impl fmt::Write for EmergencyConsole {
     }
 }
 
+/// Always use the bounded writer, including when the TTY is idle.
+pub fn panic_write(_: &mut Console, mut out: EmergencyConsole, args: fmt::Arguments<'_>) {
+    use fmt::Write;
+    let _ = out.write_fmt(args);
+}
+
 const ATTEMPTS: usize = 100_000;
 
 fn send(text: &str, mut status: impl FnMut() -> u8, mut write: impl FnMut(u8)) {

@@ -30,13 +30,31 @@ pub fn init() {
     ::log::set_max_level(LevelFilter::Info);
 }
 
+/// Borrow firmware only during this synchronous replay. Never register a
+/// global UEFI logger or keep stdout across the final memory map.
+pub fn firmware(_boot: &crate::boot::BootServices) {
+    // SAFETY: the boot token guarantees a live table. A headless firmware
+    // may omit stdout, in which case with_stdout would panic.
+    if uefi::table::system_table_raw()
+        .is_some_and(|table| unsafe { !table.as_ref().stdout.is_null() })
+    {
+        uefi::system::with_stdout(|out| {
+            let _ = HISTORY.replay(out);
+        });
+    }
+}
+
 /// The kernel log's port: installed once, then locked for each write.
 static STDIO_PORT: Once<(IrqMutex<Console>, arch::EmergencyConsole)> = Once::new();
 
 /// Installs `port` as the kernel log. Only the first port counts, and the
 /// boot sequence only installs one (`exit` consumes its token).
 pub fn install(port: Console, emergency: arch::EmergencyConsole) {
-    STDIO_PORT.call_once(|| (IrqMutex::new(port), emergency));
+    STDIO_PORT.call_once(|| {
+        let mut port = port;
+        let _ = HISTORY.replay(&mut port);
+        (IrqMutex::new(port), emergency)
+    });
 }
 
 #[doc(hidden)]
@@ -65,7 +83,9 @@ pub fn terminal(args: Arguments) {
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
     if let Some((port, emergency)) = STDIO_PORT.get()
-        && port.try_with(|port| write(port, args)).is_none()
+        && port
+            .try_with(|port| arch::panic_write(port, *emergency, args))
+            .is_none()
     {
         let mut fallback = *emergency;
         write(&mut fallback, args);

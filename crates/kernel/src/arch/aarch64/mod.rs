@@ -123,3 +123,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     ));
     uefi::runtime::reset(ResetType::SHUTDOWN, Status::ABORTED, None)
 }
+
+#[cfg(not(test))]
+pub(crate) use driver_pl011::panic_write;

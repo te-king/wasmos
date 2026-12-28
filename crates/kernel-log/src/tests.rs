@@ -56,3 +56,33 @@ fn concurrent_producers_publish_whole_records() {
         assert!(r.message.parse::<usize>().unwrap() < 4);
     }
 }
+
+#[test]
+fn firmware_and_managed_output_have_independent_history() {
+    let log = History::<3>::new();
+    log.append(entry(0));
+    let mut firmware = std::string::String::new();
+    log.replay(&mut firmware).unwrap();
+    log.append(entry(1)); // gap after ExitBootServices
+    let mut serial = std::string::String::new();
+    log.replay(&mut serial).unwrap();
+    assert_eq!(firmware, "0");
+    assert_eq!(serial, "01");
+}
+
+#[test]
+fn replay_releases_the_ring_before_calling_a_reentrant_sink() {
+    struct Sink<'a>(&'a History<2>);
+    impl Write for Sink<'_> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            self.0.append(entry(1));
+            Err(fmt::Error)
+        }
+    }
+    let log = History::new();
+    log.append(entry(0));
+    assert!(log.replay(&mut Sink(&log)).is_err());
+    let mut output = std::string::String::new();
+    log.replay(&mut output).unwrap();
+    assert_eq!(output, "01");
+}
