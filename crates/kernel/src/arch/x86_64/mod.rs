@@ -8,7 +8,7 @@ use x86_64::instructions::{hlt, interrupts};
 
 #[cfg(debug_assertions)]
 use super::critical;
-use crate::{kernel_main, log, work};
+use crate::{kernel_main, logging, work};
 
 mod boot;
 mod cpu;
@@ -43,7 +43,7 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
         Ok(startup) => startup,
         Err(err) => finish(Err(KernelError::Prepare(err))),
     };
-    startup.processors.report(|line| crate::logln!("{line}"));
+    startup.processors.report(|line| log::info!("{line}"));
     work::init(startup.processors.len());
     run(local, async move {
         let result = crate::run_bsp(clock.service, async move |timer| {
@@ -112,7 +112,7 @@ fn finish(result: Result<crate::run::Completed, impl Display>) -> ! {
             uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
         }
         Err(err) => {
-            log::terminal(format_args!(
+            logging::terminal(format_args!(
                 "kernel: {err}\n{}\n",
                 wasmos_abi::boot::FAILED
             ));

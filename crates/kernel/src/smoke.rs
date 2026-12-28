@@ -1,6 +1,6 @@
 //! Embedded guest, clock and live entropy checks for the default boot smoke test.
 
-use crate::{drivers, log, logln};
+use crate::{drivers, logging};
 use kernel_devices::pci::Address;
 use kernel_time::Timer;
 
@@ -11,7 +11,7 @@ struct Services<'a>(&'a Timer);
 
 impl kernel_wasm::Host for Services<'_> {
     fn print(&self, text: &str) {
-        log!("{}", wasmos_abi::boot::GuestText(text));
+        logging::guest(text);
     }
 
     async fn sleep(&self, ticks: u64) {
@@ -35,14 +35,14 @@ pub(super) async fn checks(
         timer.next_tick().await;
         *tick = kernel_time::now();
     }
-    logln!("timer: ticks {seen:?}");
+    log::info!("timer: ticks {seen:?}");
     #[cfg(not(feature = "virtio-rng"))]
     let _ = reader;
     #[cfg(feature = "virtio-rng")]
     if let Some((address, reader)) = reader {
         const READ_TICKS: u64 = 500;
         check_entropy(address, reader, timer.sleep(READ_TICKS)).await?;
-        logln!("rng: {address} post-start read passed");
+        log::info!("rng: {address} post-start read passed");
     }
     Ok(())
 }

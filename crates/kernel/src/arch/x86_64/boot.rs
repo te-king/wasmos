@@ -30,7 +30,7 @@ use super::{
     pci::Pci,
     smp, stack,
 };
-use crate::{boot::BootServices, logln, platform::Hardware};
+use crate::{boot::BootServices, platform::Hardware};
 
 /// Boot services have been exited. The serial reservation and the full heap are up.
 pub struct Heap<R>(R);
@@ -123,7 +123,7 @@ impl<R: Role> Heap<R> {
         interrupts::enable();
         #[cfg(debug_assertions)]
         super::critical::check();
-        logln!("cpu {id}: online");
+        log::info!("cpu {id}: online");
         Interrupts(self.0, local)
     }
 }

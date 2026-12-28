@@ -60,7 +60,7 @@ pub async fn start(
         return Ok(Devices::default());
     };
     driver::start(pci::enumerate(root), DRIVERS, &DeviceTimer(timer), |line| {
-        crate::logln!("{line}")
+        log::info!("{line}")
     })
     .await
 }

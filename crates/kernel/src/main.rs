@@ -11,7 +11,7 @@ mod arch;
 mod boot;
 mod console;
 mod drivers;
-mod log;
+mod logging;
 mod memory;
 mod platform;
 mod run;

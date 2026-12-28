@@ -17,7 +17,7 @@ use kernel_time::Timer;
 use smccc::{Hvc, psci};
 
 use super::{CpuId, WakeTarget, affinity};
-use crate::{logln, memory::stack, work};
+use crate::{memory::stack, work};
 
 #[repr(C, align(64))]
 struct Handoff {
@@ -90,7 +90,7 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) -> Vec<CpuId> {
             })
             .expect("open AP mailbox");
             assert_eq!(job.await, Ok(target));
-            logln!("smp: mailbox and timer passed on cpu {cpu}");
+            log::info!("smp: mailbox and timer passed on cpu {cpu}");
         }
     }
     #[cfg(debug_assertions)]
@@ -160,7 +160,7 @@ extern "C" fn ap_main(handoff: &'static Handoff) -> ! {
             }
         },
         async move {
-            logln!("cpu {cpu}: online (aarch64)");
+            log::info!("cpu {cpu}: online (aarch64)");
             work::serve(cpu).await
         },
     )

@@ -48,15 +48,15 @@ impl Record {
             truncated,
         }
     }
+    /// Borrow the text and optional suffix without copying the record into a second buffer.
+    pub fn parts(&self) -> impl Iterator<Item = &str> {
+        core::iter::once(self.message.as_str()).chain(self.truncated.then_some(" [truncated]\n"))
+    }
 }
 
 impl fmt::Display for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)?;
-        if self.truncated {
-            f.write_str(" [truncated]\n")?;
-        }
-        Ok(())
+        self.parts().try_for_each(|part| f.write_str(part))
     }
 }
 
@@ -114,13 +114,24 @@ impl<const N: usize> History<N> {
         let end = self.tail();
         let mut cursor = Cursor::default();
         while cursor.0 < end.0 {
-            match self.read(&mut cursor) {
-                Ok(Some(record)) => write!(output, "{record}")?,
-                Err(Lost(n)) => writeln!(output, "log: lost {n} records")?,
-                Ok(None) => break,
-            }
+            let Some(record) = self.read_for_output(&mut cursor) else {
+                break;
+            };
+            write!(output, "{record}")?;
         }
         Ok(())
+    }
+
+    /// Present a gap once to this reader without logging it back into the ring.
+    pub fn read_for_output(&self, cursor: &mut Cursor) -> Option<Record> {
+        match self.read(cursor) {
+            Ok(record) => record,
+            Err(Lost(n)) => Some(Record::new(
+                Level::Warn,
+                "log",
+                format_args!("log: lost {n} records\n"),
+            )),
+        }
     }
 
     /// Return an owned snapshot. On loss, position the cursor at the oldest

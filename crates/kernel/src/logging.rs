@@ -1,10 +1,10 @@
 use crate::arch;
-use ::log::{Level, LevelFilter, Log, Metadata};
 use core::{
     fmt::Arguments,
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel_log::{History, Record, SLOTS};
+use log::{Level, LevelFilter, Log, Metadata};
 
 pub(super) static HISTORY: History<SLOTS> = History::new();
 
@@ -14,8 +14,8 @@ impl Log for Logger {
     fn enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
-    fn log(&self, entry: &::log::Record<'_>) {
-        _log(
+    fn log(&self, entry: &log::Record<'_>) {
+        append(
             entry.level(),
             entry.target(),
             format_args!("{}\n", entry.args()),
@@ -25,8 +25,8 @@ impl Log for Logger {
 }
 
 pub fn init() {
-    ::log::set_logger(&Logger).expect("one kernel logger");
-    ::log::set_max_level(LevelFilter::Info);
+    log::set_logger(&Logger).expect("one kernel logger");
+    log::set_max_level(LevelFilter::Info);
 }
 
 /// Borrow firmware only during this synchronous replay. Never register a
@@ -43,8 +43,16 @@ pub fn firmware(_boot: &crate::boot::BootServices) {
     }
 }
 
-#[doc(hidden)]
-pub fn _log(level: Level, target: &str, args: Arguments) {
+/// Shell writes may form separate fragments of a line.
+pub(super) fn guest(text: &str) {
+    append(
+        Level::Info,
+        "guest",
+        format_args!("{}", wasmos_abi::boot::GuestText(text)),
+    );
+}
+
+fn append(level: Level, target: &str, args: Arguments) {
     let mut record = Record::new(level, target, args);
     let ticks = kernel_time::now();
     record.ticks = (ticks != 0).then_some(ticks);
@@ -68,24 +76,4 @@ pub fn terminal(args: Arguments) {
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
     terminal(args);
-}
-
-/// Logs a message to the kernel log.
-#[macro_export]
-macro_rules! log {
-    ($($arg:tt)*) => {
-        $crate::log::_log(::log::Level::Info, module_path!(), ::core::format_args!($($arg)*))
-    };
-}
-
-/// Logs a message to the kernel log, followed by a newline.
-///
-/// The message is formatted by its own `format_args!` rather than joined to
-/// the newline with `concat!`, which would stop the format string capturing
-/// variables (`logln!("{x}")`).
-#[macro_export]
-macro_rules! logln {
-    ($($arg:tt)*) => {
-        $crate::log!("{}\n", ::core::format_args!($($arg)*))
-    };
 }
