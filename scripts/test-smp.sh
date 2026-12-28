@@ -167,7 +167,8 @@ grep -E '^entropy: .* two 16-byte reads passed$' "$log"
 grep -E '^rng: .* post-start read passed$' "$log"
 cp "$rng" "$scratch/$rng"
 
-# A real guest splits an apparent result across writes and then traps.
+# A guest splits an apparent result across writes and traps mid-line.
+# The kernel diagnostic must start on its own line.
 # Only the failure record should reach the wire with a literal separator.
 cp scripts/fixtures/trap.rs "$scratch/crates/wshell/src/main.rs"
 expect_guest_trap() (
@@ -178,7 +179,7 @@ expect_guest_trap() (
     fi
     expect_failure 1
     grep -Fx '\x1ewasmos/1 ready=0 guests=0 status=ok' "$log"
-    grep -F 'kernel: cpu 0: guest:' "$log"
+    grep -E '^kernel: cpu 0: guest:' "$log"
     test "$(grep -c 'Kernel panic' "$log")" = 0
 )
 expect_guest_trap x86_64
