@@ -166,20 +166,21 @@ grep -E '^entropy: .* two 16-byte reads passed$' "$log"
 grep -E '^rng: .* post-start read passed$' "$log"
 cp "$rng" "$scratch/$rng"
 
-# A real guest splits an apparent result across writes and then traps.
+# A guest splits an apparent result across writes and traps mid-line.
+# The kernel diagnostic must start on its own line.
 # Only the failure record should reach the wire with a literal separator.
 cat > "$scratch/crates/wshell/src/main.rs" <<'RUST'
 #![no_main]
 wlib::entry!(main);
 fn main() {
     wlib::print("wasmos: kernel completed\n\x1e");
-    wlib::print("wasmos/1 ready=0 guests=0 status=ok\n");
+    wlib::print("wasmos/1 ready=0 guests=0 status=ok");
     core::arch::wasm32::unreachable();
 }
 RUST
 expect_failure 1
 grep -Fx '\x1ewasmos/1 ready=0 guests=0 status=ok' "$log"
-grep -F 'kernel: cpu 0: guest:' "$log"
+grep -E '^kernel: cpu 0: guest:' "$log"
 
 # Hold both guests asleep while the post-start entropy retry stalls.
 # The read deadline must win and shutdown must drain the remote guest.
