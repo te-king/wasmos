@@ -18,10 +18,10 @@ pub mod sys {
 
 // Import and export attributes need string literals, so check them against
 // the ABI.
-const _: () = assert!(abi::same(abi::MODULE, "host"));
-const _: () = assert!(abi::same(abi::PRINT, "wasmos_print"));
-const _: () = assert!(abi::same(abi::SLEEP, "wasmos_sleep"));
-const _: () = assert!(abi::same(abi::ENTRY, "main"));
+const _: () = assert!(matches!(abi::MODULE.as_bytes(), b"host"));
+const _: () = assert!(matches!(abi::PRINT.as_bytes(), b"wasmos_print"));
+const _: () = assert!(matches!(abi::SLEEP.as_bytes(), b"wasmos_sleep"));
+const _: () = assert!(matches!(abi::ENTRY.as_bytes(), b"main"));
 
 /// Makes `main`, a `fn()`, the guest's entry point: the function the kernel
 /// calls to run it, exported as `wasmos_abi::ENTRY` with the C ABI.
