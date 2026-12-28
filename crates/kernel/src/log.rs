@@ -1,13 +1,19 @@
 use ::log::{Level, LevelFilter, Log, Metadata};
-use core::fmt::{Arguments, Write};
+use core::fmt::Arguments;
+#[cfg(target_arch = "aarch64")]
+use core::fmt::Write;
 use kernel_log::{History, Record, SLOTS};
 
+#[cfg(target_arch = "aarch64")]
 use kernel_interrupts::IrqMutex;
+#[cfg(target_arch = "aarch64")]
 use spin::Once;
 
-use crate::arch::{self, Console};
+use crate::arch;
+#[cfg(target_arch = "aarch64")]
+use crate::arch::Console;
 
-static HISTORY: History<SLOTS> = History::new();
+pub(super) static HISTORY: History<SLOTS> = History::new();
 
 struct Logger;
 
@@ -45,10 +51,12 @@ pub fn firmware(_boot: &crate::boot::BootServices) {
 }
 
 /// The kernel log's port: installed once, then locked for each write.
+#[cfg(target_arch = "aarch64")]
 static STDIO_PORT: Once<(IrqMutex<Console>, arch::EmergencyConsole)> = Once::new();
 
 /// Installs `port` as the kernel log. Only the first port counts, and the
 /// boot sequence only installs one (`exit` consumes its token).
+#[cfg(target_arch = "aarch64")]
 pub fn install(port: Console, emergency: arch::EmergencyConsole) {
     STDIO_PORT.call_once(|| {
         let mut port = port;
@@ -63,12 +71,18 @@ pub fn _log(level: Level, target: &str, args: Arguments) {
     let ticks = kernel_time::now();
     record.ticks = (ticks != 0).then_some(ticks);
     record.cpu = Some(arch::hardware_id());
-    HISTORY.append(record.clone());
+    #[cfg(target_arch = "aarch64")]
     terminal(format_args!("{record}"));
+    HISTORY.append(record);
+    #[cfg(target_arch = "x86_64")]
+    crate::console::notify();
 }
 
 /// Boot framing must never be truncated or replayed from history.
 pub fn terminal(args: Arguments) {
+    #[cfg(target_arch = "x86_64")]
+    crate::console::emergency(args);
+    #[cfg(target_arch = "aarch64")]
     if let Some((port, _)) = STDIO_PORT.get() {
         port.with(|port| write(port, args));
     }
@@ -82,6 +96,9 @@ pub fn terminal(args: Arguments) {
 #[cfg(not(test))]
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
+    #[cfg(target_arch = "x86_64")]
+    crate::console::emergency(args);
+    #[cfg(target_arch = "aarch64")]
     if let Some((port, emergency)) = STDIO_PORT.get()
         && port
             .try_with(|port| arch::panic_write(port, *emergency, args))
@@ -94,6 +111,7 @@ pub fn log_panic(args: Arguments) {
 
 /// Writes to the log's port. Logging is best-effort: a failing `Display`
 /// impl shouldn't panic.
+#[cfg(target_arch = "aarch64")]
 fn write(port: &mut impl Write, args: Arguments) {
     let _ = port.write_fmt(args);
 }

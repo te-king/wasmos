@@ -46,7 +46,7 @@ impl BootServices {
 
         // SAFETY: Only the bootstrap processor runs. Firmware has released
         // the hardware and interrupts are masked until the kernel takes over.
-        let (console, emergency) = unsafe { arch::early_init(&platform.hardware) };
+        unsafe { arch::early_init(&platform.hardware) };
         logln!("platform: UEFI {}", platform.tables);
 
         logln!("platform: devices={}", platform.source);
@@ -59,8 +59,6 @@ impl BootServices {
                 buses.end()
             );
         }
-
-        log::install(console, emergency);
 
         for (base, size) in map.entries().filter_map(free_region) {
             // SAFETY: Both targets retain the firmware's identity mappings.

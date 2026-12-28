@@ -5,7 +5,6 @@ use core::arch::asm;
 
 use aarch64_cpu::generic_timer::El1VirtualTimer;
 use arm_gic::{IntId, gicv2::GicV2};
-use driver_pl011::{Console, EmergencyConsole};
 
 use super::interrupts::Interrupts;
 use crate::{
@@ -20,10 +19,11 @@ pub(crate) fn start(firmware: BootServices) -> ! {
 
 /// # Safety
 /// Call once after firmware exit with exclusive access to the selected PL011.
-pub(crate) unsafe fn early_init(board: &Hardware) -> (Console, EmergencyConsole) {
+pub(crate) unsafe fn early_init(board: &Hardware) {
     // SAFETY: QEMU virt's firmware initialized and identity mapped this
     // PL011. The caller guarantees exclusive access.
-    unsafe { driver_pl011::open(board.pl011.base()) }
+    let (console, emergency) = unsafe { driver_pl011::open(board.pl011.base()) };
+    crate::log::install(console, emergency);
 }
 
 fn enter(top: stack::Top, platform: &Platform) -> ! {
