@@ -40,7 +40,7 @@ impl<T: Copy> Runtime<T> {
         }
     }
 
-    /// A mailbox can receive jobs before the processor's first poll.
+    /// Look up a mailbox. Submissions require a polled worker and BSP admission.
     pub fn mailbox(&self, index: usize) -> Option<&Mailbox> {
         Some(&self.processors.get(index)?.mailbox)
     }

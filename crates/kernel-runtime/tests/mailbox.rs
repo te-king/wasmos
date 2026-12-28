@@ -25,25 +25,33 @@ fn counter() -> (Arc<Count>, Waker) {
     (count.clone(), count.into())
 }
 
+fn start(mailbox: &Mailbox) -> core::pin::Pin<Box<impl Future + '_>> {
+    let mut service = Box::pin(mailbox.take_worker().unwrap().serve());
+    assert!(
+        service
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(mailbox.try_open_running());
+    service
+}
+
 #[test]
 fn startup_and_completion_before_first_join_poll() {
     let mailbox = Mailbox::default();
     assert!(mailbox.spawn(async { 1 }).is_none());
-    mailbox.open();
+    let mut service = start(&mailbox);
     let mut job = pin!(mailbox.spawn(async { String::from("done") }).unwrap());
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(
-        pin!(mailbox.take_worker().unwrap().serve())
-            .poll(&mut cx)
-            .is_pending()
-    );
+    assert!(service.as_mut().poll(&mut cx).is_pending());
     assert_eq!(job.as_mut().poll(&mut cx), Poll::Ready(Ok("done".into())));
 }
 
 #[test]
 fn closing_a_handle_leaves_its_job_and_later_jobs_runnable() {
     let mailbox = Mailbox::default();
-    mailbox.open();
+    let mut service = start(&mailbox);
     let calls = Arc::new(AtomicUsize::new(0));
     let ran = calls.clone();
     let mut first: JoinHandle<usize> = mailbox
@@ -56,11 +64,7 @@ fn closing_a_handle_leaves_its_job_and_later_jobs_runnable() {
     assert_eq!(first.try_recv(), Err(JoinError));
 
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(
-        pin!(mailbox.take_worker().unwrap().serve())
-            .poll(&mut cx)
-            .is_pending()
-    );
+    assert!(service.as_mut().poll(&mut cx).is_pending());
     assert_eq!(second.try_recv(), Ok(Some(1)));
 }
 
@@ -71,7 +75,7 @@ fn idle_worker_and_replaced_join_waiter_are_woken() {
     let mut cx = Context::from_waker(&w);
     let mut service = pin!(mailbox.take_worker().unwrap().serve());
     assert!(service.as_mut().poll(&mut cx).is_pending());
-    mailbox.open();
+    assert!(mailbox.try_open_running());
     let mut job = pin!(mailbox.spawn(async { 42 }).unwrap());
     assert_eq!(worker.0.load(SeqCst), 1);
 
@@ -90,7 +94,7 @@ fn idle_worker_and_replaced_join_waiter_are_woken() {
 #[test]
 fn burst_survives_coalescing_and_detached_jobs_run_in_order() {
     let mailbox = Mailbox::default();
-    mailbox.open();
+    let mut service = start(&mailbox);
     let count = Arc::new(AtomicUsize::new(0));
     for expected in 0..512 {
         let count = count.clone();
@@ -103,7 +107,8 @@ fn burst_survives_coalescing_and_detached_jobs_run_in_order() {
         );
     }
     assert!(
-        pin!(mailbox.take_worker().unwrap().serve())
+        service
+            .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
@@ -113,7 +118,7 @@ fn burst_survives_coalescing_and_detached_jobs_run_in_order() {
 #[test]
 fn pending_job_can_enqueue_without_being_overtaken() {
     let mailbox = Arc::new(Mailbox::default());
-    mailbox.open();
+    let mut service = start(&mailbox);
     let sender = mailbox.clone();
     let mut first = pin!(
         mailbox
@@ -125,7 +130,6 @@ fn pending_job_can_enqueue_without_being_overtaken() {
             .unwrap()
     );
     let mut second = pin!(mailbox.spawn(async { 2 }).unwrap());
-    let mut service = pin!(mailbox.take_worker().unwrap().serve());
     let (worker, w) = counter();
     let mut cx = Context::from_waker(&w);
     assert!(service.as_mut().poll(&mut cx).is_pending());
@@ -142,7 +146,7 @@ fn pending_job_can_enqueue_without_being_overtaken() {
 #[test]
 fn concurrent_producers_receive_their_own_results() {
     let mailbox = Mailbox::default();
-    mailbox.open();
+    let mut service = start(&mailbox);
     thread::scope(|scope| {
         let producers: Vec<_> = (0..4)
             .map(|id| {
@@ -154,7 +158,6 @@ fn concurrent_producers_receive_their_own_results() {
                 })
             })
             .collect();
-        let mut service = pin!(mailbox.take_worker().unwrap().serve());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(service.as_mut().poll(&mut cx).is_pending());
         for (id, producer) in producers.into_iter().enumerate() {
@@ -170,9 +173,7 @@ fn concurrent_producers_receive_their_own_results() {
 #[test]
 fn only_one_worker_can_be_claimed_even_after_shutdown() {
     let mailbox = Mailbox::default();
-    let worker = mailbox.take_worker().unwrap();
-    mailbox.open();
-    let mut service = Box::pin(worker.serve());
+    let mut service = start(&mailbox);
     let mut cx = Context::from_waker(Waker::noop());
     let mut first = pin!(mailbox.spawn(yield_now()).unwrap());
     let mut second = pin!(mailbox.spawn(async { 2 }).unwrap());
@@ -189,8 +190,7 @@ fn only_one_worker_can_be_claimed_even_after_shutdown() {
 #[test]
 fn shutdown_wakes_running_and_queued_joiners_and_rejects_more_work() {
     let mailbox = Mailbox::default();
-    mailbox.open();
-    let mut service = Box::pin(mailbox.take_worker().unwrap().serve());
+    let mut service = start(&mailbox);
     let mut running = pin!(mailbox.spawn(yield_now()).unwrap());
     let mut queued = pin!(mailbox.spawn(async { panic!("queued job ran") }).unwrap());
     assert!(
@@ -207,20 +207,20 @@ fn shutdown_wakes_running_and_queued_joiners_and_rejects_more_work() {
     assert_eq!(calls.0.load(SeqCst), 2);
     assert_eq!(running.poll(&mut cx), Poll::Ready(Err(JoinError)));
     assert_eq!(queued.poll(&mut cx), Poll::Ready(Err(JoinError)));
-    mailbox.open();
+    assert!(!mailbox.try_open_running());
     assert!(mailbox.spawn(async {}).is_none());
 }
 
 #[test]
-fn dropping_an_unpolled_service_cancels_early_submissions() {
+fn dropping_an_unpolled_service_permanently_closes_admission() {
     let mailbox = Mailbox::default();
-    mailbox.open();
-    let job = mailbox.spawn(async { 1 }).unwrap();
-    drop(mailbox.take_worker().unwrap().serve());
-    assert_eq!(
-        pin!(job).poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Err(JoinError))
-    );
+    let service = mailbox.take_worker().unwrap().serve();
+    assert!(!mailbox.try_open_running());
+    assert!(mailbox.spawn(async {}).is_none());
+    drop(service);
+    assert!(!mailbox.try_open_running());
+    assert!(mailbox.take_worker().is_none());
+    assert!(mailbox.spawn(async {}).is_none());
 }
 
 #[test]
@@ -232,10 +232,10 @@ fn shutdown_drops_jobs_outside_the_queue_lock() {
         }
     }
     let mailbox = Arc::new(Mailbox::default());
-    mailbox.open();
+    let worker = start(&mailbox);
     let guard = Reenter(mailbox.clone());
     let job = mailbox.spawn(async move { drop(guard) }).unwrap();
-    drop(mailbox.take_worker().unwrap());
+    drop(worker);
     assert_eq!(
         pin!(job).poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Err(JoinError))
@@ -245,8 +245,7 @@ fn shutdown_drops_jobs_outside_the_queue_lock() {
 #[test]
 fn submission_racing_worker_drop_never_strands_a_handle() {
     let mailbox = Mailbox::default();
-    mailbox.open();
-    let worker = mailbox.take_worker().unwrap();
+    let worker = start(&mailbox);
     let start = std::sync::Barrier::new(2);
     thread::scope(|scope| {
         let producer = scope.spawn(|| {
@@ -279,6 +278,8 @@ fn opening_for_cpu_startup_requires_a_polled_worker() {
 
     let mut cx = Context::from_waker(Waker::noop());
     assert!(service.as_mut().poll(&mut cx).is_pending());
+    assert!(mailbox.spawn(async {}).is_none());
+    assert!(mailbox.try_open_running());
     assert!(mailbox.try_open_running());
     let job = mailbox.spawn(async { 42 }).unwrap();
     assert!(service.as_mut().poll(&mut cx).is_pending());

@@ -14,10 +14,16 @@ use std::task::Wake;
 
 const AP: CpuId = CpuId::nth(2);
 
-fn mailbox() -> Mailbox {
-    let mailbox = Mailbox::default();
-    mailbox.open();
-    mailbox
+fn start(mailbox: &Mailbox) -> core::pin::Pin<Box<impl Future + '_>> {
+    let mut service = Box::pin(mailbox.take_worker().unwrap().serve());
+    assert!(
+        service
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(mailbox.try_open_running());
+    service
 }
 
 fn fault() -> drivers::Error {
@@ -56,8 +62,8 @@ impl Drop for Dropped {
 
 #[test]
 fn queued_guest_never_runs_after_device_failure_and_shutdown_waits_for_drop() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let failed = Cell::new(false);
     let dropped = Arc::new(AtomicBool::new(false));
     let guard = Dropped(dropped.clone());
@@ -101,8 +107,8 @@ impl Wake for Alarm {
 
 #[test]
 fn cancellation_wakes_sleeping_worker_and_acknowledgement_wakes_bsp() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let (fail, failed) = oneshot::channel::<()>();
     let mut run = pin!(supervise(
         async || pending().await,
@@ -152,8 +158,8 @@ fn guest(body: &str) -> impl Future<Output = GuestResult> + Send + 'static {
 
 #[test]
 fn remote_trap_stops_fuel_yielding_local_guest_and_tick_check() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let mut run = pin!(supervise(
         async || pending().await,
         guest("(loop br 0)"),
@@ -172,8 +178,8 @@ fn remote_trap_stops_fuel_yielding_local_guest_and_tick_check() {
 
 #[test]
 fn local_trap_cancels_fuel_yielding_remote_guest() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let mut run = pin!(supervise(
         async || pending().await,
         async {
@@ -216,7 +222,8 @@ fn pending_device_fault_prevents_submission() {
 #[test]
 #[should_panic(expected = "cpu 2: guest shutdown timed out")]
 fn unresponsive_worker_forces_fatal_shutdown() {
-    let mailbox = mailbox();
+    let mailbox = Mailbox::default();
+    let _stalled = start(&mailbox);
     let run = pin!(supervise(
         async || pending().await,
         ready(Err(kernel_wasm::Error::new("trap"))),
@@ -229,8 +236,8 @@ fn unresponsive_worker_forces_fatal_shutdown() {
 
 #[test]
 fn later_fault_during_shutdown_preserves_first_cause_and_deadline() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let faults = Cell::new(0);
     let started = Cell::new(false);
     let mut run = pin!(supervise(
@@ -268,8 +275,8 @@ fn later_fault_during_shutdown_preserves_first_cause_and_deadline() {
 
 #[test]
 fn completed_remote_guest_is_not_joined_twice_on_late_failure() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let mut run = pin!(supervise(
         async || pending().await,
         async {
@@ -296,8 +303,8 @@ fn completed_remote_guest_is_not_joined_twice_on_late_failure() {
 
 #[test]
 fn a_failed_local_device_check_cancels_and_joins_the_remote_guest() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let mut run = pin!(supervise(
         async || pending().await,
         pending(),
@@ -320,8 +327,8 @@ fn a_failed_local_device_check_cancels_and_joins_the_remote_guest() {
 
 #[test]
 fn completion_identifies_the_joined_guest_even_with_sparse_cpu_ids() {
-    let mailbox = mailbox();
-    let mut worker = pin!(mailbox.take_worker().unwrap().serve());
+    let mailbox = Mailbox::default();
+    let mut worker = start(&mailbox);
     let mut cx = Context::from_waker(Waker::noop());
     let mut run = pin!(supervise(
         async || pending().await,

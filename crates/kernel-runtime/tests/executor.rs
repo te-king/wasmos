@@ -84,7 +84,7 @@ fn idle_worker_wakes_and_completion_resumes_only_the_submitter() {
     let mut ap = RUNTIME.start(2, 12, async move { match worker.serve().await {} });
     ap.poll();
     assert!(!ap.is_pending());
-    mailbox.open();
+    assert!(mailbox.try_open_running());
 
     let done = Rc::new(Cell::new(false));
     let flag = done.clone();
