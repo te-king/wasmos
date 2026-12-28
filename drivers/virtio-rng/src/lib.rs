@@ -9,7 +9,10 @@ use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Read, ReadExactError};
 use kernel_devices::{
     Timer,
-    pci::{Found, Function, Interrupt, driver::Driver},
+    pci::{
+        DeviceId, Function, Interrupt,
+        driver::{Driver, PciDriver},
+    },
     virtio,
 };
 use thiserror::Error;
@@ -61,9 +64,9 @@ pub struct VirtioRng {
     interrupt: Interrupt,
 }
 
-impl kernel_devices::pci::driver::PciDriver for VirtioRng {
-    fn supports(found: &Found) -> bool {
-        virtio::is(found, virtio::Id::Rng)
+impl PciDriver for VirtioRng {
+    fn supports(id: DeviceId) -> bool {
+        virtio::modern_kind(id) == Some(virtio::Id::Rng)
     }
 }
 
@@ -75,11 +78,12 @@ impl Driver for VirtioRng {
     type Interface = Reader;
 
     fn interface(&self) -> Self::Interface {
-        self.reader()
+        // The driver remains the only interrupt consumer and owns the queue.
+        Reader(Rc::downgrade(&self.entropy))
     }
 
     async fn start(function: Function, timer: &impl Timer) -> Result<Self, Error> {
-        if !virtio::is_claimed(&function, virtio::Id::Rng) {
+        if !Self::supports(function.id()) {
             return Err(Error::WrongDevice);
         }
         let (prepared, interrupt) = virtio::Reset::new(function, timer)
@@ -111,12 +115,6 @@ impl VirtioRng {
             Either::First(output) => Ok(output),
             Either::Second(err) => Err(err),
         }
-    }
-
-    /// Publish a BSP-local reader without keeping the DMA queue alive.
-    /// The registered driver remains the only interrupt consumer.
-    pub fn reader(&self) -> Reader {
-        Reader(Rc::downgrade(&self.entropy))
     }
 }
 

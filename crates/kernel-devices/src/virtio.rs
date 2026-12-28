@@ -19,7 +19,7 @@ use virtqueue::{Device, DmaError, Queue, Rings, Running};
 
 use crate::{
     Timer,
-    pci::{self, Found, Function, Interrupt, Registers, write_address},
+    pci::{self, Function, Interrupt, Registers, write_address},
 };
 
 const VENDOR: u16 = 0x1AF4;
@@ -91,22 +91,11 @@ type Notify = WriteOnly<u16>;
 unsafe impl Registers for Notify {}
 
 /// Modern PCI device IDs encode the virtio device kind in the low six bits.
-fn modern_kind(id: (u16, u16)) -> Option<Id> {
+pub fn modern_kind(id: pci::DeviceId) -> Option<Id> {
     match id {
         (VENDOR, device @ 0x1040..=0x107F) => Some(Id::from((device - 0x1040) as u8)),
         _ => None,
     }
-}
-
-/// Whether `found` is the kind of virtio device numbered `kind`. Those that
-/// can also act as legacy devices have other numbers, and aren't supported.
-pub fn is(found: &Found, kind: Id) -> bool {
-    modern_kind(found.id()) == Some(kind)
-}
-
-/// Check the PCI identity again when accepting a claimed function.
-pub fn is_claimed(function: &Function, kind: Id) -> bool {
-    modern_kind(function.id()) == Some(kind)
 }
 
 /// Try capabilities in device preference order. Only a successful mapping

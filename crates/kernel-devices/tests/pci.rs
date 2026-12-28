@@ -808,6 +808,24 @@ mod binding {
         }
     }
 
+    #[test]
+    fn matching_uses_the_snapshot_but_startup_checks_the_live_id() {
+        use driver_virtio_rng::{Error, VirtioRng};
+        let fake = rng();
+        let found = discover(fake);
+        fake.config.lock().unwrap()[0] = 0x1042_1af4;
+        let drivers = [Registration::<Now>::new::<VirtioRng, ()>()];
+        let start = pin!(driver::start([found], &drivers, &Now, |_| {}));
+        let Poll::Ready(Err(err)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("changed device should fail binding");
+        };
+        assert!(matches!(
+            err.source.downcast_ref::<Error>(),
+            Some(Error::WrongDevice)
+        ));
+        assert_eq!(fake.word(4), 0xffff);
+    }
+
     struct ReadOnce;
 
     impl Diagnostic<driver_virtio_rng::VirtioRng> for ReadOnce {
@@ -828,7 +846,7 @@ mod binding {
     struct Probe;
 
     impl kernel_devices::pci::driver::PciDriver for Probe {
-        fn supports(_: &pci::Found) -> bool {
+        fn supports(_: pci::DeviceId) -> bool {
             true
         }
     }

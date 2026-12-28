@@ -5,13 +5,14 @@ use core::pin::Pin;
 
 use embassy_futures::select::{Either, select, select_slice};
 
-use super::{Address, Found, Function};
+use super::{Address, DeviceId, Found, Function};
 use crate::Timer;
 
 pub use crate::driver::{Driver, Log, STARTUP_TICKS, StartupTimeout};
 
 pub trait PciDriver: Driver<Resources = Function> {
-    fn supports(found: &Found) -> bool;
+    /// Match the enumeration snapshot. Recheck the live ID before using device registers.
+    fn supports(id: DeviceId) -> bool;
 }
 
 /// Select which interfaces the kernel retains. Tests and headless
@@ -75,7 +76,7 @@ type Task<'a, P> = Pin<Box<dyn Future<Output = Result<Service<P>, Error>> + 'a>>
 /// for matched functions, never for each candidate during enumeration.
 pub struct Registration<T, P = ()> {
     name: &'static str,
-    supports: fn(&Found) -> bool,
+    supports: fn(DeviceId) -> bool,
     start: fn(Found, &T, Log) -> Task<'_, P>,
 }
 
@@ -117,16 +118,14 @@ impl<T: Timer, P: 'static> Registration<T, P> {
 pub struct Devices<P = ()>(Vec<Service<P>>);
 
 impl<P> Devices<P> {
-    pub fn interfaces(&self) -> impl Iterator<Item = (Address, &P)> {
-        self.0.iter().map(|s| (s.address, &s.interface))
-    }
-}
-
-impl<P: Clone> Devices<Option<P>> {
     /// Select by PCI address, independent of discovery and startup order.
-    pub fn first_interface(&self) -> Option<(Address, P)> {
-        self.interfaces()
-            .filter_map(|(address, interface)| Some((address, interface.as_ref()?)))
+    pub fn first_interface<I: Clone>(
+        &self,
+        get: impl Fn(&P) -> Option<&I>,
+    ) -> Option<(Address, I)> {
+        self.0
+            .iter()
+            .filter_map(|s| Some((s.address, get(&s.interface)?)))
             .min_by_key(|(address, _)| *address)
             .map(|(address, interface)| (address, interface.clone()))
     }
@@ -157,7 +156,7 @@ pub async fn start<T: Timer, P: Unpin + 'static>(
     let mut tasks = Vec::new();
     for found in devices {
         log(format_args!("pci: {found}"));
-        if let Some(driver) = drivers.iter().find(|d| (d.supports)(&found)) {
+        if let Some(driver) = drivers.iter().find(|d| (d.supports)(found.id())) {
             log(format_args!(
                 "pci: {} -> {}",
                 found.identity.address, driver.name
