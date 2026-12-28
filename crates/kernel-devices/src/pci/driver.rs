@@ -56,7 +56,15 @@ pub struct Error {
     pub source: Box<dyn core::error::Error>,
 }
 
+/// A selected handle retains the identity of the device that published it.
+pub struct Interface<I> {
+    pub address: Address,
+    pub driver: &'static str,
+    pub handle: I,
+}
+
 struct Service<P> {
+    driver: &'static str,
     address: Address,
     interface: P,
     task: Pin<Box<dyn Future<Output = Error>>>,
@@ -103,6 +111,7 @@ impl<T: Timer, P: 'static> Registration<T, P> {
                         .await
                         .map_err(failure)?;
                     Ok(Service {
+                        driver: D::NAME,
                         address,
                         interface: P::publish(interface),
                         task: Box::pin(async move { failure(Box::new(device.service().await)) }),
@@ -122,12 +131,16 @@ impl<P> Devices<P> {
     pub fn first_interface<I: Clone>(
         &self,
         get: impl Fn(&P) -> Option<&I>,
-    ) -> Option<(Address, I)> {
+    ) -> Option<Interface<I>> {
         self.0
             .iter()
-            .filter_map(|s| Some((s.address, get(&s.interface)?)))
-            .min_by_key(|(address, _)| *address)
-            .map(|(address, interface)| (address, interface.clone()))
+            .filter_map(|s| Some((s, get(&s.interface)?)))
+            .min_by_key(|(service, _)| service.address)
+            .map(|(service, handle)| Interface {
+                driver: service.driver,
+                address: service.address,
+                handle: handle.clone(),
+            })
     }
 }
 

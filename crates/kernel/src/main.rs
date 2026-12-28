@@ -4,7 +4,6 @@
 
 extern crate alloc;
 
-use kernel_devices::pci::PciRoot;
 use thiserror::Error;
 
 mod arch;
@@ -20,6 +19,7 @@ mod work;
 
 use arch::CpuId;
 use kernel_time::Timer;
+use smoke::run as kernel_main;
 
 /// Why the kernel proper failed.
 #[derive(Debug, Error)]
@@ -45,40 +45,4 @@ async fn run_bsp<T>(clock: kernel_time::Clock, start: impl AsyncFnOnce(&'static 
     clock
         .serve(async move |timer| console::run(timer, start(timer)).await)
         .await
-}
-
-/// The kernel proper, on the bootstrap processor, once the boot sequence
-/// has started the timer and the other processors.
-async fn kernel_main(
-    timer: &'static Timer,
-    pci: Option<PciRoot>,
-    ready: alloc::vec::Vec<CpuId>,
-) -> Result<run::Completed, Error> {
-    let first_ap = ready.get(1).copied();
-    // Start the shutdown budget only when the cancellation path polls it.
-    const SHUTDOWN_TICKS: u64 = 100;
-    // Compile once before starting live devices. Run at most two stores,
-    // one here and one on the first available AP.
-    let shell = kernel_wasm::Program::compile(smoke::WSHELL).map_err(|error| Error::Guest {
-        cpu: CpuId::BSP,
-        error,
-    })?;
-    let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
-    let reader = devices.first_interface(|caps| caps.entropy.as_ref());
-    let remote = run::supervise(
-        async || devices.next_failure().await,
-        smoke::shell(shell.clone(), timer),
-        || {
-            first_ap
-                .map(|cpu| {
-                    let mailbox = work::mailbox(cpu).ok_or(Error::Cancelled { cpu })?;
-                    run::Remote::spawn(cpu, mailbox, smoke::shell(shell, timer))
-                })
-                .transpose()
-        },
-        smoke::checks(timer, reader),
-        async { timer.sleep(SHUTDOWN_TICKS).await },
-    )
-    .await?;
-    Ok(run::Completed { ready, remote })
 }

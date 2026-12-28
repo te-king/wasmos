@@ -156,7 +156,8 @@ cargo run --no-default-features -- --edu  # enumerate without binding
 cargo run --no-default-features --features edu -- --edu
 ```
 
-The kernel chooses the boot checks in [drivers.rs](crates/kernel/src/drivers.rs).
+The [smoke workload](crates/kernel/src/smoke.rs) chooses the boot checks and shell placement.
+The [driver registry](crates/kernel/src/drivers.rs) selects drivers and retains their interfaces.
 Each result identifies the PCI function. The entropy check starts two
 16-byte reads together with Embassy and discards the bytes. On a single-slot
 queue the second read waits for the first to release its descriptor. Both
