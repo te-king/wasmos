@@ -29,15 +29,19 @@ pub type DeviceId = (u16, u16);
 
 /// The right to look for PCI devices. There's only one per platform, so each
 /// device is only found once.
-pub struct PciRoot(&'static dyn Platform);
+pub struct PciRoot {
+    platform: &'static dyn Platform,
+    buses: RangeInclusive<u8>,
+}
 
 impl PciRoot {
     /// # Safety
     /// Must be called at most once for the platform's devices, and nothing
     /// else may drive them or move them in memory. The firmware's BARs are
     /// trusted: each must cover that device's registers and nothing else.
-    pub unsafe fn new(platform: &'static dyn Platform) -> Self {
-        PciRoot(platform)
+    /// The configuration backend must support probing every bus in this range.
+    pub unsafe fn new(platform: &'static dyn Platform, buses: RangeInclusive<u8>) -> Self {
+        Self { platform, buses }
     }
 }
 
@@ -152,10 +156,10 @@ impl fmt::Display for Found {
     }
 }
 
-/// Finds every function on every bus in PCI segment zero.
+/// Find functions only on the buses assigned to this segment-zero root.
 pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
-    let PciRoot(platform) = root;
-    scan(0..=u8::MAX, move |address, offset| {
+    let PciRoot { platform, buses } = root;
+    scan(buses, move |address, offset| {
         platform.config_read(address, offset)
     })
     .map(move |identity| Found { identity, platform })

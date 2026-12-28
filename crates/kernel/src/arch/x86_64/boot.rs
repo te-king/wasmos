@@ -154,7 +154,7 @@ impl Interrupts<Bsp> {
         }));
         // SAFETY: Consuming the token means this runs once. The firmware has
         // placed the devices, and left them alone since `exit`.
-        let root = unsafe { PciRoot::new(pci) };
+        let root = unsafe { PciRoot::new(pci, 0..=u8::MAX) };
         (
             Clock {
                 local: self.1,

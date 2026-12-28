@@ -63,7 +63,7 @@ platform: ECAM 0x4010000000 buses 0-255
 
 ECAM is the PCI Express configuration window. The Arm kernel checks that
 firmware left the entire advertised bus range identity-mapped as readable
-device memory. If the window is missing or fails that check, the kernel
+device memory. Both read-only and driver-capable scans stay within the\nadvertised bus range. If the window is missing or fails that check, the kernel
 logs the reason and continues without scanning PCI. The x86_64 kernel
 continues to use the standard configuration ports.
 
