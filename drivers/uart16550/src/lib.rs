@@ -10,6 +10,7 @@ use uart_16550::spec::{
 use x86_64::instructions::port::Port;
 
 pub const COM1: u16 = 0x3f8;
+pub const COM2: u16 = 0x2f8;
 
 #[cfg(not(test))]
 pub struct Uart(u16);
@@ -20,7 +21,7 @@ impl Uart {
     /// The caller transfers exclusive access to all eight registers of
     /// this PC port. The reservation must remain valid for the kernel lifetime.
     pub unsafe fn reserve(base: u16) -> Self {
-        assert!(matches!(base, COM1 | 0x2f8));
+        assert!(matches!(base, COM1 | COM2));
         Self(base)
     }
 

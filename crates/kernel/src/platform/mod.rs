@@ -14,47 +14,74 @@ mod pc {
     use super::acpi::Acpi;
     use ::acpi::sdt::spcr::SpcrInterfaceType;
 
+    use driver_uart16550::{COM1, COM2};
+
+    /// A direct ISA pin on the single PC IOAPIC verified in the MADT.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct UartRoute(u8);
+
+    impl UartRoute {
+        pub(crate) const IOAPIC: u32 = 0xfec0_0000;
+
+        pub(crate) fn pin(self) -> u8 {
+            self.0
+        }
+    }
+
     pub(crate) struct Pc {
         pub uart16550: u16,
-        pub uart_irq: Option<u32>,
+        pub uart_irq: Option<UartRoute>,
     }
 
     impl Pc {
         pub(super) const DEFAULT: Self = Self {
-            uart16550: driver_uart16550::COM1,
+            uart16550: COM1,
             uart_irq: None,
         };
 
         pub(super) fn from_acpi(tables: &Acpi<'_>) -> Option<Self> {
             // Only standard PC serial ports, never arbitrary firmware I/O.
-            match tables.console()? {
-                (SpcrInterfaceType::Full16550, 1, port @ (0x3f8 | 0x2f8)) => Some(Self {
-                    uart16550: port as u16,
-                    uart_irq: tables.madt.and_then(|m| route(m, port as u16)),
-                }),
-                _ => None,
+            let (SpcrInterfaceType::Full16550, 1, port) = tables.console()? else {
+                return None;
+            };
+            let uart16550 = u16::try_from(port).ok()?;
+            let pin = isa_pin(uart16550)?;
+            Some(Self {
+                uart16550,
+                uart_irq: tables.madt.and_then(|m| route(m, pin)),
+            })
+        }
+
+        pub(super) fn fallback(madt: Option<&[u8]>) -> Self {
+            Self {
+                uart_irq: madt.and_then(|m| route(m, isa_pin(Self::DEFAULT.uart16550)?)),
+                ..Self::DEFAULT
             }
+        }
+    }
+
+    fn isa_pin(port: u16) -> Option<u8> {
+        match port {
+            COM1 => Some(4),
+            COM2 => Some(3),
+            _ => None,
         }
     }
 
     /// QEMU PC and q35 wire COM1/2 directly to ISA IRQ 4/3. Refuse
     /// overrides and unfamiliar controllers instead of guessing a route.
-    pub(super) fn route(madt: &[u8], port: u16) -> Option<u32> {
+    fn route(madt: &[u8], pin: u8) -> Option<UartRoute> {
         use super::acpi::{walk_madt, word};
         use ::acpi::sdt::madt::{InterruptSourceOverrideEntry, IoApicEntry};
         use core::mem::offset_of;
-        let pin = match port {
-            0x3f8 => 4,
-            0x2f8 => 3,
-            _ => return None,
-        };
         let mut found = false;
         walk_madt(madt, |entry| {
             match entry[0] {
                 1 => {
                     if found
                         || entry.len() != size_of::<IoApicEntry>()
-                        || word(entry, offset_of!(IoApicEntry, io_apic_address))? != 0xfec0_0000
+                        || word(entry, offset_of!(IoApicEntry, io_apic_address))?
+                            != UartRoute::IOAPIC
                         || word(entry, offset_of!(IoApicEntry, global_system_interrupt_base))? != 0
                     {
                         return None;
@@ -71,15 +98,21 @@ mod pc {
             }
             Some(())
         })?;
-        found.then_some(pin.into())
+        found.then_some(UartRoute(pin))
     }
 
     #[test]
     fn pc_route_requires_a_known_controller_and_an_unshared_isa_pin() {
+        let route = |madt: &[u8], port| route(madt, isa_pin(port)?).map(UartRoute::pin);
         let mut madt = [0u8; 66];
         madt[44..56].copy_from_slice(&[1, 12, 0, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
         assert_eq!(route(&madt[..56], 0x3f8), Some(4));
         assert_eq!(route(&madt[..56], 0x2f8), Some(3));
+        assert_eq!(route(&madt[..56], 0xcf8), None);
+        assert_eq!(Pc::fallback(Some(&madt[..56])).uart_irq.unwrap().pin(), 4);
+        madt[50] ^= 1;
+        assert_eq!(route(&madt[..56], COM1), None);
+        madt[50] ^= 1;
         assert_eq!(route(&madt[..55], 0x3f8), None);
         assert_eq!(route(&madt, 0x3f8), None);
         madt[56..].copy_from_slice(&[2, 10, 0, 4, 8, 0, 0, 0, 0, 0]);
@@ -100,9 +133,11 @@ mod dtb;
 mod virt;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use pc::Pc as Hardware;
+pub(crate) use pc::{Pc as Hardware, UartRoute};
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) use virt::SPIS;
 #[cfg(target_arch = "aarch64")]
-pub(crate) use virt::{AFFINITY, MsiFrame, Virt as Hardware};
+pub(crate) use virt::{AFFINITY, MsiFrame, UartRoute, Virt as Hardware};
 
 pub(crate) struct Platform {
     pub hardware: Hardware,
@@ -153,12 +188,7 @@ pub(crate) fn discover(_firmware: &BootServices) -> Platform {
             #[cfg(target_arch = "aarch64")]
             hardware: Hardware::DEFAULT,
             #[cfg(target_arch = "x86_64")]
-            hardware: Hardware {
-                uart_irq: acpi
-                    .madt
-                    .and_then(|m| pc::route(m, Hardware::DEFAULT.uart16550)),
-                ..Hardware::DEFAULT
-            },
+            hardware: Hardware::fallback(acpi.madt),
             source: "board",
             tables,
             ecam: acpi.ecam,
