@@ -7,7 +7,7 @@ edition = "2024"
 default = ["virtio-rng", "edu"]
 # Device drivers.
 qemu-exit = ["dep:driver-qemu-exit"]
-virtio-rng = ["dep:driver-virtio-rng", "dep:embedded-io-async"]
+virtio-rng = ["dep:driver-virtio-rng"]
 edu = ["dep:driver-edu"]
 
 [dependencies]
@@ -18,7 +18,7 @@ acpi = { version = "6.1.1", default-features = false }
 talc = "5.1.1"
 spin = "0.12.3"
 thiserror = { version = "2.0.21", default-features = false }
-embedded-io-async = { version = "0.7", optional = true }
+embedded-io-async = "0.7"
 embassy-futures = "0.1.2"
 futures-channel = { version = "0.3.34", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false }

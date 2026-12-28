@@ -15,13 +15,15 @@ mod cpu;
 mod exception;
 mod gdt;
 mod int;
+mod paging;
 mod panic;
 mod pci;
 mod smp;
 mod stack;
 mod trampoline;
 
-pub use driver_uart16550::{Console, EmergencyConsole};
+pub(crate) use driver_uart16550::Uart;
+pub(crate) use int::route_uart;
 pub use int::{WakeTarget, wake};
 pub use kernel_interrupts::disable_interrupts;
 
@@ -150,6 +152,3 @@ pub(crate) fn hardware_id() -> u64 {
         (__cpuid(1).ebx >> 24).into()
     }
 }
-
-#[cfg(not(test))]
-pub(crate) use driver_uart16550::panic_write;

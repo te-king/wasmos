@@ -24,7 +24,6 @@ use kernel_devices::pci::PciRoot;
 use x86_64::instructions::interrupts;
 
 use super::{
-    Console, EmergencyConsole,
     cpu::{self, CpuId, Local},
     gdt,
     int::{self, WakeTarget},
@@ -33,7 +32,7 @@ use super::{
 };
 use crate::{boot::BootServices, logln, platform::Hardware};
 
-/// Boot services have been exited. The serial log and the full heap are up.
+/// Boot services have been exited. The serial reservation and the full heap are up.
 pub struct Heap<R>(R);
 
 /// This processor has its own descriptor table and task state segment, its
@@ -81,11 +80,12 @@ pub(crate) fn start(firmware: BootServices) -> ! {
 /// # Safety
 /// Call once after firmware exit, with interrupts masked and exclusive
 /// access to the legacy PICs and the selected PC serial port.
-pub(crate) unsafe fn early_init(board: &Hardware) -> (Console, EmergencyConsole) {
+pub(crate) unsafe fn early_init(board: &Hardware) {
     // SAFETY: The firmware no longer drives the PICs or the serial port.
     unsafe { int::disable_legacy_pic() };
     // SAFETY: The caller hands us exclusive access to the serial port.
-    unsafe { uart::open(board.uart16550) }.unwrap()
+    let port = unsafe { uart::Uart::reserve(board.uart16550) };
+    crate::console::reserve(port, board.uart_irq);
 }
 
 impl Heap<Ap> {

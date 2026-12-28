@@ -27,6 +27,7 @@ enum InterruptIndex {
     Spurious = 34,
     /// Sent by another processor to end this one's halt (see [`wake`]).
     Wake = 35,
+    Serial = 36,
 }
 
 impl InterruptIndex {
@@ -221,6 +222,7 @@ pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|
     idt[InterruptIndex::Error.vector()].set_handler_fn(error_handler);
     idt[InterruptIndex::Spurious.vector()].set_handler_fn(spurious_handler);
     idt[InterruptIndex::Wake.vector()].set_handler_fn(wake_handler);
+    idt[InterruptIndex::Serial.vector()].set_handler_fn(serial_handler);
     pci::install_gates(&mut idt);
     idt
 });
@@ -265,4 +267,40 @@ extern "x86-interrupt" fn spurious_handler(stack_frame: InterruptStackFrame) {
     // No end-of-interrupt: a spurious interrupt isn't marked in service, so
     // an EOI here would retire some other interrupt instead.
     logln!("SPURIOUS:\n{stack_frame:#?}");
+}
+
+/// Route only the validated ISA COM pin. Leave unrelated IOAPIC entries alone.
+pub(crate) fn route_uart(irq: u32) -> bool {
+    use x2apic::ioapic::{IoApic, IrqFlags, RedirectionTableEntry};
+    let Ok(dest @ 0..=254) = u8::try_from(super::hardware_id()) else {
+        return false;
+    };
+    if !matches!(irq, 3 | 4) {
+        return false;
+    }
+    let irq = irq as u8;
+    const BASE: u64 = 0xfec0_0000;
+    if !super::paging::is_identity_mapped(&(BASE..BASE + 4096)) {
+        return false;
+    }
+    // SAFETY: MADT identifies this IOAPIC and ISA pin. Its register page
+    // is writable and identity mapped. Only the BSP programs it.
+    unsafe {
+        let mut apic = IoApic::new(BASE);
+        if apic.max_table_entry() < irq {
+            return false;
+        }
+        let mut entry = RedirectionTableEntry::default();
+        entry.set_flags(IrqFlags::MASKED);
+        entry.set_vector(InterruptIndex::Serial.vector());
+        entry.set_dest(dest);
+        apic.set_table_entry(irq, entry);
+        apic.enable_irq(irq);
+    }
+    true
+}
+
+extern "x86-interrupt" fn serial_handler(_: InterruptStackFrame) {
+    // SAFETY: the local APIC delivered this vector.
+    unsafe { serve(|_| crate::console::interrupt()) }
 }

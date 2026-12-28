@@ -13,13 +13,10 @@ use kernel_devices::{
     pci::{Address, Message},
 };
 use kernel_interrupts::IrqSignal;
-use x86_64::{
-    VirtAddr,
-    registers::control::{Cr3, Cr4, Cr4Flags},
-    structures::idt::{InterruptDescriptorTable, InterruptStackFrame},
-};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 use super::int::{WakeTarget, serve};
+use super::paging::is_identity_mapped;
 
 /// This machine's PCI devices, all of which interrupt one processor.
 pub struct Pci {
@@ -110,37 +107,3 @@ pub fn install_gates(idt: &mut InterruptDescriptorTable) {
         idt[vector].set_handler_fn(handler);
     }
 }
-
-/// Whether physical memory is mapped at the same virtual addresses, as it
-/// should be by the firmware's page tables.
-fn is_identity_mapped(physical: &Range<u64>) -> bool {
-    let mut address = physical.start;
-    while address < physical.end {
-        match translate(address) {
-            Some((physical, page_size)) if physical == address => {
-                address = (address & !(page_size - 1)) + page_size;
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// The physical address that `address` is mapped to, and the size of the
-/// page it's in.
-fn translate(address: u64) -> Option<(u64, u64)> {
-    VirtAddr::try_new(address).ok()?;
-    let levels = if Cr4::read().contains(Cr4Flags::L5_PAGING) {
-        5
-    } else {
-        4
-    };
-    let table = Cr3::read_raw().0.start_address().as_u64();
-    paging::translate_writable(address, levels, table, |entry| {
-        // SAFETY: The firmware identity maps the live page tables. The CPU
-        // may set accessed and dirty bits, hence the volatile read.
-        unsafe { (entry as *const u64).read_volatile() }
-    })
-}
-
-mod paging;

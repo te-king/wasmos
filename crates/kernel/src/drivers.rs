@@ -48,7 +48,7 @@ pub fn entropy(devices: &Devices<Capabilities>) -> Option<(pci::Address, Reader)
         .map(|(address, reader)| (address, reader.clone()))
 }
 
-struct DeviceTimer(&'static Timer);
+pub(super) struct DeviceTimer(pub(super) &'static Timer);
 
 impl kernel_devices::Timer for DeviceTimer {
     fn sleep(&self, periods: u64) -> impl Future<Output = ()> {

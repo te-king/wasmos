@@ -36,6 +36,7 @@ boot() {
 pc() {
     local log="$scratch/pc.log"
     boot "$log" -- --edu --edu
+    grep -Fx "uart: TX interrupt received" "$log"
     grep -F 'platform: UEFI acpi=2+' "$log"
     grep -Fx 'smp: critical-section contention passed on cpu 1' "$log"
     test "$(grep -cFx 'Hello, world!' "$log")" = 2

@@ -9,6 +9,8 @@ use thiserror::Error;
 
 mod arch;
 mod boot;
+#[cfg(target_arch = "x86_64")]
+mod console;
 mod drivers;
 mod log;
 mod memory;
@@ -41,6 +43,17 @@ pub enum Error {
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
 async fn kernel_main(
+    timer: &'static Timer,
+    pci: Option<PciRoot>,
+    ready: alloc::vec::Vec<CpuId>,
+) -> Result<run::Completed, Error> {
+    let work = workload(timer, pci, ready);
+    #[cfg(target_arch = "x86_64")]
+    let work = console::run(timer, work);
+    work.await
+}
+
+async fn workload(
     timer: &'static Timer,
     pci: Option<PciRoot>,
     ready: alloc::vec::Vec<CpuId>,

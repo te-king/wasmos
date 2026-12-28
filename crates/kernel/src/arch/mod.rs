@@ -37,7 +37,11 @@ mod imp;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("unsupported kernel architecture");
 
-pub use imp::{Console, EmergencyConsole, WakeTarget, disable_interrupts, wake};
+#[cfg(target_arch = "aarch64")]
+pub use imp::{Console, EmergencyConsole};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use imp::{Uart, route_uart};
+pub use imp::{WakeTarget, disable_interrupts, wake};
 pub(crate) use imp::{early_init, hardware_id, start};
 
 /// A processor's logical index: the bootstrap processor is 0, and the
@@ -66,5 +70,5 @@ impl fmt::Display for CpuId {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_arch = "aarch64"))]
 pub(crate) use imp::panic_write;
