@@ -4,6 +4,7 @@ use crate::{
     arch::{self, Uart},
     drivers::DeviceTimer,
     logging::HISTORY,
+    platform::UartRoute,
 };
 use core::{
     cell::Cell,
@@ -26,14 +27,14 @@ const DRAIN_TICKS: u64 = 100;
 
 struct Reservation {
     port: IrqMutex<Uart>,
-    irq: IrqMutex<Option<u32>>,
+    irq: IrqMutex<Option<UartRoute>>,
 }
 static UART: Once<Reservation> = Once::new();
 static TX_SEEN: AtomicBool = AtomicBool::new(false);
 static TX: IrqSignal = IrqSignal::new();
 static NEW_RECORD: IrqSignal = IrqSignal::new();
 
-pub fn reserve(port: Uart, irq: Option<u32>) {
+pub fn reserve(port: Uart, irq: Option<UartRoute>) {
     UART.call_once(|| Reservation {
         port: IrqMutex::new(port),
         irq: IrqMutex::new(irq),

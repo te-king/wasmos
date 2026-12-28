@@ -269,23 +269,20 @@ extern "x86-interrupt" fn spurious_handler(stack_frame: InterruptStackFrame) {
 }
 
 /// Route only the validated ISA COM pin. Leave unrelated IOAPIC entries alone.
-pub(crate) fn route_uart(irq: u32) -> bool {
+pub(crate) fn route_uart(route: crate::platform::UartRoute) -> bool {
     use x2apic::ioapic::{IoApic, IrqFlags, RedirectionTableEntry};
     let Ok(dest @ 0..=254) = u8::try_from(super::hardware_id()) else {
         return false;
     };
-    if !matches!(irq, 3 | 4) {
-        return false;
-    }
-    let irq = irq as u8;
-    const BASE: u64 = 0xfec0_0000;
-    if !super::paging::is_identity_mapped(&(BASE..BASE + 4096)) {
+    let irq = route.pin();
+    let base = u64::from(crate::platform::UartRoute::IOAPIC);
+    if !super::paging::is_identity_mapped(&(base..base + 4096)) {
         return false;
     }
     // SAFETY: MADT identifies this IOAPIC and ISA pin. Its register page
     // is writable and identity mapped. Only the BSP programs it.
     unsafe {
-        let mut apic = IoApic::new(BASE);
+        let mut apic = IoApic::new(base);
         if apic.max_table_entry() < irq {
             return false;
         }

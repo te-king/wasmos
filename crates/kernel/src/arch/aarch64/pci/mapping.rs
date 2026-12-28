@@ -1,6 +1,7 @@
 //! Check every page, including the partial pages at either end of a BAR
 //! or DMA buffer. The caller probes with the required access permission.
 
+use crate::platform::SPIS;
 use core::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -45,7 +46,7 @@ pub(super) fn spi_range(
         }
     };
     let end = first + count;
-    (first >= 32 && count != 0 && end <= irqs.min(1020)).then_some(first..end)
+    (first >= SPIS.start && count != 0 && end <= irqs.min(SPIS.end)).then_some(first..end)
 }
 
 #[test]

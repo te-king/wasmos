@@ -1,4 +1,9 @@
-use super::{Ecam, acpi::Acpi, dtb, firmware, virt::Virt};
+use super::{
+    Ecam,
+    acpi::Acpi,
+    dtb, firmware,
+    virt::{UartRoute, Virt},
+};
 use alloc::vec::Vec;
 use uefi::boot::{MemoryDescriptor, MemoryType};
 use vm_fdt::FdtWriter;
@@ -196,7 +201,7 @@ fn both_formats_supply_nondefault_devices_and_high_ecam() {
     assert_eq!(board.msi.unwrap().spi_override, None);
     for hw in [acpi_board, board] {
         assert_eq!(hw.msi.unwrap().registers.base().addr().get(), 0x0804_0000);
-        assert_eq!(hw.uart_irq, Some(33));
+        assert_eq!(hw.uart_irq, UartRoute::new(33));
         assert_eq!(hw.pl011.base().addr().get(), 0x0901_0000);
         assert_eq!(hw.gic_distributor.base().addr().get(), 0x0802_0000);
         assert_eq!(hw.gic_cpu_interface.base().addr().get(), 0x0803_0000);
@@ -269,6 +274,7 @@ fn legacy_rsdt_redirects_only_to_a_standard_pc_serial_port() {
         (1, 0x2f8u64, Some(0x2f8)),
         (0, 0x3f8, None),
         (1, 0xcf8, None),
+        (1, 0x1_03f8, None),
     ] {
         bytes[160 + 36] = 0;
         bytes[160 + 40] = space;
@@ -394,6 +400,17 @@ fn secondary_affinities_are_unique_bounded_and_exclude_the_boot_cpu() {
 }
 
 #[test]
+fn arm_uart_checks_absolute_ids_before_programming_the_relative_spi() {
+    assert!(UartRoute::new(31).is_none());
+    assert!(UartRoute::new(1020).is_none());
+    let route = UartRoute::new(33).unwrap();
+    assert_eq!(route.spi(33, |_| false), None);
+    assert_eq!(route.spi(34, |id| (32..48).contains(&id)), None);
+    assert_eq!(route.spi(34, |_| false), Some(1));
+    assert_eq!(UartRoute::new(32).unwrap().spi(64, |_| false), Some(0));
+}
+
+#[test]
 fn missing_or_invalid_serial_irq_keeps_the_emergency_uart() {
     for (kind, irq) in [(0, 33u32), (8, 27), (8, 1020)] {
         let mut bytes = image();
@@ -405,7 +422,7 @@ fn missing_or_invalid_serial_irq_keeps_the_emergency_uart() {
         assert_eq!(board.pl011.base().addr().get(), 0x0901_0000);
     }
 
-    for irq in [[0, 1, 1], [1, 1, 4], [0, u32::MAX, 4]] {
+    for irq in [[0, 1, 1], [1, 1, 4], [0, 988, 4], [0, u32::MAX, 4]] {
         let bytes = tree_with_irq(0x123, true, &irq);
         assert!(dtb(&bytes).unwrap().0.uart_irq.is_none());
     }

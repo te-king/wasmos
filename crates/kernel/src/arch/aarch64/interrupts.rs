@@ -104,19 +104,21 @@ impl Interrupts {
 }
 
 /// Configure the level-triggered SPI on the BSP, with the handler masked.
-pub(crate) fn route_uart(irq: u32) -> bool {
+pub(crate) fn route_uart(route: crate::platform::UartRoute) -> bool {
     kernel_interrupts::without_interrupts(|| {
         let mut bsp = BSP.lock();
         let Some(state) = bsp.as_mut() else {
             return false;
         };
-        if !(32..state.gic.typer().num_irqs().min(1020)).contains(&irq)
-            || state.uart_irq.is_some()
-            || state.pci.is_some_and(|pci| pci.reserves(irq))
-        {
+        if state.uart_irq.is_some() {
             return false;
         }
-        let id = IntId::spi(irq - 32);
+        let Some(spi) = route.spi(state.gic.typer().num_irqs(), |irq| {
+            state.pci.is_some_and(|pci| pci.reserves(irq))
+        }) else {
+            return false;
+        };
+        let id = IntId::spi(spi);
         let gic = &mut state.gic;
         let target = gic.current_cpu_target();
         gic.set_trigger(id, arm_gic::Trigger::Level);

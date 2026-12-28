@@ -22,7 +22,7 @@ use kernel_devices::{
 };
 use kernel_interrupts::IrqSignal;
 
-use crate::platform::MsiFrame;
+use crate::platform::{MsiFrame, SPIS};
 use mapping::{Memory, mapped, spi_range};
 
 fn accessible(range: Range<u64>, memory: Memory, write: bool) -> bool {
@@ -125,13 +125,13 @@ unsafe fn enable_msi(frame: MsiFrame, gic: &mut GicV2<'_>) -> Option<(u64, Range
     ids.end = ids.end.min(ids.start + VECTORS as u32);
     let target = gic.current_cpu_target();
     for raw in ids.clone() {
-        let id = IntId::spi(raw - 32);
+        let id = IntId::spi(raw - SPIS.start);
         gic.set_trigger(id, Trigger::Edge);
         gic.set_targets(id, target);
         gic.set_interrupt_priority(id, 0xa0);
         if gic.enable_interrupt(id, true).is_err() {
             for enabled in ids.start..raw {
-                let _ = gic.enable_interrupt(IntId::spi(enabled - 32), false);
+                let _ = gic.enable_interrupt(IntId::spi(enabled - SPIS.start), false);
             }
             return None;
         }

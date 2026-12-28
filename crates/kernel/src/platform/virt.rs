@@ -53,11 +53,29 @@ impl Processors {
     }
 }
 
+/// GICv2 shared peripheral IDs, excluding the special interrupt IDs.
+pub(crate) const SPIS: core::ops::Range<u32> = 32..1020;
+
+/// Absolute SPI decoded from SPCR or the PL011 device tree node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UartRoute(u32);
+
+impl UartRoute {
+    pub(super) fn new(id: u32) -> Option<Self> {
+        SPIS.contains(&id).then_some(Self(id))
+    }
+
+    /// Convert to a relative SPI only after checking the live distributor.
+    pub(crate) fn spi(self, count: u32, reserved: impl FnOnce(u32) -> bool) -> Option<u32> {
+        (self.0 < count && !reserved(self.0)).then_some(self.0 - SPIS.start)
+    }
+}
+
 pub(crate) struct Virt {
     pub processors: Processors,
     pub msi: Option<MsiFrame>,
     pub pl011: Mmio,
-    pub uart_irq: Option<u32>,
+    pub uart_irq: Option<UartRoute>,
     pub gic_distributor: Mmio,
     pub gic_cpu_interface: Mmio,
     /// PPI index, relative to the start of the private peripheral range.
@@ -183,7 +201,7 @@ impl Virt {
             if *data.get(offset_of!(Spcr, interrupt_type))? != SpcrInterruptType::ARMH_GIC.bits() {
                 return None;
             }
-            word(data, offset_of!(Spcr, global_system_interrupt)).filter(|n| (32..1020).contains(n))
+            UartRoute::new(word(data, offset_of!(Spcr, global_system_interrupt))?)
         });
         board.processors = processors.unwrap_or_default();
         if !tables.unsupported_dma {

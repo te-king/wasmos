@@ -8,7 +8,7 @@ use fdt::{
 
 use super::{
     Ecam,
-    virt::{Processors, Virt},
+    virt::{Processors, SPIS, UartRoute, Virt},
 };
 
 fn cell(data: &[u8], offset: usize) -> Option<u32> {
@@ -105,7 +105,7 @@ pub(super) fn parse<'a>(
     if let Some((parent, irq)) = uart_irq
         && Some(parent) == controller
     {
-        board.uart_irq = Some(irq);
+        board.uart_irq = UartRoute::new(irq);
     }
     if psci {
         board.processors = processors(root.as_node()).unwrap_or_default();
@@ -128,9 +128,9 @@ fn serial_irq(node: Node<'_>, root: Node<'_>) -> Option<(u32, u32)> {
     if irq.len() != 12 || cell(irq, 0)? != 0 || cell(irq, 8)? != 4 {
         return None;
     }
-    let id = cell(irq, 4)?.checked_add(32)?;
+    let id = cell(irq, 4)?.checked_add(SPIS.start)?;
     let parent = cell(parent.value, 0)?;
-    (id < 1020 && parent != 0).then_some((parent, id))
+    (parent != 0).then_some((parent, id))
 }
 
 fn bank(node: Node<'_>, index: usize, minimum: u64) -> Option<usize> {
