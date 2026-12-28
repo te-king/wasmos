@@ -90,7 +90,7 @@ pub(crate) fn finish(result: Result<crate::run::Completed, impl core::fmt::Displ
 }
 
 fn fail(message: Arguments) -> ! {
-    terminal(format_args!("{message}\n{}\n", wasmos_abi::boot::FAILED));
+    terminal(format_args!("\n{message}\n{}\n", wasmos_abi::boot::FAILED));
     arch::fail()
 }
 
