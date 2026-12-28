@@ -45,6 +45,8 @@ pub(super) fn parse<'a>(
     }
     let (mut uart, mut gic, mut ppi, mut window) = (None, None, None, None);
     let mut psci = false;
+    let mut uart_irq = None;
+    let mut controller = None;
     let (mut frame, mut parent) = (None, None);
     for child in root.as_node().children().ok()?.iter() {
         let node = child.ok()?;
@@ -64,8 +66,16 @@ pub(super) fn parse<'a>(
                         .ok()?
                         .is_some_and(|p| p.value == b"hvc\0");
                 }
-                "arm,pl011" if uart.is_none() => uart = Some(bank(node, 0, 4096)?),
+                "arm,pl011" if uart.is_none() => {
+                    uart = Some(bank(node, 0, 4096)?);
+                    uart_irq = serial_irq(node, root.as_node());
+                }
                 "arm,cortex-a15-gic" | "arm,gic-400" => {
+                    controller = node
+                        .raw_property("phandle")
+                        .ok()
+                        .flatten()
+                        .and_then(|p| cell(p.value, 0));
                     frame = msi_frame(node);
                     gic = Some((bank(node, 0, 4096)?, bank(node, 1, 8192)?));
                 }
@@ -92,6 +102,11 @@ pub(super) fn parse<'a>(
     }
     let (dist, cpu) = gic?;
     let mut board = Virt::new(uart?, dist, cpu, ppi?)?;
+    if let Some((parent, irq)) = uart_irq
+        && Some(parent) == controller
+    {
+        board.uart_irq = Some(irq);
+    }
     if psci {
         board.processors = processors(root.as_node()).unwrap_or_default();
     }
@@ -101,6 +116,21 @@ pub(super) fn parse<'a>(
         board.msi = board.msi_frame(base, None);
     }
     Some((board, window))
+}
+
+fn serial_irq(node: Node<'_>, root: Node<'_>) -> Option<(u32, u32)> {
+    let parent = node
+        .raw_property("interrupt-parent")
+        .ok()?
+        .or(root.raw_property("interrupt-parent").ok()?)?;
+    let irq = node.raw_property("interrupts").ok()??.value;
+    // GIC binding: one SPI, relative index, active high level.
+    if irq.len() != 12 || cell(irq, 0)? != 0 || cell(irq, 8)? != 4 {
+        return None;
+    }
+    let id = cell(irq, 4)?.checked_add(32)?;
+    let parent = cell(parent.value, 0)?;
+    (id < 1020 && parent != 0).then_some((parent, id))
 }
 
 fn bank(node: Node<'_>, index: usize, minimum: u64) -> Option<usize> {

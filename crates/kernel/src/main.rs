@@ -9,7 +9,6 @@ use thiserror::Error;
 
 mod arch;
 mod boot;
-#[cfg(target_arch = "x86_64")]
 mod console;
 mod drivers;
 mod log;
@@ -47,10 +46,7 @@ async fn kernel_main(
     pci: Option<PciRoot>,
     ready: alloc::vec::Vec<CpuId>,
 ) -> Result<run::Completed, Error> {
-    let work = workload(timer, pci, ready);
-    #[cfg(target_arch = "x86_64")]
-    let work = console::run(timer, work);
-    work.await
+    console::run(timer, workload(timer, pci, ready)).await
 }
 
 async fn workload(

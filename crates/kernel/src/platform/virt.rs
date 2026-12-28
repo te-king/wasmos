@@ -57,6 +57,7 @@ pub(crate) struct Virt {
     pub processors: Processors,
     pub msi: Option<MsiFrame>,
     pub pl011: Mmio,
+    pub uart_irq: Option<u32>,
     pub gic_distributor: Mmio,
     pub gic_cpu_interface: Mmio,
     /// PPI index, relative to the start of the private peripheral range.
@@ -67,6 +68,7 @@ impl Virt {
     pub(super) const DEFAULT: Self = Self {
         processors: Processors(Vec::new()),
         msi: None,
+        uart_irq: None,
         pl011: Mmio::new(0x0900_0000).unwrap(),
         gic_distributor: Mmio::new(0x0800_0000).unwrap(),
         gic_cpu_interface: Mmio::new(0x0801_0000).unwrap(),
@@ -91,6 +93,7 @@ impl Virt {
         Some(Self {
             processors: Processors(Vec::new()),
             msi: None,
+            uart_irq: None,
             pl011: Mmio::new(uart)?,
             gic_distributor: Mmio::new(distributor)?,
             gic_cpu_interface: Mmio::new(cpu)?,
@@ -123,7 +126,7 @@ impl Virt {
         use ::acpi::sdt::{
             fadt::Fadt,
             madt::{GicMsiFrameEntry, GiccEntry, GicdEntry, Madt},
-            spcr::SpcrInterfaceType,
+            spcr::{Spcr, SpcrInterfaceType, SpcrInterruptType},
         };
         use core::mem::{offset_of, size_of};
 
@@ -182,6 +185,12 @@ impl Virt {
             }
         }
         let mut board = Self::new(uart, distributor?, cpu?, ppi)?;
+        board.uart_irq = tables.spcr.and_then(|data| {
+            if *data.get(offset_of!(Spcr, interrupt_type))? != SpcrInterruptType::ARMH_GIC.bits() {
+                return None;
+            }
+            word(data, offset_of!(Spcr, global_system_interrupt)).filter(|n| (32..1020).contains(n))
+        });
         board.processors = processors.unwrap_or_default();
         if !tables.unsupported_dma {
             board.msi = frame.and_then(|(base, range)| board.msi_frame(base, range));

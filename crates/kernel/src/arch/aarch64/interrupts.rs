@@ -22,6 +22,7 @@ pub(super) struct Interrupts {
     gic: GicV2<'static>,
     timer: El1VirtualTimer,
     timer_irq: IntId,
+    uart_irq: Option<IntId>,
     period: u32,
     pci: Option<&'static Pci>,
 }
@@ -53,6 +54,7 @@ impl Interrupts {
                 gic,
                 timer,
                 timer_irq,
+                uart_irq: None,
                 period,
             },
             root,
@@ -82,6 +84,9 @@ impl Interrupts {
                         self.timer.countdown_set(self.period);
                         barrier::isb(barrier::SY);
                         kernel_time::tick(ctx);
+                    } else if self.uart_irq == Some(id) {
+                        crate::console::interrupt();
+                        barrier::dsb(barrier::SY);
                     } else if let Some(signal) = signal {
                         signal.raise();
                     }
@@ -96,6 +101,33 @@ impl Interrupts {
                 FIRST_MSI.compare_exchange(0, u32::from(id), Ordering::Relaxed, Ordering::Relaxed);
         }
     }
+}
+
+/// Configure the level-triggered SPI on the BSP, with the handler masked.
+pub(crate) fn route_uart(irq: u32) -> bool {
+    kernel_interrupts::without_interrupts(|| {
+        let mut bsp = BSP.lock();
+        let Some(state) = bsp.as_mut() else {
+            return false;
+        };
+        if !(32..state.gic.typer().num_irqs().min(1020)).contains(&irq)
+            || state.uart_irq.is_some()
+            || state.pci.is_some_and(|pci| pci.reserves(irq))
+        {
+            return false;
+        }
+        let id = IntId::spi(irq - 32);
+        let gic = &mut state.gic;
+        let target = gic.current_cpu_target();
+        gic.set_trigger(id, arm_gic::Trigger::Level);
+        gic.set_targets(id, target);
+        gic.set_interrupt_priority(id, 0xa0);
+        if gic.enable_interrupt(id, true).is_err() {
+            return false;
+        }
+        state.uart_irq = Some(id);
+        true
+    })
 }
 
 pub(super) fn irq() {

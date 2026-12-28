@@ -22,8 +22,8 @@ pub(crate) fn start(firmware: BootServices) -> ! {
 pub(crate) unsafe fn early_init(board: &Hardware) {
     // SAFETY: QEMU virt's firmware initialized and identity mapped this
     // PL011. The caller guarantees exclusive access.
-    let (console, emergency) = unsafe { driver_pl011::open(board.pl011.base()) };
-    crate::log::install(console, emergency);
+    let port = unsafe { driver_pl011::Uart::reserve(board.pl011.base()) };
+    crate::console::reserve(port, board.uart_irq);
 }
 
 fn enter(top: stack::Top, platform: &Platform) -> ! {

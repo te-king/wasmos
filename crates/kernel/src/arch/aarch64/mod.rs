@@ -19,7 +19,8 @@ mod pci;
 mod smp;
 
 pub(crate) use boot::{early_init, start};
-pub use driver_pl011::{Console, EmergencyConsole};
+pub(crate) type Uart = driver_pl011::Uart<'static>;
+pub(crate) use interrupts::route_uart;
 pub use kernel_interrupts::disable_interrupts;
 
 #[derive(Clone, Copy)]
@@ -123,6 +124,3 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     ));
     uefi::runtime::reset(ResetType::SHUTDOWN, Status::ABORTED, None)
 }
-
-#[cfg(not(test))]
-pub(crate) use driver_pl011::panic_write;

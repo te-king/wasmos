@@ -65,6 +65,8 @@ fn image() -> [u8; 1024] {
     });
     table(160, 80, b"SPCR", |t| {
         t[36] = 3;
+        t[52] = 8;
+        t[54..58].copy_from_slice(&33u32.to_le_bytes());
         t[44..52].copy_from_slice(&0x0901_0000u64.to_le_bytes());
     });
     table(256, 172, b"APIC", |t| {
@@ -100,8 +102,13 @@ fn tree() -> Vec<u8> {
 }
 
 fn tree_with_msi(parent: u32, coherent: bool) -> Vec<u8> {
+    tree_with_irq(parent, coherent, &[0, 1, 4])
+}
+
+fn tree_with_irq(parent: u32, coherent: bool, irq: &[u32]) -> Vec<u8> {
     let mut f = FdtWriter::new().unwrap();
     let root = f.begin_node("").unwrap();
+    f.property_u32("interrupt-parent", 7).unwrap();
     f.property_u32("#address-cells", 2).unwrap();
     f.property_u32("#size-cells", 2).unwrap();
     for (name, compatible, regs) in [
@@ -128,7 +135,11 @@ fn tree_with_msi(parent: u32, coherent: bool) -> Vec<u8> {
                 f.property_null("dma-coherent").unwrap();
             }
         }
+        if name.starts_with("serial") {
+            f.property_array_u32("interrupts", irq).unwrap();
+        }
         if name.starts_with("intc") {
+            f.property_u32("phandle", 7).unwrap();
             f.property_u32("#address-cells", 2).unwrap();
             f.property_u32("#size-cells", 2).unwrap();
             f.property_null("ranges").unwrap();
@@ -185,6 +196,7 @@ fn both_formats_supply_nondefault_devices_and_high_ecam() {
     assert_eq!(board.msi.unwrap().spi_override, None);
     for hw in [acpi_board, board] {
         assert_eq!(hw.msi.unwrap().registers.base().addr().get(), 0x0804_0000);
+        assert_eq!(hw.uart_irq, Some(33));
         assert_eq!(hw.pl011.base().addr().get(), 0x0901_0000);
         assert_eq!(hw.gic_distributor.base().addr().get(), 0x0802_0000);
         assert_eq!(hw.gic_cpu_interface.base().addr().get(), 0x0803_0000);
@@ -379,4 +391,22 @@ fn secondary_affinities_are_unique_bounded_and_exclude_the_boot_cpu() {
     }
     assert!(list.add(6).is_none());
     assert_eq!(list.secondaries(2), [7, 0x1_0000_0000, 0, 1, 3, 4, 5]);
+}
+
+#[test]
+fn missing_or_invalid_serial_irq_keeps_the_emergency_uart() {
+    for (kind, irq) in [(0, 33u32), (8, 27), (8, 1020)] {
+        let mut bytes = image();
+        bytes[160 + 52] = kind;
+        bytes[160 + 54..160 + 58].copy_from_slice(&irq.to_le_bytes());
+        fix_sum(&mut bytes[160..240], 9);
+        let board = Virt::from_acpi(&acpi(&bytes).unwrap()).unwrap();
+        assert!(board.uart_irq.is_none());
+        assert_eq!(board.pl011.base().addr().get(), 0x0901_0000);
+    }
+
+    for irq in [[0, 1, 1], [1, 1, 4], [0, u32::MAX, 4]] {
+        let bytes = tree_with_irq(0x123, true, &irq);
+        assert!(dtb(&bytes).unwrap().0.uart_irq.is_none());
+    }
 }
