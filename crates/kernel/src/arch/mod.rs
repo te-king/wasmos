@@ -1,7 +1,7 @@
 //! Architecture support.
 //!
 //! Each architecture has its own module, which owns its hardware boot
-//! sequence, interrupt handling and the panic handler. The rest of the kernel
+//! sequence, interrupt handling and shutdown. The rest of the kernel
 //! only uses the interface re-exported here, never an architecture's crates
 //! directly, so a new architecture must provide exactly these items:
 //!
@@ -13,6 +13,7 @@
 //! - `WakeTarget::cpu` identifies the executor's logical CPU. `wake`
 //!   makes that processor notice a wake-up even if it's halted.
 //! - `disable_interrupts` masks interrupts on this processor.
+//! - `succeed` and `fail` stop the machine after the final record.
 //!
 //! Platforms that can claim PCI functions pass a `PciRoot` to `kernel_main`.
 
@@ -37,7 +38,7 @@ compile_error!("unsupported kernel architecture");
 
 pub(crate) use imp::{Uart, route_uart};
 pub use imp::{WakeTarget, disable_interrupts, wake};
-pub(crate) use imp::{early_init, hardware_id, start};
+pub(crate) use imp::{early_init, fail, hardware_id, start, succeed};
 
 /// A processor's logical index: the bootstrap processor is 0, and the
 /// application processors follow in the order the firmware lists them.

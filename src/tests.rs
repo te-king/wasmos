@@ -387,3 +387,29 @@ fn replacement_image_requires_compatible_options() {
         assert!(options.resolve().is_err());
     }
 }
+
+#[test]
+fn a_complete_failure_record_is_distinct_from_bad_framing() {
+    let failure = wasmos_abi::boot::FAILED;
+    for ending in ["\n", "\r\n"] {
+        let report = format!("kernel: guest trapped\n{failure}{ending}");
+        assert_eq!(
+            check_completion(report.as_bytes(), 1)
+                .unwrap_err()
+                .to_string(),
+            "kernel reported failure"
+        );
+    }
+    for report in [
+        format!("\n{failure}"),
+        format!("\n{failure}\n{failure}\n"),
+        format!("\n{failure}\nextra\n"),
+    ] {
+        assert_ne!(
+            check_completion(report.as_bytes(), 1)
+                .unwrap_err()
+                .to_string(),
+            "kernel reported failure"
+        );
+    }
+}

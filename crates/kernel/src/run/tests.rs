@@ -35,6 +35,17 @@ fn spawn(
     Remote::spawn(AP, mailbox, guest).map(Some)
 }
 
+#[test]
+fn startup_error_keeps_the_first_device_and_cause_without_log_replay() {
+    let cause = fault();
+    let expected = alloc::format!(
+        "PCI driver startup failed: test at {}: {}",
+        cause.address,
+        cause.source
+    );
+    assert_eq!(alloc::format!("{}", Error::Driver(cause)), expected);
+}
+
 struct Dropped(Arc<AtomicBool>);
 
 impl Drop for Dropped {

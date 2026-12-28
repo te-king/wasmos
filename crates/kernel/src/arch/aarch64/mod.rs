@@ -82,7 +82,7 @@ fn bsp_main(
                 kernel_main(timer, pci, ready).await
             })
             .await;
-            finish(result)
+            crate::logging::finish(result)
         },
     )
 }
@@ -103,23 +103,10 @@ fn check_busy_timer() {
     panic!("virtual timer stalled while executor busy");
 }
 
-fn finish(result: Result<crate::run::Completed, crate::Error>) -> ! {
-    disable_interrupts();
-    match result {
-        Ok(completed) => {
-            completed.report();
-            uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
-        }
-        Err(err) => panic!("kernel: {err}"),
-    }
+pub(crate) fn succeed() -> ! {
+    uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
 }
 
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    crate::logging::log_panic(format_args!(
-        "Kernel panic: {info}\n{}\n",
-        wasmos_abi::boot::FAILED
-    ));
+pub(crate) fn fail() -> ! {
     uefi::runtime::reset(ResetType::SHUTDOWN, Status::ABORTED, None)
 }
