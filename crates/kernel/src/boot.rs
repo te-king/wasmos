@@ -10,7 +10,7 @@ use uefi::{
 };
 
 use crate::{
-    arch, log, logln,
+    arch, logging,
     memory::{self, stack},
     platform,
 };
@@ -21,9 +21,9 @@ pub(crate) struct BootServices(PhantomData<*mut ()>);
 
 #[uefi::entry]
 fn main() -> Status {
-    log::init();
+    logging::init();
     let firmware = BootServices(PhantomData);
-    ::log::info!("wasmos: entering UEFI boot");
+    log::info!("wasmos: entering UEFI boot");
     arch::start(firmware)
 }
 
@@ -36,7 +36,7 @@ impl BootServices {
         enter: impl FnOnce(stack::Top, &platform::Platform) -> ! + 'static,
     ) -> ! {
         let platform = platform::discover(&self);
-        log::firmware(&self);
+        logging::firmware(&self);
         // SAFETY: Architecture preparation closes its protocols and retains
         // no boot-services allocations that require firmware cleanup. The
         // continuation cannot borrow this token or return to the firmware.
@@ -47,12 +47,12 @@ impl BootServices {
         // SAFETY: Only the bootstrap processor runs. Firmware has released
         // the hardware and interrupts are masked until the kernel takes over.
         unsafe { arch::early_init(&platform.hardware) };
-        logln!("platform: UEFI {}", platform.tables);
+        log::info!("platform: UEFI {}", platform.tables);
 
-        logln!("platform: devices={}", platform.source);
+        log::info!("platform: devices={}", platform.source);
         if let Some(ecam) = &platform.ecam {
             let buses = ecam.buses();
-            logln!(
+            log::info!(
                 "platform: ECAM {:#x} buses {}-{}",
                 ecam.range().start,
                 buses.start(),

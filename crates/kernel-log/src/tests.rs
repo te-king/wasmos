@@ -86,3 +86,28 @@ fn replay_releases_the_ring_before_calling_a_reentrant_sink() {
     log.replay(&mut output).unwrap();
     assert_eq!(output, "01");
 }
+
+#[test]
+fn firmware_and_streaming_output_agree_on_gaps_and_truncation() {
+    let log = History::<2>::new();
+    log.append(entry(0));
+    log.append(Record::new(Level::Info, "guest", format_args!("fragment")));
+    let text = "x".repeat(1023);
+    log.append(Record::new(Level::Warn, "test", format_args!("{text}🦀")));
+
+    let end = log.tail();
+    let mut firmware = std::string::String::new();
+    log.replay(&mut firmware).unwrap();
+    let mut stream = std::string::String::new();
+    let mut cursor = Cursor::default();
+    while let Some(record) = log.read_for_output(&mut cursor) {
+        stream.extend(record.parts());
+    }
+    assert_eq!(
+        firmware,
+        format!("log: lost 1 records\nfragment{text} [truncated]\n")
+    );
+    assert_eq!(stream, firmware);
+    assert_eq!(cursor, end);
+    assert_eq!(log.tail(), end);
+}

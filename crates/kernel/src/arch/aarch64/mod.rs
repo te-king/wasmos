@@ -10,7 +10,7 @@ use uefi::{Status, runtime::ResetType};
 use super::CpuId;
 #[cfg(debug_assertions)]
 use super::critical;
-use crate::{kernel_main, logln, work};
+use crate::{kernel_main, work};
 
 mod boot;
 mod exception;
@@ -62,7 +62,7 @@ fn bsp_main(
     pci: Option<kernel_devices::pci::PciRoot>,
 ) -> ! {
     interrupts.enable();
-    logln!("cpu 0: online (aarch64)");
+    log::info!("cpu 0: online (aarch64)");
     #[cfg(debug_assertions)]
     critical::check();
     work::init(1 + targets.len());
@@ -96,7 +96,7 @@ fn check_busy_timer() {
     for _ in 0..10_000_000 {
         core::hint::spin_loop();
         if kernel_time::now() != start {
-            logln!("timer: IRQ during a single poll");
+            log::info!("timer: IRQ during a single poll");
             return;
         }
     }
@@ -117,7 +117,7 @@ fn finish(result: Result<crate::run::Completed, crate::Error>) -> ! {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    crate::log::log_panic(format_args!(
+    crate::logging::log_panic(format_args!(
         "Kernel panic: {info}\n{}\n",
         wasmos_abi::boot::FAILED
     ));

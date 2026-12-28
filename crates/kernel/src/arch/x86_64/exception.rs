@@ -9,7 +9,6 @@ use x86_64::{
 };
 
 use super::{cpu::Local, gdt::InterruptStack};
-use crate::logln;
 
 pub(super) fn table() -> InterruptDescriptorTable {
     let mut idt = InterruptDescriptorTable::new();
@@ -57,7 +56,7 @@ fn dispatch(frame: InterruptStackFrame, vector: u8, code: Option<u64>) {
 
     let name = match ExceptionVector::try_from(vector) {
         Ok(Breakpoint) => {
-            logln!("EXCEPTION: BREAKPOINT\n{frame:#?}");
+            log::info!("EXCEPTION: BREAKPOINT\n{frame:#?}");
             return;
         }
         Ok(Page) => {

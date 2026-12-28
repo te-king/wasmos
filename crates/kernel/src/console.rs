@@ -3,7 +3,7 @@
 use crate::{
     arch::{self, Uart},
     drivers::DeviceTimer,
-    log::HISTORY,
+    logging::HISTORY,
 };
 use core::{
     cell::Cell,
@@ -15,7 +15,7 @@ use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Write};
 use kernel_devices::driver::{Driver, bind};
 use kernel_interrupts::{IrqMutex, IrqSignal};
-use kernel_log::{Cursor, Lost};
+use kernel_log::Cursor;
 use kernel_time::Timer;
 use spin::Once;
 
@@ -140,26 +140,17 @@ async fn pump(
     let mut cursor = Cursor::default();
     let mut first = true;
     loop {
-        let record = match HISTORY.read(&mut cursor) {
-            Ok(None) if closing.get() => {
+        let Some(record) = HISTORY.read_for_output(&mut cursor) else {
+            if closing.get() {
                 writer.flush().await?;
                 return Ok(());
             }
-            Ok(None) => {
-                NEW_RECORD.wait().await;
-                continue;
-            }
-            Ok(Some(record)) => record,
-            Err(Lost(n)) => kernel_log::Record::new(
-                log::Level::Warn,
-                "console",
-                format_args!("log: lost {n} records\n"),
-            ),
+            NEW_RECORD.wait().await;
+            continue;
         };
         let send = async {
-            writer.write_all(record.message.as_bytes()).await?;
-            if record.truncated {
-                writer.write_all(b" [truncated]\n").await?;
+            for part in record.parts() {
+                writer.write_all(part.as_bytes()).await?;
             }
             Ok::<_, ErrorKind>(())
         };
@@ -169,7 +160,7 @@ async fn pump(
         }
         if first && TX_SEEN.load(Ordering::Relaxed) {
             first = false;
-            crate::logln!("uart: TX interrupt received");
+            log::info!("uart: TX interrupt received");
         }
         embassy_futures::yield_now().await;
     }
@@ -184,7 +175,7 @@ pub async fn run<T>(timer: &'static Timer, work: impl Future<Output = T>) -> T {
     match select(&mut service, &mut work).await {
         Either::First(status) => {
             if let Err(err) = status {
-                ::log::warn!("console offline: {err}");
+                log::warn!("console offline: {err}");
             }
             work.await
         }
@@ -193,8 +184,8 @@ pub async fn run<T>(timer: &'static Timer, work: impl Future<Output = T>) -> T {
             notify();
             match select(service, timer.sleep(DRAIN_TICKS)).await {
                 Either::First(Ok(())) => {}
-                Either::First(Err(err)) => ::log::warn!("console offline: {err}"),
-                Either::Second(()) => ::log::warn!("console drain timed out"),
+                Either::First(Err(err)) => log::warn!("console offline: {err}"),
+                Either::Second(()) => log::warn!("console drain timed out"),
             }
             result
         }

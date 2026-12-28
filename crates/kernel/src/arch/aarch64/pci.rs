@@ -22,7 +22,7 @@ use kernel_devices::{
 };
 use kernel_interrupts::IrqSignal;
 
-use crate::{logln, platform::MsiFrame};
+use crate::platform::MsiFrame;
 use mapping::{Memory, mapped, spi_range};
 
 fn accessible(range: Range<u64>, memory: Memory, write: bool) -> bool {
@@ -64,12 +64,12 @@ impl Pci {
         gic: &mut GicV2<'_>,
     ) -> Option<(&'static Self, PciRoot)> {
         let Some(ecam) = ecam else {
-            logln!("pci: no ECAM window");
+            log::info!("pci: no ECAM window");
             return None;
         };
         let window = ecam.range().start as u64..ecam.range().end as u64;
         if !accessible(window.clone(), Memory::Device, false) {
-            logln!("pci: skipping ECAM without a readable identity-mapped device window");
+            log::info!("pci: skipping ECAM without a readable identity-mapped device window");
             return None;
         }
         let route = frame
@@ -77,14 +77,14 @@ impl Pci {
             // SAFETY: Firmware identifies the frame and we own the GIC.
             .and_then(|frame| unsafe { enable_msi(frame, gic) });
         let Some((doorbell, ids)) = route else {
-            logln!("pci: driver requirements unavailable, scanning read-only");
+            log::info!("pci: driver requirements unavailable, scanning read-only");
             // SAFETY: The entire window is readable. No drivers can claim it.
             for id in pci::scan(ecam.buses(), unsafe { ecam.reader() }) {
-                logln!("pci: {id}");
+                log::info!("pci: {id}");
             }
             return None;
         };
-        logln!(
+        log::info!(
             "pci: GICv2m at {doorbell:#x}, SPIs {}-{}",
             ids.start,
             ids.end - 1

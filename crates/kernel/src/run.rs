@@ -21,7 +21,7 @@ impl Completed {
             remote: self.remote,
         };
         // The last guest print need not have ended with a newline.
-        crate::log::terminal(format_args!("\n{result}\n"));
+        crate::logging::terminal(format_args!("\n{result}\n"));
     }
 }
 
@@ -111,7 +111,7 @@ pub(super) async fn supervise(
                     // The kernel panic handlers terminate without unwinding.
                     panic!("{cause}. cpu {}: guest shutdown timed out", job.cpu);
                 }
-                Either3::Third(err) => crate::logln!("PCI device failed during shutdown: {err}"),
+                Either3::Third(err) => log::info!("PCI device failed during shutdown: {err}"),
             }
         }
     }

@@ -172,5 +172,5 @@ pub(super) async fn check_contention(ap: crate::arch::CpuId) {
     });
     assert_eq!(interrupts_enabled(), initial);
     job.await.expect("critical-section test job cancelled");
-    crate::logln!("smp: critical-section contention passed on cpu {ap}");
+    log::info!("smp: critical-section contention passed on cpu {ap}");
 }

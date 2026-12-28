@@ -111,5 +111,5 @@ pub(super) fn check(cpu: super::CpuId) {
         (integer, low, high),
         (0x51, 0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa)
     );
-    crate::logln!("cpu {cpu}: EL1 exception return passed");
+    log::info!("cpu {cpu}: EL1 exception return passed");
 }
