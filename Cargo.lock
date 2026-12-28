@@ -854,9 +854,11 @@ dependencies = [
  "futures-util",
  "kernel-devices",
  "kernel-interrupts",
+ "kernel-log",
  "kernel-runtime",
  "kernel-time",
  "kernel-wasm",
+ "log",
  "smccc",
  "spin 0.12.3",
  "talc",
@@ -896,6 +898,16 @@ dependencies = [
  "maitake-sync",
  "scopeguard",
  "x86_64",
+]
+
+[[package]]
+name = "kernel-log"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "kernel-interrupts",
+ "log",
+ "spin 0.12.3",
 ]
 
 [[package]]

@@ -21,6 +21,7 @@ pub(crate) struct BootServices(PhantomData<*mut ()>);
 
 #[uefi::entry]
 fn main() -> Status {
+    log::init();
     arch::start(BootServices(PhantomData))
 }
 

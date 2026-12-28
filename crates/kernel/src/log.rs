@@ -1,9 +1,34 @@
+use ::log::{Level, LevelFilter, Log, Metadata};
 use core::fmt::{Arguments, Write};
+use kernel_log::{History, Record, SLOTS};
 
 use kernel_interrupts::IrqMutex;
 use spin::Once;
 
 use crate::arch::{self, Console};
+
+static HISTORY: History<SLOTS> = History::new();
+
+struct Logger;
+
+impl Log for Logger {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, entry: &::log::Record<'_>) {
+        _log(
+            entry.level(),
+            entry.target(),
+            format_args!("{}\n", entry.args()),
+        );
+    }
+    fn flush(&self) {}
+}
+
+pub fn init() {
+    ::log::set_logger(&Logger).expect("one kernel logger");
+    ::log::set_max_level(LevelFilter::Info);
+}
 
 /// The kernel log's port: installed once, then locked for each write.
 static STDIO_PORT: Once<(IrqMutex<Console>, arch::EmergencyConsole)> = Once::new();
@@ -15,7 +40,17 @@ pub fn install(port: Console, emergency: arch::EmergencyConsole) {
 }
 
 #[doc(hidden)]
-pub fn _log(args: Arguments) {
+pub fn _log(level: Level, target: &str, args: Arguments) {
+    let mut record = Record::new(level, target, args);
+    let ticks = kernel_time::now();
+    record.ticks = (ticks != 0).then_some(ticks);
+    record.cpu = Some(arch::hardware_id());
+    HISTORY.append(record.clone());
+    terminal(format_args!("{record}"));
+}
+
+/// Boot framing must never be truncated or replayed from history.
+pub fn terminal(args: Arguments) {
     if let Some((port, _)) = STDIO_PORT.get() {
         port.with(|port| write(port, args));
     }
@@ -47,7 +82,7 @@ fn write(port: &mut impl Write, args: Arguments) {
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {
-        $crate::log::_log(::core::format_args!($($arg)*))
+        $crate::log::_log(::log::Level::Info, module_path!(), ::core::format_args!($($arg)*))
     };
 }
 
