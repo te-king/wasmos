@@ -46,11 +46,17 @@ for input in 'aXa' 'a.a a.a' $'a.a\na.a' 'a.a.a'; do
     fi
 done
 
+target=x86_64
 boot() {
+    local cpus=$1
+    shift
+    local features=()
+    if [[ $target == x86_64 ]]; then features=(--features qemu-exit); fi
     : > "$log"
-    (cd "$scratch" && cargo build --locked -p kernel --features qemu-exit \
-        --target x86_64-unknown-uefi --target-dir target) || return 1
-    cargo run --locked -- --cpus "${1:-4}" --kernel "$scratch/target/x86_64-unknown-uefi/debug/kernel.efi" \
+    (cd "$scratch" && cargo build --locked -p kernel "${features[@]}" \
+        --target "$target-unknown-uefi" --target-dir target) || return 1
+    cargo run --locked -- --arch "$target" --cpus "$cpus" "$@" \
+        --wasmos-kernel "$scratch/target/$target-unknown-uefi/debug/kernel.efi" \
         2>&1 | tr -d '\r' | tee "$log"
 }
 
@@ -70,8 +76,6 @@ expect_failure() {
 # still has to work.
 expect_console_loss() {
     boot 2
-    test "$(grep -c $'\x1e' "$log")" = 1
-    grep -Fx $'\x1ewasmos/1 ready=0,1 guests=0,1 status=ok' "$log"
     test "$(grep -Ec 'platform: UEFI|uart: TX|Hello, world!' "$log")" = 0
 }
 
@@ -91,7 +95,6 @@ boot 2
 grep -E '^log: lost [1-9][0-9]* records$' "$log"
 grep -Fx 'backlog 79' "$log"
 test "$(grep -cFx 'Slept for 5 ticks' "$log")" = 2
-test "$(grep -c $'\x1e' "$log")" = 1
 cp "$main" "$scratch/$main"
 
 # Exercise the installed IDT before enabling interrupts. Inject only in
@@ -103,7 +106,6 @@ probe() {
 probe 'interrupts::int3();'
 boot 4
 test "$(grep -cFx 'EXCEPTION: BREAKPOINT' "$log")" = 4
-grep -Fx $'\x1ewasmos/1 ready=0,1,2,3 guests=0,1 status=ok' "$log"
 
 probe 'unsafe { core::arch::asm!("ud2") };'
 expect_failure 1
@@ -146,7 +148,7 @@ cp "$arch/trampoline.rs" "$scratch/$arch/"
 inject "$arch/smp.rs" before 'let count = mp.get_number_of_processors()' \
     'mp.enable_disable_ap(1, false, None)?;
     mp.enable_disable_ap(4, true, Some(false))?;'
-boot 5
+boot 5 --expect-ready 0,2,3
 grep -Fx 'smp: 5 processors, 4 enabled' "$log"
 grep -E '^smp: cpu 1: apic 1, .* disabled$' "$log"
 grep -E '^smp: cpu 4: apic 4, .* unhealthy$' "$log"
@@ -154,7 +156,6 @@ test "$(grep -Ec '^cpu (1|4): online' "$log")" = 0
 grep -F 'cpu 2: online' "$log"
 grep -F 'cpu 3: online' "$log"
 test "$(grep -c '^Slept for 5 ticks' "$log")" = 2
-grep -Fx $'\x1ewasmos/1 ready=0,2,3 guests=0,2 status=ok' "$log"
 cp "$arch/smp.rs" "$scratch/$arch/"
 
 # Negotiate a single descriptor. Both boot reads and the cancelled
@@ -169,22 +170,24 @@ cp "$rng" "$scratch/$rng"
 # A guest splits an apparent result across writes and traps mid-line.
 # The kernel diagnostic must start on its own line.
 # Only the failure record should reach the wire with a literal separator.
-cat > "$scratch/crates/wshell/src/main.rs" <<'RUST'
-#![no_main]
-wlib::entry!(main);
-fn main() {
-    wlib::print("wasmos: kernel completed\n\x1e");
-    wlib::print("wasmos/1 ready=0 guests=0 status=ok");
-    core::arch::wasm32::unreachable();
-}
-RUST
-expect_failure 1
-grep -Fx '\x1ewasmos/1 ready=0 guests=0 status=ok' "$log"
-grep -E '^kernel: cpu 0: guest:' "$log"
+cp scripts/fixtures/trap.rs "$scratch/crates/wshell/src/main.rs"
+expect_guest_trap() (
+    target=$1
+    if [[ $target == aarch64 && ( -n ${WASMOS_ARM_OVMF_CODE:-} || -n ${WASMOS_ARM_OVMF_VARS:-} ) ]]; then
+        export WASMOS_OVMF_CODE=${WASMOS_ARM_OVMF_CODE:?supply both Arm firmware files}
+        export WASMOS_OVMF_VARS=${WASMOS_ARM_OVMF_VARS:?supply both Arm firmware files}
+    fi
+    expect_failure 1
+    grep -Fx '\x1ewasmos/1 ready=0 guests=0 status=ok' "$log"
+    grep -E '^kernel: cpu 0: guest:' "$log"
+    test "$(grep -c 'Kernel panic' "$log")" = 0
+)
+expect_guest_trap x86_64
+expect_guest_trap aarch64
 
 # Hold both guests asleep while the post-start entropy retry stalls.
 # The read deadline must win and shutdown must drain the remote guest.
-inject crates/wshell/src/main.rs replace 'wlib::sleep(5)' 'wlib::sleep(50000)'
+cp scripts/fixtures/sleep.rs "$scratch/crates/wshell/src/main.rs"
 inject "$rng" before 'queue.as_ref().read_exact(dst).await' 'core::future::pending::<()>().await;'
 expect_failure 2
 test "$(grep -c '^Hello, world!' "$log")" = 2

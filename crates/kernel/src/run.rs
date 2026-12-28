@@ -8,10 +8,25 @@ use kernel_runtime::{JoinHandle, Mailbox};
 use crate::{CpuId, Error, drivers};
 
 /// Created only after both guest joins and the smoke checks succeed.
-/// The architecture emits the record after the clock and devices stop.
+/// Shared shutdown code emits the record after the clock and devices stop.
 pub(super) struct Completed {
     pub ready: alloc::vec::Vec<CpuId>,
     pub remote: Option<CpuId>,
+}
+
+impl core::fmt::Display for Completed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Report the actual join, independently of the CPU placement policy.
+        let guests: &[_] = match self.remote {
+            Some(cpu) => &[CpuId::BSP, cpu],
+            None => &[CpuId::BSP],
+        };
+        wasmos_abi::boot::Success {
+            ready: &self.ready,
+            guests,
+        }
+        .fmt(f)
+    }
 }
 
 type GuestResult = Result<(), kernel_wasm::Error>;

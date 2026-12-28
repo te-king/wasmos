@@ -39,7 +39,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 ## Architecture
 
 ### Workspace and build pipeline
-- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the x86_64 kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner receives a second artifact directly from Cargo for AArch64. It boots the bundled or supplied image on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. Bundled images and replacements supplied with `--wasmos-kernel` require a single terminal record from `wasmos_abi::boot` alongside the architecture’s exit status. The BSP records APs only after worker admission. The supervisor reports the joined remote guest on success. Always pass guest output through `GuestText` to escape the reserved byte even across chunk boundaries. External images use only the architecture’s exit status.
+- The root package (`src/main.rs`, `build.rs`) is the **host runner**, not the kernel. `build.rs` receives the x86_64 kernel's `.efi` path through a cargo artifact dependency (`bindeps`, enabled in `.cargo/config.toml`). By default the runner copies it to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT drive and boots QEMU with `-smp 4`, `-no-reboot`, a virtio-rng device and OVMF as read-only pflash. The runner receives a second artifact directly from Cargo for AArch64. It boots the bundled or supplied image on QEMU virt using `EFI/BOOT/BOOTAA64.EFI`, a virtio disk and a writable snapshot of the variable store. Bundled images and replacements supplied with `--wasmos-kernel` require a single terminal record from `wasmos_abi::boot` alongside the architecture’s exit status. The BSP records APs only after worker admission. The supervisor reports the joined remote guest on success. Always pass guest output through `GuestText` to escape the reserved byte even across chunk boundaries. External images use only the architecture’s exit status. Scratch wasmos images use `--wasmos-kernel`. Only the sparse fixture overrides the expected logical CPU list.
 - `crates/kernel` is the UEFI kernel (`x86_64-unknown-uefi` or `aarch64-unknown-uefi`, `no_std`). It depends on `crates/wshell` as a `wasm32-unknown-unknown` artifact and embeds it with `include_bytes!`.
 - `crates/wshell` is the first guest program. `crates/wlib` is the guest-side standard library: raw host imports in `wlib::sys`, safe wrappers (`wlib::print`), the `print!`/`println!` macros, and `entry!(main)`, which exports a guest's entry point with the C ABI.
 - **Guests** run as futures in `crates/kernel-wasm`. Compile the embedded image once with `kernel_wasm::Program::compile` before PCI startup. Each `Program::run` creates a fresh limited Wasmi store and checks the exported `main() -> ()`. Keep at most two stores alive in the shell workload. The 4 MiB image cap includes debug sections. Use Wasmi’s strict module checks and install the store limiter before instantiation (one 2 MiB memory and one 256-entry table). Fuel exhaustion in the entry point yields through `embassy_futures::yield_now` before resuming. The start function has a fixed budget and cannot suspend. `crates/kernel/src/smoke.rs` embeds the shell, supplies logging and tick sleeps through `kernel_wasm::Host` and runs the tick probe. The smoke workload schedules an additional shell on the first available AP.
@@ -71,35 +71,10 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 - Only the BSP unmasks IRQs. The handler alone services GICv2, rearms the timer and publishes ticks. Mask IRQs before the final executor readiness check. Single-CPU boots use WFI. SMP uses WFE and a barrier before SEV so remote jobs and completions can wake idle executors. Debug boots test exception return on each CPU, timer delivery inside a non-yielding poll, each AP's mailbox and timer, and lock contention.
 
 ### x86_64 boot sequence (`crates/kernel/src/arch/x86_64/boot.rs`, `mod.rs`)
-The order is load-bearing, so it is enforced with typestates. Each stage is a token (zero-sized, apart from an application processor's id) that only the previous stage can produce, and each transition consumes it:
-
-```rust
-// In x86_64's start(firmware)
-let startup = smp::prepare(&firmware); // MP Services and a page below 1 MiB
-firmware.exit(move |top| {
-    stack::run_on(top, move || super::bsp_main(Heap(Bsp(())), startup))
-});
-// in bsp_main:
-let (clock, pci) = heap
-    .init_cpu()           // own GDT + TSS, per-CPU block, then IDT, LAPIC (timer stopped), sti; logs "online"
-    .start_clock();       // only on Interrupts<Bsp>: its LAPIC timer drives `kernel-time`; also makes the one PciRoot
-let local = clock.local();
-let startup = match startup {
-    Ok(startup) => startup,
-    Err(err) => finish(Err(KernelError::Prepare(err))),
-};
-work::init(startup.processors.len());
-run(local, async move {
-    let result = clock.service.serve(async move |timer| {
-        let ready = startup.start(local, timer, ap_main).await?;
-        kernel_main(timer, Some(pci), ready).await.map_err(KernelError::from)
-    }).await;
-    finish(result)
-})
-```
+[Boot transitions](crates/kernel/src/arch/x86_64/boot.rs) consume tokens to enforce the order of CPU setup. [The BSP](crates/kernel/src/arch/x86_64/mod.rs) starts the clock and PCI root, initializes the runtime, then uses [`run_bsp`](crates/kernel/src/main.rs) to poll the clock and console throughout AP startup and the workload.
 
 - Anything that needs a stage should take its token (as `smp::prepare` takes `&BootServices`) rather than rely on call order. The `unsafe` steps live inside the transitions, each with its own `SAFETY` comment.
-- `finish` turns the `Result` of preparing and starting the processors and running `kernel_main` into the QEMU exit code. It's the only place the kernel decides success or failure. It never returns: after `exit()` there is no firmware to return to, so outside QEMU it powers off (runtime `ResetSystem`) on success and halts on failure. The panic handler halts too.
+- [Shared logging](crates/kernel/src/logging.rs) emits a single final record. The x86 exit hooks signal QEMU via debug-exit when configured. Otherwise they power off on success and halt on failure.
 - Before `exit()`, allocation is served only by a 1 MiB static early heap (`memory/mod.rs`, talc `Claim` source). A panic there is silent, because the serial port isn't up yet.
 - Reaching a CPU's block before `cpu::init` on that CPU is undefined behaviour, so safe code can only do it with the `Local` that `init` returns (see Per-CPU data).
 - Stacks (`memory/stack.rs`) are 1 MiB (`KERNEL_SIZE`) on every processor. `stack::leak` returns a `Top`, which isn't `Copy`, so each stack has one user, and `stack::run_on` can safely switch to it. Nothing guards their bottoms yet: that needs the kernel to own the page tables, which OVMF maps read-only.

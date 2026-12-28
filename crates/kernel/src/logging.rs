@@ -77,12 +77,8 @@ pub(crate) fn finish(result: Result<crate::run::Completed, impl core::fmt::Displ
     arch::disable_interrupts();
     match result {
         Ok(completed) => {
-            let result = wasmos_abi::boot::Success {
-                ready: &completed.ready,
-                remote: completed.remote,
-            };
             // The last guest print need not have ended with a newline.
-            terminal(format_args!("\n{result}\n"));
+            terminal(format_args!("\n{completed}\n"));
             arch::succeed()
         }
         Err(err) => fail(format_args!("kernel: {err}")),

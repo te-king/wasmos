@@ -107,7 +107,7 @@ fn bundled_boot_requires_a_single_terminal_record() {
     for ending in ["\n", "\r\n"] {
         let mut log = b"\xfffirmware\n".to_vec();
         log.extend(format!("{good}{ending}").as_bytes());
-        check_completion(BufReader::with_capacity(1, log.as_slice()), 1).unwrap();
+        check_completion(BufReader::with_capacity(1, log.as_slice()), &[0]).unwrap();
     }
     for log in [
         String::new(),
@@ -123,7 +123,7 @@ fn bundled_boot_requires_a_single_terminal_record() {
         format!("\n{}\n", good.replace("ok", "failed")),
         format!("\n{}\n", wasmos_abi::boot::FAILED),
     ] {
-        assert!(check_completion(log.as_bytes(), 1).is_err(), "{log:?}");
+        assert!(check_completion(log.as_bytes(), &[0]).is_err(), "{log:?}");
     }
 }
 
@@ -135,10 +135,10 @@ fn guest_output_cannot_frame_a_boot_result() {
         let (a, b) = fake.split_at(split);
         let text = format!("{}{}", GuestText(a), GuestText(b));
         assert_eq!(text, fake.replace('\x1e', "\\x1e"));
-        assert!(check_completion(text.as_bytes(), 1).is_err());
+        assert!(check_completion(text.as_bytes(), &[0]).is_err());
         check_completion(
             format!("{text}\n\x1ewasmos/1 ready=0 guests=0 status=ok\n").as_bytes(),
-            1,
+            &[0],
         )
         .unwrap();
     }
@@ -148,9 +148,11 @@ fn guest_output_cannot_frame_a_boot_result() {
 fn result_requires_exact_cpu_and_guest_sets() {
     for (ready, guests, count) in [("0,1,2,3", "0,1", 4), ("0,1,2,3,4,5,6,7,8,9,10", "0,1", 11)] {
         let log = format!("\n\x1ewasmos/1 ready={ready} guests={guests} status=ok\n");
-        check_completion(log.as_bytes(), count).unwrap();
-        assert!(check_completion(log.as_bytes(), count + 1).is_err());
-        assert!(check_completion(log.as_bytes(), count - 1).is_err());
+        let cpus: Vec<_> = (0..=count).collect();
+        let n = usize::from(count);
+        check_completion(log.as_bytes(), &cpus[..n]).unwrap();
+        assert!(check_completion(log.as_bytes(), &cpus).is_err());
+        assert!(check_completion(log.as_bytes(), &cpus[..n - 1]).is_err());
     }
     for (ready, guests) in [
         ("0,2,3", "0,2"),
@@ -161,7 +163,7 @@ fn result_requires_exact_cpu_and_guest_sets() {
         ("0,1,2,3", "0,0"),
     ] {
         let log = format!("\n\x1ewasmos/1 ready={ready} guests={guests} status=ok\n");
-        assert!(check_completion(log.as_bytes(), 4).is_err());
+        assert!(check_completion(log.as_bytes(), &[0, 1, 2, 3]).is_err());
     }
 }
 
@@ -394,7 +396,7 @@ fn a_complete_failure_record_is_distinct_from_bad_framing() {
     for ending in ["\n", "\r\n"] {
         let report = format!("kernel: guest trapped\n{failure}{ending}");
         assert_eq!(
-            check_completion(report.as_bytes(), 1)
+            check_completion(report.as_bytes(), &[0])
                 .unwrap_err()
                 .to_string(),
             "kernel reported failure"
@@ -406,10 +408,63 @@ fn a_complete_failure_record_is_distinct_from_bad_framing() {
         format!("\n{failure}\nextra\n"),
     ] {
         assert_ne!(
-            check_completion(report.as_bytes(), 1)
+            check_completion(report.as_bytes(), &[0])
                 .unwrap_err()
                 .to_string(),
             "kernel reported failure"
         );
+    }
+}
+
+#[test]
+fn sparse_boot_requires_an_explicit_independent_expectation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("serial.log");
+    fs::write(&log, "\n\x1ewasmos/1 ready=0,2,3 guests=0,2 status=ok\n").unwrap();
+    let options = parse(&["--wasmos-kernel", "custom", "--cpus", "5"]).unwrap();
+    assert!(
+        options
+            .resolve()
+            .unwrap()
+            .verify(Some(33), dir.path())
+            .is_err()
+    );
+    let options = parse(&[
+        "--wasmos-kernel",
+        "custom",
+        "--cpus",
+        "5",
+        "--expect-ready",
+        "0,2,3",
+    ])
+    .unwrap();
+    let launch = options.resolve().unwrap();
+    launch.verify(Some(33), dir.path()).unwrap();
+    assert!(has_arg(&command(&options), "-smp", "5"));
+    for wrong in [
+        "ready=0,2 guests=0,2",
+        "ready=0,2,3 guests=0,1",
+        "ready=0,2,3 guests=0",
+    ] {
+        fs::write(&log, format!("\n\x1ewasmos/1 {wrong} status=ok\n")).unwrap();
+        assert!(launch.verify(Some(33), dir.path()).is_err());
+    }
+}
+
+#[test]
+fn sparse_expectations_cannot_relax_bundled_or_external_boots() {
+    assert!(parse(&["--expect-ready", "0"]).is_err());
+    assert!(parse(&["--kernel", "custom", "--expect-ready", "0"]).is_err());
+    for ids in ["1", "0,1,1", "0,2,1", "0,4"] {
+        let options = parse(&[
+            "--wasmos-kernel",
+            "custom",
+            "--cpus",
+            "4",
+            "--expect-ready",
+            ids,
+        ])
+        .unwrap();
+        assert!(options.resolve().is_err(), "{ids}");
     }
 }

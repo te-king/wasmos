@@ -9,25 +9,27 @@ pub const FAILED: &str = "\x1ewasmos/1 status=failed";
 /// Ready logical CPUs in startup order, then the CPUs whose guests returned.
 pub struct Success<'a, Id> {
     pub ready: &'a [Id],
-    pub remote: Option<Id>,
+    pub guests: &'a [Id],
 }
 
 impl<Id: fmt::Display> fmt::Display for Success<'_, Id> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{SEPARATOR}wasmos/1 ready=")?;
-        for (index, id) in self.ready.iter().enumerate() {
-            if index != 0 {
-                f.write_str(",")?;
-            }
-            write!(f, "{id}")?;
-        }
-        // The local guest always runs on the bootstrap processor.
-        f.write_str(" guests=0")?;
-        if let Some(id) = &self.remote {
-            write!(f, ",{id}")?;
-        }
+        ids(f, self.ready)?;
+        f.write_str(" guests=")?;
+        ids(f, self.guests)?;
         f.write_str(" status=ok")
     }
+}
+
+fn ids(f: &mut fmt::Formatter<'_>, ids: &[impl fmt::Display]) -> fmt::Result {
+    if let Some((first, rest)) = ids.split_first() {
+        write!(f, "{first}")?;
+        for id in rest {
+            write!(f, ",{id}")?;
+        }
+    }
+    Ok(())
 }
 
 /// Escape each chunk independently. No concatenation of guest writes,

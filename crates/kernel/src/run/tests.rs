@@ -349,3 +349,20 @@ fn completion_identifies_the_joined_guest_even_with_sparse_cpu_ids() {
     ));
     assert!(matches!(single.poll(&mut cx), Poll::Ready(Ok(None))));
 }
+
+#[test]
+fn boot_record_reports_only_guests_that_joined() {
+    let mut completed = Completed {
+        ready: alloc::vec![CpuId::BSP, AP, CpuId::nth(3)],
+        remote: None,
+    };
+    assert_eq!(
+        alloc::format!("{completed}"),
+        "\x1ewasmos/1 ready=0,2,3 guests=0 status=ok"
+    );
+    completed.remote = Some(AP);
+    assert_eq!(
+        alloc::format!("{completed}"),
+        "\x1ewasmos/1 ready=0,2,3 guests=0,2 status=ok"
+    );
+}
