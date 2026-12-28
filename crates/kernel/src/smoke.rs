@@ -75,6 +75,41 @@ async fn check_entropy(
     }
 }
 
+#[test]
+fn embedded_wshell_links_and_sleeps_between_messages() {
+    use alloc::string::String;
+    use core::cell::{Cell, RefCell};
+    use futures_util::FutureExt;
+
+    #[derive(Default)]
+    struct Recorder {
+        output: RefCell<String>,
+        sleep_ticks: Cell<Option<u64>>,
+    }
+
+    impl kernel_wasm::Host for Recorder {
+        fn print(&self, text: &str) {
+            self.output.borrow_mut().push_str(text);
+        }
+
+        fn sleep(&self, ticks: u64) -> impl Future<Output = ()> + Send {
+            assert_eq!(self.sleep_ticks.replace(Some(ticks)), None);
+            assert_eq!(self.output.take(), "Hello, world!\n");
+            embassy_futures::yield_now()
+        }
+    }
+
+    let host = Recorder::default();
+    let mut guest = core::pin::pin!(kernel_wasm::run(WSHELL, &host));
+    // Allow fuel yields but fail the test if the guest loops indefinitely.
+    (0..100)
+        .find_map(|_| guest.as_mut().now_or_never())
+        .expect("WSHELL did not finish within 100 polls")
+        .unwrap();
+    assert_eq!(host.sleep_ticks.get(), Some(5));
+    assert_eq!(host.output.take(), "Slept for 5 ticks\n");
+}
+
 #[cfg(all(test, feature = "virtio-rng"))]
 mod tests {
     use super::*;
