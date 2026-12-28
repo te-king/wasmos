@@ -46,15 +46,13 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
     startup.processors.report(|line| crate::logln!("{line}"));
     work::init(startup.processors.len());
     run(local, async move {
-        let result = clock
-            .service
-            .serve(async move |timer| {
-                let ready = startup.start(local, timer, ap_main).await?;
-                kernel_main(timer, Some(pci), ready)
-                    .await
-                    .map_err(KernelError::from)
-            })
-            .await;
+        let result = crate::run_bsp(clock.service, async move |timer| {
+            let ready = startup.start(local, timer, ap_main).await?;
+            kernel_main(timer, Some(pci), ready)
+                .await
+                .map_err(KernelError::from)
+        })
+        .await;
         finish(result)
     })
 }

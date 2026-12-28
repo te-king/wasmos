@@ -39,17 +39,17 @@ pub enum Error {
     Service(#[source] drivers::Error),
 }
 
+/// Poll the console as soon as the clock is available, alongside AP
+/// startup. A large processor inventory can otherwise wrap before replay.
+async fn run_bsp<T>(clock: kernel_time::Clock, start: impl AsyncFnOnce(&'static Timer) -> T) -> T {
+    clock
+        .serve(async move |timer| console::run(timer, start(timer)).await)
+        .await
+}
+
 /// The kernel proper, on the bootstrap processor, once the boot sequence
 /// has started the timer and the other processors.
 async fn kernel_main(
-    timer: &'static Timer,
-    pci: Option<PciRoot>,
-    ready: alloc::vec::Vec<CpuId>,
-) -> Result<run::Completed, Error> {
-    console::run(timer, workload(timer, pci, ready)).await
-}
-
-async fn workload(
     timer: &'static Timer,
     pci: Option<PciRoot>,
     ready: alloc::vec::Vec<CpuId>,

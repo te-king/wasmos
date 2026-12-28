@@ -47,8 +47,8 @@ cp "$arch/int.rs" "$scratch/$arch/"
 
 # Overwrite the oldest boot records before a console subscribes. The
 # reader must report the gap, deliver the tail, then follow live records.
-main=crates/kernel/src/main.rs
-sed '/console::run(timer/i\    for n in 0..80 { crate::logln!("backlog {n}"); }' "$main" > "$scratch/$main"
+main=$arch/mod.rs
+sed '/startup.processors.report/i\    for n in 0..80 { crate::logln!("backlog {n}"); }' "$main" > "$scratch/$main"
 boot 2
 grep -E '^log: lost [1-9][0-9]* records$' "$log"
 grep -Fx 'backlog 79' "$log"
