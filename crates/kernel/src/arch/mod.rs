@@ -6,10 +6,8 @@
 //! directly, so a new architecture must provide exactly these items:
 //!
 //! - `start` prepares hardware and switches stacks through `BootServices::exit`.
-//! - `early_init` takes over the console with interrupts masked.
-//! - `Console`: the serial port type the kernel log writes to.
-//! - `EmergencyConsole`: writes to the same port without the log's lock, for
-//!   a panic while it's held.
+//! - `early_init` reserves the board UART with interrupts masked.
+//! - `Uart` supplies the transmit registers, `route_uart` connects its IRQ.
 //! - `CpuId`: a processor's logical index, the bootstrap processor being
 //!   `CpuId::BSP`, and `CpuId::index`, its position.
 //! - `WakeTarget::cpu` identifies the executor's logical CPU. `wake`
@@ -37,9 +35,6 @@ mod imp;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("unsupported kernel architecture");
 
-#[cfg(target_arch = "aarch64")]
-pub use imp::{Console, EmergencyConsole};
-#[cfg(target_arch = "x86_64")]
 pub(crate) use imp::{Uart, route_uart};
 pub use imp::{WakeTarget, disable_interrupts, wake};
 pub(crate) use imp::{early_init, hardware_id, start};
@@ -69,6 +64,3 @@ impl fmt::Display for CpuId {
         write!(f, "{}", self.0)
     }
 }
-
-#[cfg(all(not(test), target_arch = "aarch64"))]
-pub(crate) use imp::panic_write;

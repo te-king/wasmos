@@ -53,6 +53,11 @@ impl Uart {
     }
 
     pub fn queue(&mut self, bytes: &[u8]) -> usize {
+        // The handler clears THRE in IER when it acknowledges the previous
+        // burst. Until then leave the FIFO alone even on a fast emulator.
+        if self.read(offsets::IER) & IER::THR_EMPTY.bits() != 0 {
+            return 0;
+        }
         let mut sent = 0;
         if self.read(offsets::LSR) & LSR::THR_EMPTY.bits() != 0 {
             for &byte in bytes.iter().take(FIFO_SIZE) {

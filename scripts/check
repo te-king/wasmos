@@ -74,6 +74,7 @@ arm() (
     boot "$acpi" -- --arch aarch64 --cpus 4
     grep -F 'platform: UEFI acpi=2+' "$acpi"
     grep -Fx 'platform: devices=ACPI' "$acpi"
+    grep -Fx "uart: TX interrupt received" "$acpi"
     grep -Ex 'platform: ECAM 0x[0-9a-f]+ buses 0-255' "$acpi"
     # Pin the virt board layout here, independently of the boot verdict.
     grep -Fx 'pci: 0000:00:00.0 1b36:0008' "$acpi"
@@ -99,6 +100,7 @@ QEMU
     boot "$dtb" -- --arch aarch64 --cpus 2 --qemu "$scratch/qemu-dtb"
     grep -Fx 'platform: UEFI acpi=none dtb=true' "$dtb"
     grep -Fx 'platform: devices=DTB' "$dtb"
+    grep -Fx "uart: TX interrupt received" "$dtb"
     grep -Fx 'cpu 1: EL1 exception return passed' "$dtb"
     grep -Fx 'timer: IRQ during a single poll' "$dtb"
     test "$(grep '^platform: ECAM ' "$acpi")" = "$(grep '^platform: ECAM ' "$dtb")"

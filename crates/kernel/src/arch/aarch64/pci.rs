@@ -100,6 +100,10 @@ impl Pci {
         Some((host, root))
     }
 
+    pub(super) fn reserves(&self, irq: u32) -> bool {
+        self.ids.contains(&irq)
+    }
+
     pub(super) fn signal(&self, id: IntId) -> Option<&'static IrqSignal> {
         let index = u32::from(id).checked_sub(self.ids.start)? as usize;
         (index < self.used.load(Ordering::Acquire)).then(|| &SIGNALS[index])

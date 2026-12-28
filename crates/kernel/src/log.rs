@@ -1,17 +1,7 @@
+use crate::arch;
 use ::log::{Level, LevelFilter, Log, Metadata};
 use core::fmt::Arguments;
-#[cfg(target_arch = "aarch64")]
-use core::fmt::Write;
 use kernel_log::{History, Record, SLOTS};
-
-#[cfg(target_arch = "aarch64")]
-use kernel_interrupts::IrqMutex;
-#[cfg(target_arch = "aarch64")]
-use spin::Once;
-
-use crate::arch;
-#[cfg(target_arch = "aarch64")]
-use crate::arch::Console;
 
 pub(super) static HISTORY: History<SLOTS> = History::new();
 
@@ -50,70 +40,26 @@ pub fn firmware(_boot: &crate::boot::BootServices) {
     }
 }
 
-/// The kernel log's port: installed once, then locked for each write.
-#[cfg(target_arch = "aarch64")]
-static STDIO_PORT: Once<(IrqMutex<Console>, arch::EmergencyConsole)> = Once::new();
-
-/// Installs `port` as the kernel log. Only the first port counts, and the
-/// boot sequence only installs one (`exit` consumes its token).
-#[cfg(target_arch = "aarch64")]
-pub fn install(port: Console, emergency: arch::EmergencyConsole) {
-    STDIO_PORT.call_once(|| {
-        let mut port = port;
-        let _ = HISTORY.replay(&mut port);
-        (IrqMutex::new(port), emergency)
-    });
-}
-
 #[doc(hidden)]
 pub fn _log(level: Level, target: &str, args: Arguments) {
     let mut record = Record::new(level, target, args);
     let ticks = kernel_time::now();
     record.ticks = (ticks != 0).then_some(ticks);
     record.cpu = Some(arch::hardware_id());
-    #[cfg(target_arch = "aarch64")]
-    terminal(format_args!("{record}"));
     HISTORY.append(record);
-    #[cfg(target_arch = "x86_64")]
     crate::console::notify();
 }
 
-/// Boot framing must never be truncated or replayed from history.
+/// Terminal framing bypasses history and is never replayed.
 pub fn terminal(args: Arguments) {
-    #[cfg(target_arch = "x86_64")]
     crate::console::emergency(args);
-    #[cfg(target_arch = "aarch64")]
-    if let Some((port, _)) = STDIO_PORT.get() {
-        port.with(|port| write(port, args));
-    }
 }
 
-/// Logs from the panic handler, even if the log lock is already held.
-///
-/// The holder may be this processor, interrupted mid-log by the panic, so
-/// waiting for the lock could hang forever. If it's held, the message goes
-/// out another way, perhaps in the middle of what the holder is writing.
+/// Never wait for a lock held by interrupted code.
 #[cfg(not(test))]
 pub fn log_panic(args: Arguments) {
     arch::disable_interrupts();
-    #[cfg(target_arch = "x86_64")]
-    crate::console::emergency(args);
-    #[cfg(target_arch = "aarch64")]
-    if let Some((port, emergency)) = STDIO_PORT.get()
-        && port
-            .try_with(|port| arch::panic_write(port, *emergency, args))
-            .is_none()
-    {
-        let mut fallback = *emergency;
-        write(&mut fallback, args);
-    }
-}
-
-/// Writes to the log's port. Logging is best-effort: a failing `Display`
-/// impl shouldn't panic.
-#[cfg(target_arch = "aarch64")]
-fn write(port: &mut impl Write, args: Arguments) {
-    let _ = port.write_fmt(args);
+    terminal(args);
 }
 
 /// Logs a message to the kernel log.

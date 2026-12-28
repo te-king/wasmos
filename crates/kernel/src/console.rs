@@ -5,7 +5,12 @@ use crate::{
     drivers::DeviceTimer,
     log::HISTORY,
 };
-use core::{cell::Cell, fmt::Arguments, pin::pin};
+use core::{
+    cell::Cell,
+    fmt::Arguments,
+    pin::pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorKind, ErrorType, Write};
 use kernel_devices::driver::{Driver, bind};
@@ -19,6 +24,7 @@ struct Reservation {
     irq: IrqMutex<Option<u32>>,
 }
 static UART: Once<Reservation> = Once::new();
+static TX_SEEN: AtomicBool = AtomicBool::new(false);
 static TX: IrqSignal = IrqSignal::new();
 static NEW_RECORD: IrqSignal = IrqSignal::new();
 
@@ -33,6 +39,7 @@ pub fn notify() {
 }
 pub fn interrupt() {
     if UART.get().is_some_and(|r| r.port.with(Uart::acknowledge)) {
+        TX_SEEN.store(true, Ordering::Relaxed);
         TX.raise()
     }
 }
@@ -75,7 +82,7 @@ impl ErrorType for Writer {
     type Error = ErrorKind;
 }
 impl Write for Writer {
-    // No software buffering. Each write awaits its hardware interrupt.
+    // Accepted bytes belong to the hardware FIFO.
     async fn flush(&mut self) -> Result<(), ErrorKind> {
         Ok(())
     }
@@ -92,10 +99,12 @@ impl Write for Writer {
 async fn transmit(ready: &IrqSignal, mut submit: impl FnMut() -> usize) -> usize {
     loop {
         let n = submit();
-        ready.wait().await;
         if n > 0 {
             return n;
         }
+        // Signals can be coalesced or left over from an earlier burst.
+        // Always recheck hardware before reporting progress.
+        ready.wait().await;
         embassy_futures::yield_now().await;
     }
 }
@@ -133,7 +142,7 @@ async fn pump(
             Either::First(result) => result?,
             Either::Second(()) => return Err(ErrorKind::TimedOut.into()),
         }
-        if first && !record.message.is_empty() {
+        if first && TX_SEEN.load(Ordering::Relaxed) {
             first = false;
             crate::logln!("uart: TX interrupt received");
         }
@@ -173,38 +182,51 @@ mod tests {
     use core::task::{Context, Poll, Waker};
 
     #[test]
-    fn idle_polls_do_not_write_again_and_full_fifo_waits_for_irq() {
+    fn accepted_bytes_do_not_need_a_completion_irq() {
+        for n in [1, 3, 16] {
+            let irq = IrqSignal::new();
+            assert_eq!(
+                embassy_futures::poll_once(transmit(&irq, || n)),
+                Poll::Ready(n)
+            );
+        }
+    }
+
+    #[test]
+    fn full_fifo_waits_for_irq_and_rechecks_room() {
         let irq = IrqSignal::new();
         let calls = Cell::new(0);
         let mut tx = pin!(transmit(&irq, || {
-            let n = calls.get();
-            calls.set(n + 1);
-            n * 8
+            calls.set(calls.get() + 1);
+            if calls.get() == 3 { 8 } else { 0 }
         }));
         let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..3 {
-            assert!(tx.as_mut().poll(&mut cx).is_pending());
+        for expected in [1, 2] {
+            for _ in 0..3 {
+                assert!(tx.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(calls.get(), expected);
+            irq.raise();
+            assert!(tx.as_mut().poll(&mut cx).is_pending()); // cooperative yield
         }
-        assert_eq!(calls.get(), 1);
-        irq.raise();
-        for _ in 0..3 {
-            assert!(tx.as_mut().poll(&mut cx).is_pending());
-        }
-        assert_eq!(calls.get(), 2);
-        irq.raise();
         assert_eq!(tx.as_mut().poll(&mut cx), Poll::Ready(8));
     }
 
     #[test]
-    fn irq_before_wait_is_not_lost() {
+    fn irq_between_submit_and_wait_is_not_lost() {
         let irq = IrqSignal::new();
+        let mut full = true;
         let mut tx = pin!(transmit(&irq, || {
-            irq.raise();
-            16
+            if full {
+                full = false;
+                irq.raise();
+                0
+            } else {
+                1
+            }
         }));
-        assert_eq!(
-            tx.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(16)
-        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(tx.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tx.as_mut().poll(&mut cx), Poll::Ready(1));
     }
 }
