@@ -29,7 +29,6 @@ pub struct Mailbox {
 
 #[derive(Default)]
 struct Queue {
-    open: bool,
     worker: WorkerState,
     jobs: VecDeque<Job>,
 }
@@ -40,6 +39,7 @@ enum WorkerState {
     Available,
     Claimed,
     Running,
+    Admitted,
     Stopped,
 }
 
@@ -53,29 +53,21 @@ impl Default for Mailbox {
 }
 
 impl Mailbox {
-    /// Accept jobs once the processor has started, even before it polls.
-    /// A late startup notification cannot reopen a stopped mailbox.
-    pub fn open(&self) {
-        self.queue
-            .lock(|queue| queue.open = queue.worker != WorkerState::Stopped);
-    }
-
     /// Open for submissions only after the worker has polled its service.
     /// Return false if the worker hasn't started, has stopped, or the queue
     /// is busy. Never spin on a CPU that might have stalled during startup.
     pub fn try_open_running(&self) -> bool {
         self.queue
             .try_lock(|queue| {
-                if queue.worker != WorkerState::Running {
-                    return false;
+                if queue.worker == WorkerState::Running {
+                    queue.worker = WorkerState::Admitted;
                 }
-                queue.open = true;
-                true
+                queue.worker == WorkerState::Admitted
             })
             .unwrap_or(false)
     }
 
-    /// Claim this mailbox's only worker, before or after [`Self::open`].
+    /// Claim this mailbox's only worker. Poll it before admitting jobs.
     pub fn take_worker(&self) -> Option<Worker<'_>> {
         self.queue.lock(|queue| {
             if queue.worker != WorkerState::Available {
@@ -104,7 +96,7 @@ impl Mailbox {
         // caller's stack so dropping the future can safely re-enter us.
         self.queue
             .lock(|queue| {
-                if !queue.open {
+                if queue.worker != WorkerState::Admitted {
                     return Err(job);
                 }
                 queue.jobs.push_back(job);
@@ -141,7 +133,6 @@ impl Worker<'_> {
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
         let jobs = self.0.queue.lock(|queue| {
-            queue.open = false;
             queue.worker = WorkerState::Stopped;
             mem::take(&mut queue.jobs)
         });
