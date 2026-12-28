@@ -11,7 +11,7 @@ fn parse(args: &[&str]) -> Result<Options, clap::Error> {
 }
 
 fn command(options: &Options) -> Command {
-    options.qemu_command(
+    options.resolve().unwrap().qemu_command(
         Path::new("firmware dir/code,1.fd"),
         Path::new("vars.fd"),
         Path::new("boot dir"),
@@ -29,7 +29,7 @@ fn defaults_boot_the_bundled_pc_kernel() {
     let options = parse(&[]).unwrap();
     assert_eq!(options.timeout, 60);
     assert_eq!(options.arch.firmware(), Arch::X64);
-    let drive = options.boot_drive().unwrap();
+    let drive = options.resolve().unwrap().boot_drive().unwrap();
     check_machine(&drive.path().join("disk/EFI/BOOT/BOOTX64.EFI"), 0x8664);
     let qemu = command(&options);
     assert_eq!(qemu.get_program(), "qemu-system-x86_64");
@@ -66,8 +66,8 @@ fn check_machine(path: &Path, expected: u16) {
 #[test]
 fn native_arm_boots_the_matching_kernel_on_virt() {
     let options = parse(&["--arch", "aarch64"]).unwrap();
-    options.validate().unwrap();
-    let drive = options.boot_drive().unwrap();
+    options.resolve().unwrap();
+    let drive = options.resolve().unwrap().boot_drive().unwrap();
     check_machine(&drive.path().join("disk/EFI/BOOT/BOOTAA64.EFI"), 0xaa64);
     let qemu = command(&options);
     assert!(has_arg(&qemu, "-smp", "1"));
@@ -93,11 +93,11 @@ fn native_arm_rejects_unsupported_hardware() {
         ["--machine", "raspi3b"],
     ] {
         let options = parse(&["--arch", "aarch64", flag, value]).unwrap();
-        assert!(options.validate().is_err());
+        assert!(options.resolve().is_err());
     }
     parse(&["--arch", "aarch64", "--no-virtio-rng"])
         .unwrap()
-        .validate()
+        .resolve()
         .unwrap();
 }
 
@@ -169,7 +169,7 @@ fn result_requires_exact_cpu_and_guest_sets() {
 fn arm_smp_uses_requested_processor_count() {
     for count in ["2", "4", "8"] {
         let options = parse(&["--arch", "aarch64", "--cpus", count]).unwrap();
-        options.validate().unwrap();
+        options.resolve().unwrap();
         assert!(has_arg(&command(&options), "-smp", count));
     }
 }
@@ -185,9 +185,9 @@ fn arm_uses_its_own_firmware_loader_and_disk() {
         image.path().to_str().unwrap(),
     ])
     .unwrap();
-    options.validate().unwrap();
+    options.resolve().unwrap();
     assert_eq!(options.arch.firmware(), Arch::Aarch64);
-    let drive = options.boot_drive().unwrap();
+    let drive = options.resolve().unwrap().boot_drive().unwrap();
     assert_eq!(
         fs::read(drive.path().join("disk/EFI/BOOT/BOOTAA64.EFI")).unwrap(),
         b"test image"
@@ -302,7 +302,7 @@ fn only_pc_guests_use_isa_debug_exit() {
 #[test]
 fn choose_pci_devices_independently_of_kernel_features() {
     let options = parse(&["--edu", "--edu", "--no-virtio-rng"]).unwrap();
-    options.validate().unwrap();
+    options.resolve().unwrap();
     let qemu = command(&options);
     let args: Vec<_> = qemu.get_args().collect();
     assert_eq!(
@@ -318,7 +318,7 @@ fn choose_pci_devices_independently_of_kernel_features() {
     ));
     assert!(!has_arg(&command(&parse(&[]).unwrap()), "-device", "edu"));
     let arm = parse(&["--arch", "aarch64", "--edu", "--no-virtio-rng"]).unwrap();
-    arm.validate().unwrap();
+    arm.resolve().unwrap();
     let qemu = command(&arm);
     assert!(has_arg(&qemu, "-device", "edu"));
     assert!(!has_arg(
@@ -326,4 +326,64 @@ fn choose_pci_devices_independently_of_kernel_features() {
         "-device",
         "virtio-rng-pci,disable-legacy=on"
     ));
+}
+
+#[test]
+fn replacing_wasmos_keeps_the_board_and_verdict_checks() {
+    let image = tempfile::NamedTempFile::new().unwrap();
+    fs::write(image.path(), b"replacement").unwrap();
+    let path = image.path().to_str().unwrap();
+    for (arch, status, ready, guests) in
+        [("aarch64", 0, "0", "0"), ("x86_64", 33, "0,1,2,3", "0,1")]
+    {
+        let bundled = parse(&["--arch", arch, "--edu"]).unwrap();
+        let custom = parse(&["--arch", arch, "--edu", "--wasmos-kernel", path]).unwrap();
+        assert!(command(&bundled).get_args().eq(command(&custom).get_args()));
+        let launch = custom.resolve().unwrap();
+        let drive = launch.boot_drive().unwrap();
+        let staged = drive
+            .path()
+            .join("disk/EFI/BOOT")
+            .join(custom.arch.boot_file());
+        assert_eq!(fs::read(staged).unwrap(), b"replacement");
+        let log = drive.path().join("serial.log");
+        assert!(launch.verify(Some(status), drive.path()).is_err());
+        fs::write(&log, format!("\n{}\n", wasmos_abi::boot::FAILED)).unwrap();
+        assert!(launch.verify(Some(status), drive.path()).is_err());
+        let external = parse(&["--arch", arch, "--kernel", path]).unwrap();
+        external
+            .resolve()
+            .unwrap()
+            .verify(Some(status), drive.path())
+            .unwrap();
+        fs::write(
+            log,
+            format!("\n\x1ewasmos/1 ready={ready} guests={guests} status=ok\n"),
+        )
+        .unwrap();
+        launch.verify(Some(status), drive.path()).unwrap();
+        assert!(launch.verify(Some(1), drive.path()).is_err());
+    }
+}
+
+#[test]
+fn replacement_image_requires_compatible_options() {
+    assert_eq!(
+        parse(&["--wasmos-kernel", "a", "--kernel", "b"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ArgumentConflict
+    );
+    for args in [["--cpus", "9"], ["--machine", "virt,gic-version=3"]] {
+        let options = parse(&[
+            "--arch",
+            "aarch64",
+            "--wasmos-kernel",
+            "a",
+            args[0],
+            args[1],
+        ])
+        .unwrap();
+        assert!(options.resolve().is_err());
+    }
 }
