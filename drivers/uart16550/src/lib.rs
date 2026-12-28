@@ -82,65 +82,107 @@ impl Uart {
         self.write(offsets::IER, 0)
     }
 
+    /// THRE alone says nothing about the last byte in the shift register.
+    pub fn drained(&mut self) -> bool {
+        self.read(offsets::LSR) & LSR::TRANSMITTER_EMPTY.bits() != 0
+    }
+
     pub fn emergency(&mut self, args: fmt::Arguments<'_>) {
         // A panic can precede driver startup. Select the data register.
         self.write(offsets::LCR, (LCR::WORD_LENGTH0 | LCR::WORD_LENGTH1).bits());
         self.stop();
-        let _ = self.write_fmt(args);
+        let mut status = Port::<u8>::new(self.0 + offsets::LSR as u16);
+        let mut data = Port::<u8>::new(self.0);
+        // SAFETY: exclusive port reservation, DLAB cleared above.
+        let _ = unsafe { send(args, || status.read(), |byte| data.write(byte), 100_000) };
     }
 }
 
-impl Write for Uart {
+// Share a single status-read budget across formatting fragments and the
+// final drain. Even panic output must finish when the device stops responding.
+struct Bounded<S, D> {
+    status: S,
+    data: D,
+    remaining: usize,
+}
+
+impl<S: FnMut() -> u8, D> Bounded<S, D> {
+    fn wait(&mut self, flag: LSR) -> fmt::Result {
+        while self.remaining > 0 {
+            self.remaining -= 1;
+            if LSR::from_bits_retain((self.status)()).contains(flag) {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(fmt::Error)
+    }
+}
+
+impl<S: FnMut() -> u8, D: FnMut(u8)> Write for Bounded<S, D> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let mut status = Port::<u8>::new(self.0 + offsets::LSR as u16);
-        let mut data = Port::<u8>::new(self.0);
-        // SAFETY: exclusive port reservation, DLAB cleared by emergency.
-        unsafe { send(text, || status.read(), |byte| data.write(byte)) }
+        for byte in text.bytes() {
+            self.wait(LSR::THR_EMPTY)?;
+            (self.data)(byte);
+        }
         Ok(())
     }
 }
 
-const ATTEMPTS: usize = 100_000;
-
-fn send(text: &str, mut status: impl FnMut() -> u8, mut write: impl FnMut(u8)) {
-    for byte in text.bytes() {
-        // A stuck UART must not prevent the panic handler from terminating.
-        let _ = (0..ATTEMPTS).any(|_| LSR::from_bits_retain(status()).contains(LSR::THR_EMPTY));
-        write(byte);
-    }
+fn send(
+    args: fmt::Arguments<'_>,
+    status: impl FnMut() -> u8,
+    data: impl FnMut(u8),
+    remaining: usize,
+) -> fmt::Result {
+    let mut out = Bounded {
+        status,
+        data,
+        remaining,
+    };
+    out.write_fmt(args)?;
+    out.wait(LSR::TRANSMITTER_EMPTY)
 }
 
 #[test]
-fn waits_for_ready_for_each_byte() {
+fn waits_for_each_byte_and_the_shift_register() {
     let mut states = [
         0,
         LSR::THR_EMPTY.bits(),
         LSR::DATA_READY.bits(),
         LSR::THR_EMPTY.bits(),
+        LSR::THR_EMPTY.bits(),
+        LSR::TRANSMITTER_EMPTY.bits(),
     ]
     .into_iter();
     let mut expected = "λ".bytes();
     send(
-        "λ",
+        format_args!("λ"),
         || states.next().unwrap(),
         |b| assert_eq!(expected.next(), Some(b)),
-    );
+        6,
+    )
+    .unwrap();
     assert_eq!(states.next(), None);
     assert_eq!(expected.next(), None);
 }
 
 #[test]
-fn stuck_port_still_attempts_output() {
-    let mut polls = 0;
-    let mut sent = None;
-    send(
-        "!",
-        || {
-            polls += 1;
-            0
-        },
-        |b| sent = Some(b),
-    );
-    assert_eq!(polls, ATTEMPTS);
-    assert_eq!(sent, Some(b'!'));
+fn stalled_writes_and_final_drain_share_the_budget() {
+    for ready in [0, LSR::THR_EMPTY.bits()] {
+        let mut polls = 0;
+        let mut sent = 0;
+        let result = send(
+            format_args!("{}{}", 1, 2),
+            || {
+                polls += 1;
+                ready
+            },
+            |_| sent += 1,
+            4,
+        );
+        assert!(result.is_err());
+        assert_eq!(polls, 4);
+        assert_eq!(sent, if ready == 0 { 0 } else { 2 });
+    }
 }

@@ -31,7 +31,7 @@ can run independently from the repository root.
 | `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
 | `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers and single CPU |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
-| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, guest output imitating success, guest trap, stalled entropy retry, unavailable console, dropped TX wakeup and log overflow |
+| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, guest output imitating success, guest trap, stalled entropy retry, unavailable console, masked TX interrupt and log overflow |
 
 The boot groups require Bash and the corresponding QEMU executable. Fault
 tests build modified images in a temporary directory and leave the checkout
@@ -80,15 +80,17 @@ binds on the bootstrap processor. The console replays all retained records,
 so a serial terminal shared with firmware can show the boot banner twice.
 
 The console runs alongside PCI startup and guest work. Its asynchronous
-writer loads a FIFO burst and waits for a transmit interrupt. The PC uses
+writer returns the number of bytes accepted by the FIFO. When the port
+cannot accept more, the writer waits for a transmit interrupt. The PC uses
 the standard COM1 or COM2 pin on the IOAPIC. Arm virt uses a GICv2 SPI
 from ACPI SPCR or the PL011 Device Tree node. Missing or unsupported
 routing leaves the log in RAM. A stalled write times out after 100 ticks.
 Other drivers and guests continue in either case.
 
-At shutdown the console has 100 ticks to finish the backlog. The kernel
-then masks UART interrupts and attempts the terminal result through the
-same reserved port with a bounded wait. Panics also use this path and
+At shutdown the console has 100 ticks to finish the backlog and drain the
+transmitter. The kernel then masks UART interrupts and sends the terminal
+result. One polling budget covers the whole result, including the wait
+for the final byte to leave the UART. Panics also use this path and
 skip output when the port is busy. A broken serial link can still
 prevent the runner from verifying the result. No log is saved to disk.
 

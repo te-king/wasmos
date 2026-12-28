@@ -53,23 +53,32 @@ pub fn emergency(args: Arguments) {
     }
 }
 
-struct Serial(&'static IrqMutex<Uart>);
-struct Writer(&'static IrqMutex<Uart>);
+struct Serial(&'static IrqMutex<Uart>, &'static Timer);
+struct Writer {
+    port: &'static IrqMutex<Uart>,
+    timer: &'static Timer,
+}
 
 impl Driver for Serial {
     const NAME: &'static str = "serial";
-    type Resources = &'static Reservation;
+    type Resources = (&'static Reservation, &'static Timer);
     type Interface = Writer;
     type Error = ErrorKind;
-    async fn start(r: Self::Resources, _: &impl kernel_devices::Timer) -> Result<Self, ErrorKind> {
+    async fn start(
+        (r, timer): Self::Resources,
+        _: &impl kernel_devices::Timer,
+    ) -> Result<Self, ErrorKind> {
         let irq = r.irq.with(Option::take).ok_or(ErrorKind::Unsupported)?;
         if !r.port.with(Uart::prepare) || !arch::route_uart(irq) {
             return Err(ErrorKind::Unsupported);
         }
-        Ok(Self(&r.port))
+        Ok(Self(&r.port, timer))
     }
     fn interface(&self) -> Writer {
-        Writer(self.0)
+        Writer {
+            port: self.0,
+            timer: self.1,
+        }
     }
 }
 
@@ -85,15 +94,24 @@ impl ErrorType for Writer {
     type Error = ErrorKind;
 }
 impl Write for Writer {
-    // Accepted bytes belong to the hardware FIFO.
+    // Only used during shutdown. Neither UART promises an IRQ when
+    // the last stop bit leaves the shift register. Sleep between checks.
     async fn flush(&mut self) -> Result<(), ErrorKind> {
-        Ok(())
+        if self
+            .timer
+            .within(DRAIN_TICKS, || self.port.with(Uart::drained))
+            .await
+        {
+            Ok(())
+        } else {
+            Err(ErrorKind::TimedOut)
+        }
     }
     async fn write(&mut self, bytes: &[u8]) -> Result<usize, ErrorKind> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        Ok(transmit(&TX, || self.0.with(|p| p.queue(bytes))).await)
+        Ok(transmit(&TX, || self.port.with(|p| p.queue(bytes))).await)
     }
 }
 
@@ -117,12 +135,16 @@ async fn pump(
     closing: &Cell<bool>,
 ) -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
     let r = UART.get().ok_or(ErrorKind::NotFound)?;
-    let (_owner, mut writer) = bind::<Serial>(r, &DeviceTimer(timer), async |_| Ok(())).await?;
+    let (_owner, mut writer) =
+        bind::<Serial>((r, timer), &DeviceTimer(timer), async |_| Ok(())).await?;
     let mut cursor = Cursor::default();
     let mut first = true;
     loop {
         let record = match HISTORY.read(&mut cursor) {
-            Ok(None) if closing.get() => return Ok(()),
+            Ok(None) if closing.get() => {
+                writer.flush().await?;
+                return Ok(());
+            }
             Ok(None) => {
                 NEW_RECORD.wait().await;
                 continue;

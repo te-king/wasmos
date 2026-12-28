@@ -27,8 +27,9 @@ expect_failure() {
 }
 
 # Console availability is independent of the workload verdict. Without
-# a route, or with the first IRQ acknowledged but never delivered to the
-# writer, normal output must stop. Emergency framing still has to work.
+# a route, or with the IOAPIC pin left masked so the first TX interrupt
+# never reaches the writer, normal output must stop. Emergency framing
+# still has to work.
 expect_console_loss() {
     boot 2
     test "$(grep -c $'\x1e' "$log")" = 1
@@ -40,10 +41,9 @@ sed 's/reserve(port, board.uart_irq)/reserve(port, None)/' "$arch/boot.rs" > "$s
 expect_console_loss
 cp "$arch/boot.rs" "$scratch/$arch/"
 
-console=crates/kernel/src/console.rs
-sed 's/TX.raise()/core::hint::spin_loop()/' "$console" > "$scratch/$console"
+sed '/apic.enable_irq(irq);/d' "$arch/int.rs" > "$scratch/$arch/int.rs"
 expect_console_loss
-cp "$console" "$scratch/$console"
+cp "$arch/int.rs" "$scratch/$arch/"
 
 # Overwrite the oldest boot records before a console subscribes. The
 # reader must report the gap, deliver the tail, then follow live records.
