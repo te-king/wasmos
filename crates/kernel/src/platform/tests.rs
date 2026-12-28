@@ -410,3 +410,36 @@ fn missing_or_invalid_serial_irq_keeps_the_emergency_uart() {
         assert!(dtb(&bytes).unwrap().0.uart_irq.is_none());
     }
 }
+
+#[test]
+fn madt_rejects_malformed_tails_after_valid_controllers() {
+    let bytes = image();
+    let mut tables = acpi(&bytes).unwrap();
+    let madt = tables.madt.unwrap();
+    // CPU and distributor are already present. The MSI frame is optional.
+    tables.madt = Some(&madt[..148]);
+    assert!(Virt::from_acpi(&tables).is_some());
+    for end in 149..madt.len() {
+        tables.madt = Some(&madt[..end]);
+        assert!(Virt::from_acpi(&tables).is_none());
+    }
+}
+
+#[test]
+fn madt_checks_lengths_even_for_unknown_entries() {
+    use super::acpi::walk_madt;
+    let mut madt = [0; 48];
+    madt[44..].copy_from_slice(&[255, 2, 254, 2]);
+    let mut types = Vec::new();
+    walk_madt(&madt, |entry| {
+        types.push(entry[0]);
+        Some(())
+    })
+    .unwrap();
+    assert_eq!(types, [255, 254]);
+    assert!(walk_madt(&madt[..43], |_| Some(())).is_none());
+    for len in [0, 1, 3, 255] {
+        madt[47] = len;
+        assert!(walk_madt(&madt, |_| Some(())).is_none());
+    }
+}

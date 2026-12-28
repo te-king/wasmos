@@ -40,27 +40,20 @@ mod pc {
     /// QEMU PC and q35 wire COM1/2 directly to ISA IRQ 4/3. Refuse
     /// overrides and unfamiliar controllers instead of guessing a route.
     pub(super) fn route(madt: &[u8], port: u16) -> Option<u32> {
-        use super::acpi::word;
-        use ::acpi::sdt::madt::{InterruptSourceOverrideEntry, IoApicEntry, Madt};
+        use super::acpi::{walk_madt, word};
+        use ::acpi::sdt::madt::{InterruptSourceOverrideEntry, IoApicEntry};
         use core::mem::offset_of;
         let pin = match port {
             0x3f8 => 4,
             0x2f8 => 3,
             _ => return None,
         };
-        let mut entries = madt.get(size_of::<Madt>()..)?;
         let mut found = false;
-        while !entries.is_empty() {
-            let len = *entries.get(1)? as usize;
-            if len < 2 {
-                return None;
-            }
-            let (entry, rest) = entries.split_at_checked(len)?;
-            entries = rest;
+        walk_madt(madt, |entry| {
             match entry[0] {
                 1 => {
                     if found
-                        || len != size_of::<IoApicEntry>()
+                        || entry.len() != size_of::<IoApicEntry>()
                         || word(entry, offset_of!(IoApicEntry, io_apic_address))? != 0xfec0_0000
                         || word(entry, offset_of!(IoApicEntry, global_system_interrupt_base))? != 0
                     {
@@ -68,7 +61,7 @@ mod pc {
                     }
                     found = true;
                 }
-                2 if len != size_of::<InterruptSourceOverrideEntry>()
+                2 if entry.len() != size_of::<InterruptSourceOverrideEntry>()
                     || entry[3] == pin
                     || word(entry, 4)? == u32::from(pin) =>
                 {
@@ -76,7 +69,8 @@ mod pc {
                 }
                 _ => {}
             }
-        }
+            Some(())
+        })?;
         found.then_some(pin.into())
     }
 
