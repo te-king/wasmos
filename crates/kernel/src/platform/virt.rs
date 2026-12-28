@@ -122,10 +122,10 @@ impl Virt {
     }
 
     pub(super) fn from_acpi(tables: &super::acpi::Acpi<'_>) -> Option<Self> {
-        use super::acpi::{address, word};
+        use super::acpi::{address, walk_madt, word};
         use ::acpi::sdt::{
             fadt::Fadt,
-            madt::{GicMsiFrameEntry, GiccEntry, GicdEntry, Madt},
+            madt::{GicMsiFrameEntry, GiccEntry, GicdEntry},
             spcr::{Spcr, SpcrInterfaceType, SpcrInterruptType},
         };
         use core::mem::{offset_of, size_of};
@@ -135,7 +135,6 @@ impl Virt {
         };
         // ACPI GTDT, Virtual Timer GSIV. GIC private interrupts start at 16.
         let ppi = word(tables.gtdt?, 64)?.checked_sub(16)?;
-        let mut entries = tables.madt?.get(size_of::<Madt>()..)?;
         let (mut cpu, mut distributor) = (None, None);
         let mut frame = None;
         // FADT Arm boot flags 0 and 1 specify PSCI via HVC. The
@@ -148,16 +147,10 @@ impl Virt {
             })
             .filter(|flags| flags[0] & 3 == 3)
             .map(|_| Processors::default());
-        while !entries.is_empty() {
-            let len = usize::from(*entries.get(1)?);
-            if len < 2 {
-                return None;
-            }
-            let (entry, rest) = entries.split_at_checked(len)?;
-            entries = rest;
+        walk_madt(tables.madt?, |entry| {
             match entry[0] {
                 11 if word(entry, offset_of!(GiccEntry, flags))? & 1 != 0 => {
-                    processors = processors.and_then(|mut list| {
+                    processors = processors.take().and_then(|mut list| {
                         list.add(address(entry, offset_of!(GiccEntry, mpidr))? as u64)?;
                         Some(list)
                     });
@@ -183,7 +176,8 @@ impl Virt {
                 }
                 _ => {}
             }
-        }
+            Some(())
+        })?;
         let mut board = Self::new(uart, distributor?, cpu?, ppi)?;
         board.uart_irq = tables.spcr.and_then(|data| {
             if *data.get(offset_of!(Spcr, interrupt_type))? != SpcrInterruptType::ARMH_GIC.bits() {

@@ -7,6 +7,7 @@ use acpi::{
     rsdp::Rsdp,
     sdt::{
         SdtHeader, Signature,
+        madt::Madt,
         mcfg::{Mcfg, McfgEntry},
         spcr::{Spcr, SpcrInterfaceType},
     },
@@ -33,6 +34,20 @@ pub(super) fn word(bytes: &[u8], offset: usize) -> Option<u32> {
 
 pub(super) fn address(bytes: &[u8], offset: usize) -> Option<usize> {
     Some(usize::from_le_bytes(*bytes.get(offset..)?.first_chunk()?))
+}
+
+/// Check each entry before exposing it, including unknown types. A malformed
+/// tail must invalidate the route even if we already found its controller.
+pub(super) fn walk_madt(madt: &[u8], mut visit: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
+    let mut entries = madt.get(size_of::<Madt>()..)?;
+    while !entries.is_empty() {
+        let len = usize::from(*entries.get(1)?);
+        if len < 2 {
+            return None;
+        }
+        visit(entries.split_off(..len)?)?;
+    }
+    Some(())
 }
 
 impl<'a> Acpi<'a> {
