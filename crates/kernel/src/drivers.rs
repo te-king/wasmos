@@ -15,8 +15,7 @@ pub type Reader = core::convert::Infallible;
 
 #[derive(Default)]
 pub struct Capabilities {
-    #[cfg(feature = "virtio-rng")]
-    entropy: Option<Reader>,
+    pub(super) entropy: Option<Reader>,
 }
 
 impl driver::Publish<()> for Capabilities {
@@ -32,20 +31,6 @@ impl driver::Publish<Reader> for Capabilities {
             entropy: Some(reader),
         }
     }
-}
-
-#[cfg(not(feature = "virtio-rng"))]
-pub fn entropy(_: &Devices<Capabilities>) -> Option<(pci::Address, Reader)> {
-    None
-}
-
-#[cfg(feature = "virtio-rng")]
-pub fn entropy(devices: &Devices<Capabilities>) -> Option<(pci::Address, Reader)> {
-    devices
-        .interfaces()
-        .filter_map(|(address, caps)| Some((address, caps.entropy.as_ref()?)))
-        .min_by_key(|(address, _)| *address)
-        .map(|(address, reader)| (address, reader.clone()))
 }
 
 pub(super) struct DeviceTimer(pub(super) &'static Timer);

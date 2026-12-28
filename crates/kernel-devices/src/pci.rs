@@ -24,6 +24,9 @@ use thiserror::Error;
 
 use crate::{Dma, Platform};
 
+/// Vendor and device numbers, in configuration register order.
+pub type DeviceId = (u16, u16);
+
 /// The right to look for PCI devices. There's only one per platform, so each
 /// device is only found once.
 pub struct PciRoot(&'static dyn Platform);
@@ -160,7 +163,7 @@ pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
 
 impl Found {
     /// The vendor's and device's numbers.
-    pub fn id(&self) -> (u16, u16) {
+    pub fn id(&self) -> DeviceId {
         (self.identity.vendor, self.identity.device)
     }
 
@@ -217,7 +220,7 @@ struct MsixEntry {
 
 impl Function {
     /// The claimed function's vendor and device numbers.
-    pub fn id(&self) -> (u16, u16) {
+    pub fn id(&self) -> DeviceId {
         let id = self.config(ID);
         (id as u16, (id >> 16) as u16)
     }

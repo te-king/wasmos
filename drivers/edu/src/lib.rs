@@ -5,14 +5,15 @@
 
 use kernel_devices::{
     Timer,
-    pci::{self, Found, Function, driver::Driver},
+    pci::{
+        self, DeviceId, Function,
+        driver::{Driver, PciDriver},
+    },
 };
 use safe_mmio::{
     UniqueMmioPointer, field,
     fields::{ReadPure, ReadPureWrite},
 };
-
-const ID: (u16, u16) = (0x1234, 0x11e8);
 
 #[repr(C)]
 struct Registers {
@@ -40,9 +41,9 @@ pub struct Edu {
     version: (u8, u8),
 }
 
-impl kernel_devices::pci::driver::PciDriver for Edu {
-    fn supports(found: &Found) -> bool {
-        found.id() == ID
+impl PciDriver for Edu {
+    fn supports(id: DeviceId) -> bool {
+        id == (0x1234, 0x11e8)
     }
 }
 
@@ -56,7 +57,7 @@ impl Driver for Edu {
     fn interface(&self) -> Self::Interface {}
 
     async fn start(mut function: Function, _: &impl Timer) -> Result<Self, Error> {
-        if function.id() != ID {
+        if !Self::supports(function.id()) {
             return Err(Error::WrongDevice);
         }
         // SAFETY: On EDU the first eight bytes of BAR 0 contain only the
