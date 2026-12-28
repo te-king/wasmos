@@ -1,190 +1,133 @@
-//! Processor exceptions.
-//!
-//! A breakpoint is logged and resumed. Every other exception is a bug the
-//! kernel can't recover from: its handler turns what the processor reports
-//! into a [`Fault`] and panics with it.
+//! Processor exceptions. Only breakpoints return to the interrupted code.
 
 use core::fmt;
-
 use x86_64::{
     registers::control::Cr2,
     structures::idt::{
-        Entry, EntryOptions, HandlerFuncType, InterruptDescriptorTable, InterruptStackFrame,
-        PageFaultErrorCode,
+        Entry, ExceptionVector, InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
     },
 };
 
-use super::{
-    cpu::Local,
-    gdt::{self, InterruptStack},
-};
+use super::{cpu::Local, gdt::InterruptStack};
 use crate::logln;
 
-/// An exception the kernel can't recover from, as plain data.
-struct Fault {
-    name: &'static str,
-    frame: InterruptStackFrame,
-    cause: Cause,
-}
+pub(super) fn table() -> InterruptDescriptorTable {
+    let mut idt = InterruptDescriptorTable::new();
+    x86_64::set_general_handler!(&mut idt, dispatch, 0..32);
+    // The macro also installs the obsolete coprocessor segment overrun.
+    idt[9] = Entry::missing();
 
-/// What the processor reported beyond the interrupted state.
-enum Cause {
-    Unknown,
-    /// An error code, whose meaning depends on the exception. For segment
-    /// and table faults it's the selector involved.
-    ErrorCode(u64),
-    /// The address the processor failed to access (CR2), and why.
-    PageFault {
-        address: u64,
-        code: PageFaultErrorCode,
-    },
-    /// A double fault's error code is always zero, but CR2 still holds the
-    /// last page fault's address, which is the culprit when the double
-    /// fault came from overflowing a stack.
-    DoubleFault {
-        last_page_fault: u64,
-    },
-}
-
-impl fmt::Display for Fault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rip = self.frame.instruction_pointer.as_u64();
-        write!(f, "{} at {rip:#x}", self.name)?;
-        match self.cause {
-            Cause::Unknown => Ok(()),
-            Cause::ErrorCode(code) => write!(f, ", error code {code:#x}"),
-            Cause::PageFault { address, code } => {
-                write!(f, ", accessing {address:#x} ({code:?})")
-            }
-            Cause::DoubleFault { last_page_fault } => {
-                write!(f, ", last page fault at {last_page_fault:#x}")
-            }
-        }?;
-        write!(f, "\n{:#?}", self.frame)
+    // Replace the three gates that require a stack switch. Setting a handler
+    // resets its options, so assign the IST slots last.
+    // SAFETY: Each non-nesting exception has its own stack in every CPU's TSS.
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault)
+            .set_stack_index(InterruptStack::DoubleFault.index());
+        idt.non_maskable_interrupt
+            .set_handler_fn(nmi)
+            .set_stack_index(InterruptStack::NonMaskable.index());
+        idt.machine_check
+            .set_handler_fn(machine_check)
+            .set_stack_index(InterruptStack::MachineCheck.index());
     }
-}
-
-/// Panics with the [`Fault`] the processor reported, naming the processor
-/// it happened on.
-fn fatal(name: &'static str, frame: InterruptStackFrame, cause: Cause) -> ! {
-    let fault = Fault { name, frame, cause };
-    // SAFETY: The interrupt table is only loaded after `cpu::init` (see
-    // `boot::Heap::init_cpu`).
-    let id = unsafe { Local::assume() }.id();
-    panic!("cpu {id}: {fault}")
-}
-
-/// Defines the interrupt table from one list of every exception, in table
-/// order. Each names its table entry and handler (they share a name), how
-/// the handler comes about, and optionally the interrupt stack it runs on:
-///
-/// - `fatal entry: "name"`: generated, panicking with a [`Fault`].
-/// - `fatal_code entry: "name"`: the same, for an exception with an error
-///   code.
-/// - `diverging entry: "name"`: the same, for an exception the processor
-///   can't return from.
-/// - `custom entry`: written out below.
-macro_rules! exceptions {
-    ($($kind:ident $entry:ident $(: $name:literal)? $(on $stack:ident)?,)*) => {
-        $(exception_handler!($kind $entry $($name)?);)*
-
-        /// An interrupt table with a handler for every exception.
-        pub fn table() -> InterruptDescriptorTable {
-            let mut idt = InterruptDescriptorTable::new();
-            $(set_gate!(idt, $entry $(, $stack)?);)*
-            idt
-        }
-    };
-}
-
-/// One exception's handler, for [`exceptions!`].
-macro_rules! exception_handler {
-    (fatal $entry:ident $name:literal) => {
-        extern "x86-interrupt" fn $entry(frame: InterruptStackFrame) {
-            fatal($name, frame, Cause::Unknown)
-        }
-    };
-    (fatal_code $entry:ident $name:literal) => {
-        extern "x86-interrupt" fn $entry(frame: InterruptStackFrame, code: u64) {
-            fatal($name, frame, Cause::ErrorCode(code))
-        }
-    };
-    (diverging $entry:ident $name:literal) => {
-        extern "x86-interrupt" fn $entry(frame: InterruptStackFrame) -> ! {
-            fatal($name, frame, Cause::Unknown)
-        }
-    };
-    (custom $entry:ident) => {};
-}
-
-/// One entry of the interrupt table, for [`exceptions!`].
-macro_rules! set_gate {
-    ($idt:ident, $entry:ident) => {
-        gate(&mut $idt.$entry, $entry)
-    };
-    ($idt:ident, $entry:ident, $stack:ident) => {
-        gate_on(&mut $idt.$entry, $entry, InterruptStack::$stack)
-    };
-}
-
-exceptions! {
-    fatal divide_error: "divide error",
-    fatal debug: "debug exception",
-    fatal non_maskable_interrupt: "non-maskable interrupt" on NonMaskable,
-    custom breakpoint,
-    fatal overflow: "overflow",
-    fatal bound_range_exceeded: "bound range exceeded",
-    fatal invalid_opcode: "invalid opcode",
-    fatal device_not_available: "device not available",
-    custom double_fault on DoubleFault,
-    fatal_code invalid_tss: "invalid TSS",
-    fatal_code segment_not_present: "segment not present",
-    fatal_code stack_segment_fault: "stack-segment fault",
-    fatal_code general_protection_fault: "general protection fault",
-    custom page_fault,
-    fatal x87_floating_point: "x87 floating-point exception",
-    fatal_code alignment_check: "alignment check",
-    diverging machine_check: "machine check" on MachineCheck,
-    fatal simd_floating_point: "SIMD floating-point exception",
-    fatal virtualization: "virtualization exception",
-    fatal_code cp_protection_exception: "control protection exception",
-    fatal hv_injection_exception: "hypervisor injection exception",
-    fatal_code vmm_communication_exception: "VMM communication exception",
-    fatal_code security_exception: "security exception",
-}
-
-extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
-    let address = Cr2::read_raw();
-    fatal("page fault", frame, Cause::PageFault { address, code })
+    idt
 }
 
 extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _: u64) -> ! {
-    let last_page_fault = Cr2::read_raw();
+    // A stack overflow can fault again while delivering the first page fault.
+    let address = Cr2::read_raw();
     fatal(
         "double fault",
         frame,
-        Cause::DoubleFault { last_page_fault },
+        format_args!(", last page fault at {address:#x}"),
     )
 }
 
-extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
-    logln!("EXCEPTION: BREAKPOINT\n{frame:#?}");
+extern "x86-interrupt" fn nmi(frame: InterruptStackFrame) {
+    fatal("non-maskable interrupt", frame, format_args!(""))
 }
 
-/// Sets `entry`'s handler, to run in the kernel's code segment.
-pub fn gate<F: HandlerFuncType>(entry: &mut Entry<F>, handler: F) -> &mut EntryOptions {
-    // SAFETY: `KERNEL_CODE` is the kernel's 64-bit code segment in every
-    // processor's descriptor table.
-    unsafe {
-        entry
-            .set_handler_fn(handler)
-            .set_code_selector(gdt::KERNEL_CODE)
+extern "x86-interrupt" fn machine_check(frame: InterruptStackFrame) -> ! {
+    fatal("machine check", frame, format_args!(""))
+}
+
+fn dispatch(frame: InterruptStackFrame, vector: u8, code: Option<u64>) {
+    use ExceptionVector::*;
+
+    let name = match ExceptionVector::try_from(vector) {
+        Ok(Breakpoint) => {
+            logln!("EXCEPTION: BREAKPOINT\n{frame:#?}");
+            return;
+        }
+        Ok(Page) => {
+            let address = Cr2::read_raw();
+            let flags = PageFaultErrorCode::from_bits_retain(code.expect("page fault error code"));
+            fatal(
+                "page fault",
+                frame,
+                format_args!(", accessing {address:#x} ({flags:?})"),
+            )
+        }
+        Ok(Division) => "divide error",
+        Ok(Debug) => "debug exception",
+        Ok(Overflow) => "overflow",
+        Ok(BoundRange) => "bound range exceeded",
+        Ok(InvalidOpcode) => "invalid opcode",
+        Ok(DeviceNotAvailable) => "device not available",
+        Ok(InvalidTss) => "invalid TSS",
+        Ok(SegmentNotPresent) => "segment not present",
+        Ok(Stack) => "stack-segment fault",
+        Ok(GeneralProtection) => "general protection fault",
+        Ok(X87FloatingPoint) => "x87 floating-point exception",
+        Ok(AlignmentCheck) => "alignment check",
+        Ok(SimdFloatingPoint) => "SIMD floating-point exception",
+        Ok(Virtualization) => "virtualization exception",
+        Ok(ControlProtection) => "control protection exception",
+        Ok(HypervisorInjection) => "hypervisor injection exception",
+        Ok(VmmCommunication) => "VMM communication exception",
+        Ok(Security) => "security exception",
+        _ => fatal(
+            "unexpected exception",
+            frame,
+            format_args!(", vector {vector}"),
+        ),
+    };
+    match code {
+        Some(code) => fatal(name, frame, format_args!(", error code {code:#x}")),
+        None => fatal(name, frame, format_args!("")),
     }
 }
 
-/// Like [`gate`], with the handler on its own interrupt stack.
-fn gate_on<F: HandlerFuncType>(entry: &mut Entry<F>, handler: F, stack: InterruptStack) {
-    // SAFETY: Each `InterruptStack` serves one exception, which doesn't
-    // nest, so the handler never finds its stack in use.
-    unsafe { gate(entry, handler).set_stack_index(stack.index()) };
+fn fatal(name: &str, frame: InterruptStackFrame, detail: fmt::Arguments<'_>) -> ! {
+    // SAFETY: Every CPU installs its local block before loading the IDT.
+    let id = unsafe { Local::assume() }.id();
+    let rip = frame.instruction_pointer.as_u64();
+    panic!("cpu {id}: {name} at {rip:#x}{detail}\n{frame:#?}")
+}
+
+#[test]
+fn exception_gates_use_the_current_code_segment_and_only_three_ist_slots() {
+    use x86_64::registers::segmentation::{CS, Segment};
+
+    // Inspect the hardware encoding without loading the table. Entry options
+    // are private, and the IDT index operator rejects error-code vectors.
+    // SAFETY: The repr(C) IDT contains 256 fully initialized 16-byte gates
+    // with no padding. All bit patterns are valid u16 values.
+    let gates: [[u16; 8]; 256] = unsafe { core::mem::transmute(table()) };
+    for (vector, gate) in gates.iter().enumerate() {
+        let present = matches!(vector, 0..=8 | 10..=14 | 16..=21 | 28..=30);
+        assert_eq!(gate[2] & 0x8000 != 0, present, "vector {vector}");
+        if present {
+            assert_eq!(gate[1], CS::get_reg().0, "vector {vector}");
+            // Hardware numbers IST slots from one. Zero keeps the current stack.
+            let ist = match vector {
+                8 => 1,
+                2 => 2,
+                18 => 3,
+                _ => 0,
+            };
+            assert_eq!(gate[2], 0x8e00 | ist, "vector {vector}");
+        }
+    }
 }

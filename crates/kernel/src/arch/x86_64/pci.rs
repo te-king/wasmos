@@ -19,10 +19,7 @@ use x86_64::{
     structures::idt::{InterruptDescriptorTable, InterruptStackFrame},
 };
 
-use super::{
-    exception,
-    int::{WakeTarget, serve},
-};
+use super::int::{WakeTarget, serve};
 
 /// This machine's PCI devices, all of which interrupt one processor.
 pub struct Pci {
@@ -110,7 +107,7 @@ pub fn install_gates(idt: &mut InterruptDescriptorTable) {
     let handlers: [extern "x86-interrupt" fn(InterruptStackFrame); VECTORS] =
         handlers!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
     for (vector, handler) in (FIRST_VECTOR..).zip(handlers) {
-        exception::gate(&mut idt[vector], handler);
+        idt[vector].set_handler_fn(handler);
     }
 }
 

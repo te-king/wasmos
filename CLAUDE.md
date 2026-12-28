@@ -123,9 +123,10 @@ run(local, async move {
 - The block's contents need not be `Send`/`Sync`. The LAPIC handle (x2apic's `LocalApic` is deliberately `!Send`) lives there.
 
 ### Descriptor tables and exceptions (`gdt.rs`, `exception.rs`)
-- The kernel owns its GDT; nothing uses the firmware's after `init_cpu`. Every processor has its own table (for its own TSS), but all start with the same `SEGMENTS`, built with `from_raw_entries`, so `KERNEL_CODE`/`KERNEL_DATA` mean the same thing everywhere. IDT entries name `KERNEL_CODE` explicitly (`exception::gate`) rather than copying whatever CS holds.
+- The kernel owns its GDT; nothing uses the firmware's after `init_cpu`. Every processor has its own table (for its own TSS), but all start with the same `SEGMENTS`, built with `from_raw_entries`, so `KERNEL_CODE`/`KERNEL_DATA` mean the same thing everywhere. The `x86_64` crate copies the current CS into each IDT entry. Build the shared IDT only after `gdt::load_own` and check that CS matches `KERNEL_CODE` first.
 - Double fault, NMI and machine check each run on their own 32 KiB interrupt stack (`gdt::InterruptStack`), so a double fault from a bad stack pointer is reported instead of triple faulting. The TSS must be loaded before the IDT, which `init_cpu` does in that order, in one step.
-- A breakpoint logs and resumes. Every other exception becomes a `Fault` (plain data with a `Display` impl) and panics as `cpu N: <fault> at <rip>`, with CR2 and the error code where the processor gives them. The `exceptions!` list in `exception.rs` is the one place that names every exception: it generates the plain handlers and the whole IDT wiring, including which exceptions get their own interrupt stack.
+- `x86_64::set_general_handler!` supplies the exception stubs for vectors 0 through 31. Keep obsolete vector 9 absent and install the three dedicated stack handlers last because `set_handler_fn` resets the stack selection. Leave the higher vectors to the APIC and PCI code.
+- A breakpoint logs and resumes. Other exceptions panic as `cpu N: <fault> at <rip>` with the frame, error code and CR2 where applicable. The host test checks the encoded gates. Run `scripts/check faults` to exercise breakpoint return and fatal exceptions on QEMU.
 
 ### Interrupts and async
 - Handlers (`int.rs`) do the minimum: record the event and wake a waker, inside `serve`, which sends the EOI afterwards. The spurious handler must not EOI, so it doesn't use it.
