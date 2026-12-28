@@ -14,6 +14,9 @@ use kernel_log::{Cursor, Lost};
 use kernel_time::Timer;
 use spin::Once;
 
+// Nominally one second. The shutdown budget covers the entire backlog.
+const DRAIN_TICKS: u64 = 100;
+
 struct Reservation {
     port: IrqMutex<Uart>,
     irq: IrqMutex<Option<u32>>,
@@ -129,7 +132,7 @@ async fn pump(
             }
             Ok::<_, ErrorKind>(())
         };
-        match select(send, timer.sleep(100)).await {
+        match select(send, timer.sleep(DRAIN_TICKS)).await {
             Either::First(result) => result?,
             Either::Second(()) => return Err(ErrorKind::TimedOut.into()),
         }
@@ -157,7 +160,7 @@ pub async fn run<T>(timer: &'static Timer, work: impl Future<Output = T>) -> T {
         Either::Second(result) => {
             closing.set(true);
             notify();
-            match select(service, timer.sleep(100)).await {
+            match select(service, timer.sleep(DRAIN_TICKS)).await {
                 Either::First(Ok(())) => {}
                 Either::First(Err(err)) => ::log::warn!("console offline: {err}"),
                 Either::Second(()) => ::log::warn!("console drain timed out"),
