@@ -96,7 +96,7 @@ impl Pci {
             used: AtomicUsize::new(0),
         }));
         // SAFETY: This is the sole root for the firmware-assigned devices.
-        let root = unsafe { PciRoot::new(host) };
+        let root = unsafe { PciRoot::new(host, ecam.buses()) };
         Some((host, root))
     }
 

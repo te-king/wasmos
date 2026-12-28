@@ -1,7 +1,7 @@
 //! Claims a fake PCI function, on the host.
 
 use std::{
-    ops::Range,
+    ops::{Range, RangeInclusive},
     pin::pin,
     ptr::NonNull,
     sync::{
@@ -39,6 +39,7 @@ const MESSAGE: Message = Message {
 /// A machine with one configurable PCI function.
 struct Fake {
     location: Address,
+    buses: RangeInclusive<u8>,
     config: Mutex<[u32; 64]>,
     memory: [AtomicU32; MEMORY_LEN as usize / 4],
     signal: &'static IrqSignal,
@@ -53,6 +54,14 @@ impl Fake {
     }
 
     fn at(location: Address, extra: &[(usize, u32)]) -> &'static Self {
+        Self::on_buses(location, extra, 0..=u8::MAX)
+    }
+
+    fn on_buses(
+        location: Address,
+        extra: &[(usize, u32)],
+        buses: RangeInclusive<u8>,
+    ) -> &'static Self {
         let mut config = [0; 64];
         config[0] = 0x1044_1AF4;
         // As the firmware may leave it: running.
@@ -64,6 +73,7 @@ impl Fake {
         }
         Box::leak(Box::new(Fake {
             location,
+            buses,
             config: Mutex::new(config),
             memory: [const { AtomicU32::new(0) }; _],
             signal: Box::leak(Box::new(IrqSignal::new())),
@@ -73,7 +83,7 @@ impl Fake {
 
     fn claim(&'static self) -> Function {
         // SAFETY: Each test makes one root for its own machine.
-        let root = unsafe { PciRoot::new(self) };
+        let root = unsafe { PciRoot::new(self, self.buses.clone()) };
         pci::enumerate(root).next().unwrap().claim()
     }
 
@@ -90,6 +100,10 @@ impl Fake {
 // uses process addresses for DMA and signals only its own interrupt.
 unsafe impl Platform for Fake {
     fn config_read(&self, address: Address, offset: u8) -> u32 {
+        assert!(
+            self.buses.contains(&address.bus()),
+            "outside the host window: {address}"
+        );
         if address == self.location {
             return self.config(offset.into());
         }
@@ -205,10 +219,27 @@ fn read_only_scan_respects_the_bus_range_and_function_zero() {
 }
 
 #[test]
+fn claimable_and_read_only_scans_respect_the_same_nonzero_window() {
+    let buses = 0x42..=0x43;
+    let fake = Fake::on_buses(Address::new(0, 0x43, 31, 7), &[], buses.clone());
+    let expected: Vec<_> = pci::scan(buses.clone(), |a, o| fake.config_read(a, o))
+        .map(|id| id.to_string())
+        .collect();
+    assert_eq!(
+        expected,
+        ["0000:43:1f.0 8086:1234", "0000:43:1f.7 1af4:1044"]
+    );
+    // SAFETY: The read-only scan is complete and this fake has no other root.
+    let root = unsafe { PciRoot::new(fake, buses) };
+    let found: Vec<_> = pci::enumerate(root).map(|f| f.to_string()).collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
 fn enumeration_and_claim_preserve_the_last_multifunction_address() {
     let fake = Fake::at(pci_types::PciAddress::new(0, 0xff, 31, 7), &[]);
     // SAFETY: This is the only root for this machine.
-    let root = unsafe { PciRoot::new(fake) };
+    let root = unsafe { PciRoot::new(fake, fake.buses.clone()) };
     let mut found = pci::enumerate(root);
     assert_eq!(found.next().unwrap().to_string(), "0000:ff:1f.0 8086:1234");
     let last = found.next().unwrap();
@@ -249,7 +280,7 @@ fn toggling_dma_changes_only_the_bus_master_bit() {
 fn claiming_stops_dma_and_leaves_the_bars_as_they_were() {
     let fake = Fake::new(&[]);
     // SAFETY: This is the only root for this machine.
-    let root = unsafe { PciRoot::new(fake) };
+    let root = unsafe { PciRoot::new(fake, fake.buses.clone()) };
     let mut found = pci::enumerate(root);
     let _function = found.next().unwrap().claim();
     assert!(found.next().is_none());
@@ -787,7 +818,7 @@ mod binding {
 
     fn discover(fake: &'static Fake) -> pci::Found {
         // SAFETY: Each call below uses a fresh fake with its own registers.
-        let root = unsafe { PciRoot::new(fake) };
+        let root = unsafe { PciRoot::new(fake, fake.buses.clone()) };
         pci::enumerate(root).next().unwrap()
     }
 
