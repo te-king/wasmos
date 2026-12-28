@@ -1,0 +1,58 @@
+extern crate std;
+use super::*;
+use std::{format, thread};
+
+fn entry(n: usize) -> Record {
+    Record::new(Level::Info, "test", format_args!("{n}"))
+}
+
+#[test]
+fn readers_replay_and_lag_independently() {
+    let log = History::<2>::new();
+    let mut slow = Cursor::default();
+    log.append(entry(0));
+    let mut live = log.tail();
+    for n in 1..5 {
+        log.append(entry(n));
+        let r = log.read(&mut live).unwrap().unwrap();
+        assert_eq!(r.sequence, n as u64);
+        assert_eq!(r.message.as_str(), format!("{n}"));
+    }
+    assert_eq!(log.read(&mut slow).unwrap_err(), Lost(3));
+    for seq in [3, 4] {
+        assert_eq!(log.read(&mut slow).unwrap().unwrap().sequence, seq);
+    }
+    assert!(log.read(&mut live).unwrap().is_none());
+}
+
+#[test]
+fn overflow_preserves_utf8_and_marks_truncation() {
+    let input = format!("{}🦀", "x".repeat(1023));
+    let r = Record::new(Level::Warn, "warn", format_args!("{input}"));
+    assert_eq!(r.message.len(), 1023);
+    assert!(format!("{r}").ends_with(" [truncated]\n"));
+    let exact = "λ".repeat(512);
+    assert!(!Record::new(Level::Info, "ok", format_args!("{exact}")).truncated);
+}
+
+#[test]
+fn concurrent_producers_publish_whole_records() {
+    let log = History::<8>::new();
+    thread::scope(|scope| {
+        for id in 0..4 {
+            let log = &log;
+            scope.spawn(move || {
+                for _ in 0..100 {
+                    log.append(entry(id));
+                }
+            });
+        }
+    });
+    let mut c = Cursor::default();
+    assert_eq!(log.read(&mut c).unwrap_err(), Lost(392));
+    for seq in 392..400 {
+        let r = log.read(&mut c).unwrap().unwrap();
+        assert_eq!(r.sequence, seq);
+        assert!(r.message.parse::<usize>().unwrap() < 4);
+    }
+}

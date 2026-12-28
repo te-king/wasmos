@@ -21,7 +21,7 @@ impl Completed {
             remote: self.remote,
         };
         // The last guest print need not have ended with a newline.
-        crate::logln!("\n{result}");
+        crate::log::terminal(format_args!("\n{result}\n"));
     }
 }
 

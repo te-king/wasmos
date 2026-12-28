@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 host() {
     local libs=(-p virtqueue -p kernel-interrupts -p kernel-devices -p 'driver-*'
-                -p kernel-time -p kernel-runtime -p kernel-wasm)
+                -p kernel-log -p kernel-time -p kernel-runtime -p kernel-wasm)
     cargo fmt --all --check
     cargo clippy --locked -p kernel --tests -- -D warnings
     for arch in x86_64 aarch64; do

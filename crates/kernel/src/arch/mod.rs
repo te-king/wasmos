@@ -38,7 +38,7 @@ mod imp;
 compile_error!("unsupported kernel architecture");
 
 pub use imp::{Console, EmergencyConsole, WakeTarget, disable_interrupts, wake};
-pub(crate) use imp::{early_init, start};
+pub(crate) use imp::{early_init, hardware_id, start};
 
 /// A processor's logical index: the bootstrap processor is 0, and the
 /// application processors follow in the order the firmware lists them.

@@ -8,7 +8,7 @@ use x86_64::instructions::{hlt, interrupts};
 
 #[cfg(debug_assertions)]
 use super::critical;
-use crate::{kernel_main, log, logln, work};
+use crate::{kernel_main, log, work};
 
 mod boot;
 mod cpu;
@@ -112,7 +112,10 @@ fn finish(result: Result<crate::run::Completed, impl Display>) -> ! {
             uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
         }
         Err(err) => {
-            logln!("kernel: {err}\n{}", wasmos_abi::boot::FAILED);
+            log::terminal(format_args!(
+                "kernel: {err}\n{}\n",
+                wasmos_abi::boot::FAILED
+            ));
             fail()
         }
     }
@@ -135,5 +138,15 @@ fn halt() -> ! {
     // An NMI can still wake it.
     loop {
         hlt();
+    }
+}
+
+/// Hardware identifier available before GS and the heap are installed.
+pub(crate) fn hardware_id() -> u64 {
+    use core::arch::x86_64::__cpuid;
+    if __cpuid(0).eax >= 0xb && __cpuid(0xb).ebx != 0 {
+        __cpuid(0xb).edx.into()
+    } else {
+        (__cpuid(1).ebx >> 24).into()
     }
 }

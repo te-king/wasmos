@@ -10,6 +10,7 @@ members = [
     "crates/kernel",
     "crates/kernel-devices",
     "crates/kernel-interrupts",
+    "crates/kernel-log",
     "crates/kernel-runtime",
     "crates/kernel-time",
     "crates/kernel-wasm",

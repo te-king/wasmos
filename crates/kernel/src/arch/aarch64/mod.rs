@@ -34,7 +34,9 @@ impl WakeTarget {
     }
 }
 
-fn affinity() -> u64 {
+pub(crate) use affinity as hardware_id;
+
+pub(crate) fn affinity() -> u64 {
     MPIDR_EL1.get() & crate::platform::AFFINITY
 }
 

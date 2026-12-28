@@ -24,6 +24,8 @@ futures-channel = { version = "0.3.34", default-features = false, features = ["a
 futures-util = { version = "0.3.34", default-features = false }
 kernel-devices = { path = "../kernel-devices" }
 kernel-interrupts = { path = "../kernel-interrupts" }
+kernel-log = { path = "../kernel-log" }
+log = "0.4"
 kernel-runtime = { path = "../kernel-runtime" }
 kernel-time = { path = "../kernel-time" }
 kernel-wasm = { path = "../kernel-wasm" }
