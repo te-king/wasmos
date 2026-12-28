@@ -31,17 +31,17 @@ can run independently from the repository root.
 | `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
 | `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers, one and 24 CPUs |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
-| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, guest output imitating success, guest trap, stalled entropy retry, unavailable console, masked TX interrupt and log overflow |
+| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, x86 and Arm guest traps with output imitating success, stalled entropy retry, unavailable console, masked TX interrupt and log overflow |
 
-The boot groups require Bash and the corresponding QEMU executable. Fault
-tests build modified images in a temporary directory and leave the checkout
-unchanged. The host group keeps Cargo test invocations separate to avoid
+The boot groups require Bash and the corresponding QEMU executable.
+The fault group uses both x86_64 and AArch64 QEMU. It builds modified
+images in a temporary directory and leaves the checkout unchanged. The host group keeps Cargo test invocations separate to avoid
 mixing incompatible `critical-section` restore types.
 
 To run the whole suite with local firmware, set `WASMOS_OVMF_CODE` and
 `WASMOS_OVMF_VARS` for the PC and `WASMOS_ARM_OVMF_CODE` and
 `WASMOS_ARM_OVMF_VARS` for Arm. The Arm-specific pair applies only to
-`scripts/check`.
+`scripts/check` and its fault fixtures.
 
 ## Platform discovery
 
@@ -205,8 +205,8 @@ cannot suspend, so an import that would exceed it traps before writing.
 
 | `--arch` | QEMU defaults | Boot image |
 | --- | --- | --- |
-| `x86_64` (default) | `qemu-system-x86_64`, PC, 4 CPUs, 128 MiB | Bundled kernel or `--kernel PATH` |
-| `aarch64` | `qemu-system-aarch64`, virt, Cortex-A72, 1 CPU, 512 MiB | Bundled kernel or `--kernel PATH` |
+| `x86_64` (default) | `qemu-system-x86_64`, PC, 4 CPUs, 128 MiB | Bundled, `--wasmos-kernel PATH` or `--kernel PATH` |
+| `aarch64` | `qemu-system-aarch64`, virt, Cortex-A72, 1 CPU, 512 MiB | Bundled, `--wasmos-kernel PATH` or `--kernel PATH` |
 
 On both architectures the bootstrap processor waits up to 100 ticks for
 each secondary CPU to poll its mailbox worker before admitting jobs. On
@@ -262,6 +262,12 @@ set and the guest completions. The kernel escapes the separator in every
 guest write, including writes containing newlines. Human-readable output
 alone cannot certify a boot. External EFI images have their own serial
 formats and are exempt from this check.
+
+The fault suite uses `--wasmos-kernel PATH --cpus 5 --expect-ready 0,2,3`
+to exercise disabled and unhealthy processors. The expected IDs must start
+at zero and increase strictly within the requested CPU count. This option
+is available only with an explicit replacement wasmos image. The runner
+still checks the exact guest completions and the entire final record.
 
 ## Configure a run
 

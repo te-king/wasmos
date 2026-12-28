@@ -86,6 +86,17 @@ struct Options {
     #[arg(long)]
     cpus: Option<NonZeroU16>,
 
+    /// Expected logical CPU IDs for a wasmos test image with disabled CPUs.
+    /// Defaults to every requested CPU. List the BSP first, then increasing IDs.
+    #[arg(
+        long,
+        requires = "wasmos_kernel",
+        conflicts_with = "kernel",
+        value_delimiter = ',',
+        value_name = "IDS"
+    )]
+    expect_ready: Option<Vec<u16>>,
+
     /// Guest RAM in MiB (defaults to 128 on x86_64 and 512 on aarch64).
     #[arg(long, value_name = "MIB")]
     memory: Option<NonZeroU32>,
@@ -159,7 +170,7 @@ fn main() -> Result<()> {
 
 // Require one complete, final record. Compare against the canonical encoding
 // instead of accepting partial fields, repeated IDs or unknown versions.
-fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
+fn check_completion(serial: impl BufRead, ready: &[u16]) -> Result<()> {
     use wasmos_abi::boot::{SEPARATOR, Success};
 
     // Firmware can emit arbitrary bytes. Stream the log without retaining
@@ -174,10 +185,11 @@ fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
             None => bail!("wasmos kernel did not report a boot result"),
         }
     }
-    let ready: Vec<_> = (0..cpus).collect();
+    // The smoke workload runs on the BSP and the first admitted secondary.
+    // Both expectations come from the launch, never from the serial stream.
     let expected = Success {
-        ready: &ready,
-        remote: (cpus > 1).then_some(1),
+        ready,
+        guests: &ready[..ready.len().min(2)],
     }
     .to_string();
     // The separator is already consumed. Read at most the expected size
@@ -195,7 +207,7 @@ fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
         bail!("kernel reported failure");
     }
     if line != expected.as_bytes() {
-        bail!("invalid kernel boot result for {cpus} requested CPU(s)");
+        bail!("kernel boot result did not match {expected:?}");
     }
     Ok(())
 }
@@ -206,7 +218,8 @@ struct Launch<'a> {
     image: &'a Path,
     machine: &'a str,
     cpus: u16,
-    wasmos: bool,
+    disk_first: bool,
+    expected_ready: Option<Vec<u16>>,
 }
 
 impl Options {
@@ -235,12 +248,26 @@ impl Options {
                 ("virt,gic-version=2", 1)
             }
         };
+        let cpus = self.cpus.map_or(default_cpus, NonZeroU16::get);
+        let expected_ready = match &self.expect_ready {
+            Some(ids) => {
+                if ids.first() != Some(&0)
+                    || ids.iter().any(|&id| id >= cpus)
+                    || ids.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    bail!("--expect-ready must start at 0 and increase strictly below {cpus}");
+                }
+                Some(ids.clone())
+            }
+            None => wasmos.then(|| (0..cpus).collect()),
+        };
         Ok(Launch {
             options: self,
             image,
             machine,
-            cpus: self.cpus.map_or(default_cpus, NonZeroU16::get),
-            wasmos,
+            cpus,
+            disk_first: wasmos && matches!(self.arch, Architecture::Aarch64),
+            expected_ready,
         })
     }
 
@@ -264,10 +291,10 @@ impl Options {
 impl Launch<'_> {
     fn verify(&self, code: Option<i32>, drive: &Path) -> Result<()> {
         self.options.arch.outcome(code)?;
-        if self.wasmos {
+        if let Some(ready) = &self.expected_ready {
             check_completion(
                 BufReader::new(fs::File::open(drive.join("serial.log"))?),
-                self.cpus,
+                ready,
             )?;
         }
         Ok(())
@@ -293,7 +320,7 @@ impl Launch<'_> {
                 .unwrap_or(Path::new(options.arch.qemu())),
         );
         qemu.args(["-nodefaults", "-display", "none", "-no-reboot"]);
-        if self.wasmos {
+        if self.expected_ready.is_some() {
             // Keep the completion log outside the FAT directory exposed to the guest.
             qemu.arg("-chardev").arg(format!(
                 "stdio,id=console,logfile={}",
@@ -336,8 +363,7 @@ impl Launch<'_> {
                 qemu.args(["-device", "edu"]);
             }
         };
-        let disk_first = self.wasmos && matches!(options.arch, Architecture::Aarch64);
-        if !disk_first {
+        if !self.disk_first {
             add_devices(&mut qemu);
         }
         let disk = format!("format=raw,file=fat:rw:{}", drive_path(&drive.join("disk")));
@@ -351,7 +377,7 @@ impl Launch<'_> {
                 // The virt board has no IDE controller.
                 qemu.arg("-drive").arg(format!("if=none,id=boot,{disk}"));
                 qemu.args(["-device", "virtio-blk-pci,drive=boot"]);
-                if disk_first {
+                if self.disk_first {
                     add_devices(&mut qemu);
                 }
             }
