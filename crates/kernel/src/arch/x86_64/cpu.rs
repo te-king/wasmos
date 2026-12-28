@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use core::{arch::asm, cell::RefCell, marker::PhantomData};
 
 use x2apic::lapic::LocalApic;
-use x86_64::{VirtAddr, instructions::interrupts, registers::model_specific::GsBase};
+use x86_64::{VirtAddr, registers::model_specific::GsBase};
 
 pub(super) use crate::arch::CpuId;
 
@@ -69,7 +69,7 @@ impl Local {
     /// `.await`, after which a task could be resumed on a different
     /// processor.
     pub fn with<R>(self, f: impl FnOnce(&Cpu) -> R) -> R {
-        interrupts::without_interrupts(|| f(self.cpu()))
+        kernel_interrupts::without_interrupts(|| f(self.cpu()))
     }
 
     /// Runs `f` with the current processor's local APIC.

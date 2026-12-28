@@ -2,7 +2,7 @@
 
 Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 
-`kernel-interrupts` uses Rust's type system to represent critical sections, interrupt-context-only operations, end-of-interrupt (EOI) completion, and lock-free async wakeups.
+Use `IrqContext` for operations that require a handler, `without_interrupts` for CPU-local state, and `IrqMutex` for shared state.
 
 ## Supported Architectures
 
@@ -11,11 +11,11 @@ Cross-platform `no_std` interrupt abstractions for bare-metal Rust kernels.
 
 ## Modules & Abstractions
 
-- `critical` — Capability-based critical sections (`CriticalSection`, `without_interrupts`).
+- `critical` — Local interrupt masking with `without_interrupts`.
 - `sync` — `IrqMutex`, a spin lock that disables local interrupts while held.
 - `signal` — `IrqSignal`, a zero-allocation, lock-free bridge from interrupt handlers to `async`/`.await` tasks.
-- `context` — Execution context markers (`IrqContext`, `TaskContext`) for compile-time context tracking, and `handle`, which runs a handler and acknowledges its interrupt.
-- `arch` — Low-level interrupt masking and idle primitives (`enable_interrupts`, `disable_interrupts`, `interrupts_enabled`, `wait_for_interrupt`).
+- `context` — `handle` gives the handler an `IrqContext` and acknowledges the interrupt when the handler returns.
+- `arch` — Low-level interrupt masking with `disable_interrupts`, `enable_interrupts` and `interrupts_enabled`.
 
 ## How to Use
 
@@ -28,14 +28,14 @@ kernel-interrupts = { path = "../kernel-interrupts" }
 
 ### 1. Critical Sections (`without_interrupts`)
 
-Use `without_interrupts` to run a closure with interrupts masked on the current processor and restore the previous interrupt state on return. The `CriticalSection` token proves they are masked, and can't leave the closure:
+Pass a synchronous, zero-argument closure. When interrupts are enabled on entry, a `scopeguard` restores them on return or unwind. Nested calls and calls from masked handlers leave interrupts masked. Other processors can keep running.
 
 ```rust
-use kernel_interrupts::{CriticalSection, without_interrupts};
+use kernel_interrupts::{interrupts_enabled, without_interrupts};
 
-fn read_local_state<T>(read: impl FnOnce(CriticalSection<'_>) -> T) -> T {
-    without_interrupts(read)
-}
+without_interrupts(|| {
+    assert!(!interrupts_enabled());
+});
 ```
 
 ### 2. Cross-Processor IRQ-Safe Locking (`IrqMutex`)
@@ -94,31 +94,6 @@ fn timer_handler(acknowledge: impl FnOnce()) {
 }
 ```
 
-### 5. Low-Level Masking & Idle (`arch`, `TaskContext`)
+### 5. Low-level masking
 
-For executor idle loops or early boot setup, use the re-exported architecture primitives:
-
-```rust
-use kernel_interrupts::{
-    TaskContext, disable_interrupts, enable_interrupts, interrupts_enabled, wait_for_interrupt,
-};
-
-fn idle_until_ready(has_work: impl FnOnce() -> bool) {
-    // SAFETY: Called from normal task/executor context, outside any interrupt handler.
-    let task_ctx = unsafe { TaskContext::new() };
-
-    // SAFETY: No `CriticalSection` token is live and `task_ctx` is non-interrupt context.
-    unsafe {
-        wait_for_interrupt(&task_ctx, has_work);
-    }
-}
-
-fn toggle_interrupts() {
-    let were_enabled = interrupts_enabled();
-    disable_interrupts();
-    if were_enabled {
-        // SAFETY: No `CriticalSection` token is live on this processor.
-        unsafe { enable_interrupts() };
-    }
-}
-```
+Use `unsafe { enable_interrupts() }` only after the CPU can handle interrupts and all sections relying on the mask have ended. Keep the final readiness check and sleep instruction together in the architecture's executor loop. On x86_64, the idle path pairs STI with HLT. On AArch64, the kernel chooses WFI or WFE based on the wake sources.

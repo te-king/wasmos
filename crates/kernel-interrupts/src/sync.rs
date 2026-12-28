@@ -35,11 +35,11 @@ impl<T> IrqMutex<T> {
     ///
     /// Locking the same mutex again inside `f` would deadlock.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        without_interrupts(|_| self.0.lock(f))
+        without_interrupts(|| self.0.lock(f))
     }
 
     /// Runs `f` with the value, or returns `None` if something has it.
     pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        without_interrupts(|_| self.0.try_lock(f))
+        without_interrupts(|| self.0.try_lock(f))
     }
 }

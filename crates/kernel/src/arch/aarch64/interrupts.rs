@@ -120,7 +120,7 @@ pub(super) fn idle(smp: bool, ready: impl FnOnce() -> bool) {
     // Check readiness *after* masking. Otherwise an IRQ could post work
     // and return between the check and WFI. A masked pending interrupt
     // wakes either wait, and SMP also needs to wake on remote SEV.
-    kernel_interrupts::without_interrupts(|_| {
+    kernel_interrupts::without_interrupts(|| {
         if !ready() {
             barrier::dsb(barrier::SY);
             if smp {

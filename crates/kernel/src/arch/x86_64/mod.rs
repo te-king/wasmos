@@ -2,7 +2,6 @@ use core::{convert::Infallible, fmt::Display};
 
 #[cfg(feature = "qemu-exit")]
 use driver_qemu_exit::ExitCode;
-use kernel_interrupts::TaskContext;
 use thiserror::Error;
 use uefi::{Status, runtime::ResetType};
 use x86_64::instructions::{hlt, interrupts};
@@ -37,9 +36,6 @@ pub(super) fn cpu_key() -> u64 {
 fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::PrepareError>) -> ! {
     let (clock, pci) = heap.init_cpu().start_clock();
     let local = clock.local();
-    // SAFETY: The bootstrap processor has left firmware startup and is
-    // running in normal kernel task context.
-    let task_context = unsafe { TaskContext::new() };
 
     let startup = match startup {
         Ok(startup) => startup,
@@ -47,7 +43,7 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
     };
     log!("{}", startup.processors);
     work::init(startup.processors.len());
-    run(local, task_context, async move {
+    run(local, async move {
         let result = clock
             .service
             .serve(async move |timer| {
@@ -76,25 +72,23 @@ enum KernelError {
 /// Where each application processor goes once it has entered the kernel.
 fn ap_main(heap: boot::Heap<boot::Ap>) -> ! {
     let local = heap.init_cpu().local();
-    // SAFETY: The application processor has completed its startup trampoline
-    // and is running in normal kernel task context.
-    let task_context = unsafe { TaskContext::new() };
     // Its timer is stopped, so it sleeps until a job comes, with a wake-up.
-    run(local, task_context, work::serve(local.id()))
+    run(local, work::serve(local.id()))
 }
 
 /// Both entry points reach this loop in normal task context.
-fn run(
-    local: cpu::Local,
-    context: TaskContext,
-    root: impl Future<Output = Infallible> + 'static,
-) -> ! {
+fn run(local: cpu::Local, root: impl Future<Output = Infallible> + 'static) -> ! {
     work::run(
         WakeTarget::current(local),
         |executor| {
-            // SAFETY: This processor is in task context and holds no critical
-            // section across the wait. Check readiness with interrupts masked.
-            unsafe { kernel_interrupts::wait_for_interrupt(&context, || executor.is_pending()) };
+            // Mask before the final check so a wake cannot be lost between
+            // observing an idle executor and halting. STI and HLT stay paired.
+            interrupts::disable();
+            if executor.is_pending() {
+                interrupts::enable();
+            } else {
+                interrupts::enable_and_hlt();
+            }
         },
         root,
     )

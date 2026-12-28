@@ -27,7 +27,7 @@ use mapping::{Memory, mapped, spi_range};
 
 fn accessible(range: Range<u64>, memory: Memory, write: bool) -> bool {
     mapped(range, memory, |page| {
-        kernel_interrupts::without_interrupts(|_| {
+        kernel_interrupts::without_interrupts(|| {
             // SAFETY: Probe the current translation regime without accessing
             // the address. IRQs stay masked so nobody can overwrite PAR_EL1.
             unsafe {
