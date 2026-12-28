@@ -2,7 +2,6 @@
 #![no_std]
 #![cfg(target_arch = "x86_64")]
 
-use core::fmt::{self, Write};
 use uart_16550::spec::{
     FIFO_SIZE,
     registers::{FCR, IER, LCR, LSR, MCR, offsets},
@@ -59,7 +58,7 @@ impl Uart {
             return 0;
         }
         let mut sent = 0;
-        if self.read(offsets::LSR) & LSR::THR_EMPTY.bits() != 0 {
+        if self.tx_ready() {
             for &byte in bytes.iter().take(FIFO_SIZE) {
                 self.write(offsets::DATA, byte);
                 sent += 1;
@@ -87,102 +86,21 @@ impl Uart {
         self.read(offsets::LSR) & LSR::TRANSMITTER_EMPTY.bits() != 0
     }
 
-    pub fn emergency(&mut self, args: fmt::Arguments<'_>) {
+    pub fn begin_emergency(&mut self) {
         // A panic can precede driver startup. Select the data register.
         self.write(offsets::LCR, (LCR::WORD_LENGTH0 | LCR::WORD_LENGTH1).bits());
         self.stop();
-        let mut status = Port::<u8>::new(self.0 + offsets::LSR as u16);
-        let mut data = Port::<u8>::new(self.0);
-        // SAFETY: exclusive port reservation, DLAB cleared above.
-        let _ = unsafe { send(args, || status.read(), |byte| data.write(byte), 100_000) };
     }
-}
 
-// Share a single status-read budget across formatting fragments and the
-// final drain. Even panic output must finish when the device stops responding.
-struct Bounded<S, D> {
-    status: S,
-    data: D,
-    remaining: usize,
-}
+    fn tx_ready(&mut self) -> bool {
+        self.read(offsets::LSR) & LSR::THR_EMPTY.bits() != 0
+    }
 
-impl<S: FnMut() -> u8, D> Bounded<S, D> {
-    fn wait(&mut self, flag: LSR) -> fmt::Result {
-        while self.remaining > 0 {
-            self.remaining -= 1;
-            if LSR::from_bits_retain((self.status)()).contains(flag) {
-                return Ok(());
-            }
-            core::hint::spin_loop();
+    pub fn try_send(&mut self, byte: u8) -> bool {
+        if !self.tx_ready() {
+            return false;
         }
-        Err(fmt::Error)
-    }
-}
-
-impl<S: FnMut() -> u8, D: FnMut(u8)> Write for Bounded<S, D> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            self.wait(LSR::THR_EMPTY)?;
-            (self.data)(byte);
-        }
-        Ok(())
-    }
-}
-
-fn send(
-    args: fmt::Arguments<'_>,
-    status: impl FnMut() -> u8,
-    data: impl FnMut(u8),
-    remaining: usize,
-) -> fmt::Result {
-    let mut out = Bounded {
-        status,
-        data,
-        remaining,
-    };
-    out.write_fmt(args)?;
-    out.wait(LSR::TRANSMITTER_EMPTY)
-}
-
-#[test]
-fn waits_for_each_byte_and_the_shift_register() {
-    let mut states = [
-        0,
-        LSR::THR_EMPTY.bits(),
-        LSR::DATA_READY.bits(),
-        LSR::THR_EMPTY.bits(),
-        LSR::THR_EMPTY.bits(),
-        LSR::TRANSMITTER_EMPTY.bits(),
-    ]
-    .into_iter();
-    let mut expected = "λ".bytes();
-    send(
-        format_args!("λ"),
-        || states.next().unwrap(),
-        |b| assert_eq!(expected.next(), Some(b)),
-        6,
-    )
-    .unwrap();
-    assert_eq!(states.next(), None);
-    assert_eq!(expected.next(), None);
-}
-
-#[test]
-fn stalled_writes_and_final_drain_share_the_budget() {
-    for ready in [0, LSR::THR_EMPTY.bits()] {
-        let mut polls = 0;
-        let mut sent = 0;
-        let result = send(
-            format_args!("{}{}", 1, 2),
-            || {
-                polls += 1;
-                ready
-            },
-            |_| sent += 1,
-            4,
-        );
-        assert!(result.is_err());
-        assert_eq!(polls, 4);
-        assert_eq!(sent, if ready == 0 { 0 } else { 2 });
+        self.write(offsets::DATA, byte);
+        true
     }
 }
