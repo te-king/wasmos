@@ -279,10 +279,14 @@ pub(crate) fn route_uart(irq: u32) -> bool {
         return false;
     }
     let irq = irq as u8;
-    // SAFETY: PC MADT established the identity-mapped IOAPIC at this
-    // address and ISA pin. The BSP is the only IOAPIC programmer.
+    const BASE: u64 = 0xfec0_0000;
+    if !super::paging::is_identity_mapped(&(BASE..BASE + 4096)) {
+        return false;
+    }
+    // SAFETY: MADT identifies this IOAPIC and ISA pin. Its register page
+    // is writable and identity mapped. Only the BSP programs it.
     unsafe {
-        let mut apic = IoApic::new(0xfec0_0000);
+        let mut apic = IoApic::new(BASE);
         if apic.max_table_entry() < irq {
             return false;
         }

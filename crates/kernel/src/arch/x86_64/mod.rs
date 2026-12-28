@@ -15,6 +15,7 @@ mod cpu;
 mod exception;
 mod gdt;
 mod int;
+mod paging;
 mod panic;
 mod pci;
 mod smp;
