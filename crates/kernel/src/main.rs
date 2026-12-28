@@ -55,7 +55,7 @@ async fn kernel_main(
         error,
     })?;
     let mut devices = drivers::start(timer, pci).await.map_err(Error::Driver)?;
-    let reader = devices.first_interface();
+    let reader = drivers::entropy(&devices);
     let remote = run::supervise(
         async || devices.next_failure().await,
         smoke::shell(shell.clone(), timer),

@@ -40,13 +40,20 @@ pub struct Edu {
     version: (u8, u8),
 }
 
+impl kernel_devices::pci::driver::PciDriver for Edu {
+    fn supports(found: &Found) -> bool {
+        found.id() == ID
+    }
+}
+
 impl Driver for Edu {
     const NAME: &'static str = "edu";
     type Error = Error;
 
-    fn supports(found: &Found) -> bool {
-        found.id() == ID
-    }
+    type Resources = Function;
+    type Interface = ();
+
+    fn interface(&self) -> Self::Interface {}
 
     async fn start(mut function: Function, _: &impl Timer) -> Result<Self, Error> {
         if function.id() != ID {

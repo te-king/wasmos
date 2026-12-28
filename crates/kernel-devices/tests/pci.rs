@@ -827,13 +827,20 @@ mod binding {
     // even if its higher-priority driver fails after claiming the device.
     struct Probe;
 
+    impl kernel_devices::pci::driver::PciDriver for Probe {
+        fn supports(_: &pci::Found) -> bool {
+            true
+        }
+    }
+
     impl Driver for Probe {
         const NAME: &'static str = "probe";
         type Error = core::convert::Infallible;
 
-        fn supports(_: &pci::Found) -> bool {
-            true
-        }
+        type Resources = Function;
+        type Interface = ();
+
+        fn interface(&self) -> Self::Interface {}
 
         async fn start(function: Function, _: &impl Timer) -> Result<Self, Self::Error> {
             assert_eq!(function.id(), (0x1af4, 0x1044));
@@ -847,9 +854,9 @@ mod binding {
         let a = Fake::new(&[]);
         let b = Fake::at(Address::new(0, 0, 2, 0), &[]);
         let drivers = [
-            Registration::new::<driver_edu::Edu, ()>(),
-            Registration::new::<Probe, ()>(),
-            Registration::new::<driver_virtio_rng::VirtioRng, ReadOnce>(),
+            Registration::<_>::new::<driver_edu::Edu, ()>(),
+            Registration::<_>::new::<Probe, ()>(),
+            Registration::<_>::new::<driver_virtio_rng::VirtioRng, ReadOnce>(),
         ];
         let clock = Clock::default();
         let mut run = pin!(driver::start(
@@ -892,8 +899,8 @@ mod binding {
         let bad = Fake::at(Address::new(0, 1, 3, 0), &[(0, 0x11e8_1234)]);
         let good = Fake::new(&[]);
         let drivers = [
-            Registration::new::<driver_edu::Edu, ()>(),
-            Registration::new::<Probe, ()>(),
+            Registration::<_>::new::<driver_edu::Edu, ()>(),
+            Registration::<_>::new::<Probe, ()>(),
         ];
         let clock = Clock::default();
         let mut run = pin!(driver::start(
@@ -921,7 +928,7 @@ mod binding {
         static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let first = Fake::at(Address::new(0, 0, 2, 0), &[(0, 0x11e8_1234)]);
         let second = Fake::at(Address::new(0, 0, 3, 0), &[(0, 0x11e8_1234)]);
-        let drivers = [Registration::new::<driver_edu::Edu, ()>()];
+        let drivers = [Registration::<_>::new::<driver_edu::Edu, ()>()];
         let run = pin!(driver::start(
             [discover(first), discover(second)],
             &drivers,
@@ -958,7 +965,7 @@ mod binding {
         }
 
         let stalled = rng();
-        let drivers = [Registration::new::<VirtioRng, ReadPair>()];
+        let drivers = [Registration::<_>::new::<VirtioRng, ReadPair>()];
         let clock = Clock::default();
         let mut run = pin!(driver::start([discover(stalled)], &drivers, &clock, |_| {}));
         let mut cx = Context::from_waker(Waker::noop());
@@ -987,8 +994,8 @@ mod binding {
         let bad = Fake::at(Address::new(0, 0, 2, 0), &[(0, 0x11e8_1234)]);
         let stalled = rng();
         let drivers = [
-            Registration::new::<driver_edu::Edu, ()>(),
-            Registration::new::<driver_virtio_rng::VirtioRng, ReadOnce>(),
+            Registration::<_>::new::<driver_edu::Edu, ()>(),
+            Registration::<_>::new::<driver_virtio_rng::VirtioRng, ReadOnce>(),
         ];
         let clock = Clock::default();
         let mut run = pin!(driver::start(
@@ -1038,7 +1045,7 @@ mod binding {
         }
 
         let clock = Clock::default();
-        let drivers = [Registration::new::<Probe, Stall>()];
+        let drivers = [Registration::<_>::new::<Probe, Stall>()];
         let fake = Fake::new(&[]);
         let mut start = pin!(driver::start([discover(fake)], &drivers, &clock, |_| {}));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1057,7 +1064,10 @@ mod binding {
     fn failed_diagnostic_preserves_the_cause_and_stops_dma() {
         let fake = rng();
         let clock = Clock::default();
-        let drivers = [Registration::new::<driver_virtio_rng::VirtioRng, ReadOnce>()];
+        let drivers = [Registration::<_>::new::<
+            driver_virtio_rng::VirtioRng,
+            ReadOnce,
+        >()];
         let mut start = pin!(driver::start([discover(fake)], &drivers, &clock, |_| {}));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(start.as_mut().poll(&mut cx).is_pending());
@@ -1080,7 +1090,10 @@ mod binding {
     fn checked_rng_stays_live_until_work_finishes() {
         let fake = rng();
         let clock = Clock::default();
-        let drivers = [Registration::new::<driver_virtio_rng::VirtioRng, ReadOnce>()];
+        let drivers = [Registration::<_>::new::<
+            driver_virtio_rng::VirtioRng,
+            ReadOnce,
+        >()];
         let mut start = pin!(driver::start([discover(fake)], &drivers, &clock, |_| {}));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(start.as_mut().poll(&mut cx).is_pending());
@@ -1104,7 +1117,7 @@ mod binding {
     }
 
     fn start_without_checks(fake: &'static Fake) -> driver::Devices {
-        let drivers = [Registration::new::<driver_virtio_rng::VirtioRng, ()>()];
+        let drivers = [Registration::<_>::new::<driver_virtio_rng::VirtioRng, ()>()];
         let start = pin!(driver::start([discover(fake)], &drivers, &Now, |_| {}));
         let Poll::Ready(Ok(devices)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("starting without diagnostics must not wait for entropy");
@@ -1157,8 +1170,8 @@ mod binding {
         let good = rng();
         let bad = Fake::at(Address::new(0, 0, 3, 0), &[(0, 0x11e8_1234)]);
         let drivers = [
-            Registration::new::<driver_virtio_rng::VirtioRng, ()>(),
-            Registration::new::<driver_edu::Edu, ()>(),
+            Registration::<_>::new::<driver_virtio_rng::VirtioRng, ()>(),
+            Registration::<_>::new::<driver_edu::Edu, ()>(),
         ];
         let start = pin!(driver::start(
             [discover(good), discover(bad)],

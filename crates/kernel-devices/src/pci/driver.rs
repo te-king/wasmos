@@ -1,52 +1,42 @@
 //! Bind compiled-in PCI drivers to the functions discovered at boot.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{fmt::Arguments, future::pending, pin::Pin};
+use core::pin::Pin;
 
 use embassy_futures::select::{Either, select, select_slice};
 
 use super::{Address, Found, Function};
 use crate::Timer;
 
-/// Per-function budget for startup and the boot check together, nominally
-/// five seconds. This includes any shorter, device-specific reset deadlines.
-pub const STARTUP_TICKS: u64 = 500;
+pub use crate::driver::{Driver, Log, STARTUP_TICKS, StartupTimeout};
 
-#[derive(Debug, thiserror::Error)]
-#[error("startup timed out after {STARTUP_TICKS} ticks")]
-pub struct StartupTimeout;
-
-/// A line of diagnostic output, consumed synchronously.
-pub type Log = fn(Arguments<'_>);
-
-/// One live instance per claimed function. Dropping it must stop the device
-/// or retain any memory it could still access, even on cancellation.
-pub trait Driver: Sized + 'static {
-    const NAME: &'static str;
-    type Error: core::error::Error + 'static;
-
+pub trait PciDriver: Driver<Resources = Function> {
     fn supports(found: &Found) -> bool;
+}
 
-    /// Yield while waiting for hardware. Startup can be cancelled at any await.
-    fn start(
-        function: Function,
-        timer: &impl Timer,
-    ) -> impl Future<Output = Result<Self, Self::Error>>;
+/// Select which interfaces the kernel retains. Tests and headless
+/// consumers can discard them without disabling the service.
+pub trait Publish<I> {
+    fn publish(interface: I) -> Self;
+}
 
-    /// Service the device until failure or shutdown. Polled devices can idle.
-    fn service(&mut self) -> impl Future<Output = Self::Error> {
-        pending()
+impl<I> Publish<I> for () {
+    fn publish(_: I) {}
+}
+
+impl<I> Publish<I> for Option<I> {
+    fn publish(interface: I) -> Self {
+        Some(interface)
     }
 }
 
-/// A successful check can publish a kernel-chosen interface alongside
-/// the live service. Use `()` to skip checks and publish nothing.
-pub trait Diagnostic<D: Driver, P = ()> {
+/// Optional PCI boot diagnostic. Publication is independent of checks.
+pub trait Diagnostic<D: Driver> {
     fn check(
         device: &mut D,
         address: Address,
         log: Log,
-    ) -> impl Future<Output = Result<P, D::Error>>;
+    ) -> impl Future<Output = Result<(), D::Error>>;
 }
 
 impl<D: Driver> Diagnostic<D> for () {
@@ -90,7 +80,10 @@ pub struct Registration<T, P = ()> {
 }
 
 impl<T: Timer, P: 'static> Registration<T, P> {
-    pub const fn new<D: Driver, C: Diagnostic<D, P>>() -> Self {
+    pub const fn new<D: PciDriver, C: Diagnostic<D>>() -> Self
+    where
+        P: Publish<D::Interface>,
+    {
         Self {
             name: D::NAME,
             supports: D::supports,
@@ -102,22 +95,15 @@ impl<T: Timer, P: 'static> Registration<T, P> {
                         driver: D::NAME,
                         source,
                     };
-                    let startup = async {
-                        let mut device = D::start(found.claim(), timer).await?;
-                        let interface = C::check(&mut device, address, log).await?;
-                        Ok::<_, D::Error>((device, interface))
-                    };
-                    // Completion observed on the deadline wins. Never time
-                    // out an already running device.
                     let (mut device, interface) =
-                        match select(startup, timer.sleep(STARTUP_TICKS)).await {
-                            Either::First(Ok(device)) => device,
-                            Either::First(Err(err)) => return Err(failure(Box::new(err))),
-                            Either::Second(()) => return Err(failure(Box::new(StartupTimeout))),
-                        };
+                        crate::driver::bind::<D>(found.claim(), timer, async |device| {
+                            C::check(device, address, log).await
+                        })
+                        .await
+                        .map_err(failure)?;
                     Ok(Service {
                         address,
-                        interface,
+                        interface: P::publish(interface),
                         task: Box::pin(async move { failure(Box::new(device.service().await)) }),
                     })
                 })
@@ -130,12 +116,17 @@ impl<T: Timer, P: 'static> Registration<T, P> {
 #[derive(Default)]
 pub struct Devices<P = ()>(Vec<Service<P>>);
 
+impl<P> Devices<P> {
+    pub fn interfaces(&self) -> impl Iterator<Item = (Address, &P)> {
+        self.0.iter().map(|s| (s.address, &s.interface))
+    }
+}
+
 impl<P: Clone> Devices<Option<P>> {
     /// Select by PCI address, independent of discovery and startup order.
     pub fn first_interface(&self) -> Option<(Address, P)> {
-        self.0
-            .iter()
-            .filter_map(|s| Some((s.address, s.interface.as_ref()?)))
+        self.interfaces()
+            .filter_map(|(address, interface)| Some((address, interface.as_ref()?)))
             .min_by_key(|(address, _)| *address)
             .map(|(address, interface)| (address, interface.clone()))
     }

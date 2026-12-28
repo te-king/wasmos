@@ -61,12 +61,21 @@ pub struct VirtioRng {
     interrupt: Interrupt,
 }
 
+impl kernel_devices::pci::driver::PciDriver for VirtioRng {
+    fn supports(found: &Found) -> bool {
+        virtio::is(found, virtio::Id::Rng)
+    }
+}
+
 impl Driver for VirtioRng {
     const NAME: &'static str = "virtio-rng";
     type Error = Error;
 
-    fn supports(found: &Found) -> bool {
-        virtio::is(found, virtio::Id::Rng)
+    type Resources = Function;
+    type Interface = Reader;
+
+    fn interface(&self) -> Self::Interface {
+        self.reader()
     }
 
     async fn start(function: Function, timer: &impl Timer) -> Result<Self, Error> {

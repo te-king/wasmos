@@ -2,16 +2,8 @@
 use super::*;
 use driver_virtio_rng::{Error, Reader, VirtioRng};
 
-struct Publish;
-
-impl Diagnostic<VirtioRng, Option<Reader>> for Publish {
-    async fn check(device: &mut VirtioRng, _: Address, _: Log) -> Result<Option<Reader>, Error> {
-        Ok(Some(device.reader()))
-    }
-}
-
 fn start<const N: usize>(devices: [&'static Fake; N]) -> driver::Devices<Option<Reader>> {
-    let drivers = [Registration::new::<VirtioRng, Publish>()];
+    let drivers = [Registration::new::<VirtioRng, ()>()];
     let start = pin!(driver::start(devices.map(discover), &drivers, &Now, |_| {}));
     let Poll::Ready(Ok(devices)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
         panic!("fake RNGs should start without waiting");

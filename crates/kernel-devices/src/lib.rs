@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod driver;
 pub mod pci;
 pub mod virtio;
 
