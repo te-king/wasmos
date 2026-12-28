@@ -13,7 +13,7 @@ use kernel_devices::{
     virtio,
 };
 use thiserror::Error;
-use virtqueue::{Broken, Buffer, DmaError, FillError, Running};
+use virtqueue::{Broken, Buffer, DmaError, Running};
 
 /// How many requests can be under way at once.
 const QUEUE_SIZE: u16 = 8;
@@ -33,8 +33,6 @@ pub enum Error {
     Dma(#[from] DmaError),
     #[error(transparent)]
     Broken(#[from] Broken),
-    #[error("the queue is full")]
-    Full(Buffer),
     #[error("the device returned an empty buffer")]
     Empty,
 }
@@ -49,11 +47,11 @@ impl embedded_io_async::Error for Error {
     }
 }
 
-impl From<FillError> for Error {
-    fn from(error: FillError) -> Self {
+impl From<ReadExactError<Error>> for Error {
+    fn from(error: ReadExactError<Error>) -> Self {
         match error {
-            FillError::Full(buffer) => Self::Full(buffer),
-            FillError::Unreachable(_) => Self::Dma(DmaError::Unreachable),
+            ReadExactError::UnexpectedEof => Self::Empty,
+            ReadExactError::Other(error) => error,
         }
     }
 }
@@ -136,8 +134,8 @@ impl Read for Reader {
     }
 }
 
-/// A running entropy device. Use [`Entropy::random`] for a fixed-size
-/// array or pass a shared reference to an embedded async reader consumer.
+/// A running entropy device. Shared references are independent async
+/// readers that wait for queue capacity in FIFO order.
 ///
 /// ```
 /// use driver_virtio_rng::Entropy;
@@ -149,38 +147,21 @@ impl Read for Reader {
 /// ```
 pub struct Entropy(Running<virtio::Stopped>);
 
-#[derive(Clone, Copy)]
-enum Submission {
-    Immediate,
-    Wait,
-}
-
 impl Entropy {
     /// The maximum number of simultaneous requests.
     pub fn capacity(&self) -> u16 {
         self.0.capacity()
     }
 
-    /// Returns `N` random bytes. It fails with [`Error::Full`] rather than
-    /// wait if the device already has as many requests as it can take.
-    pub async fn random<const N: usize>(&self) -> Result<[u8; N], Error> {
-        let mut random = [0; N];
-        self.fill_bytes(&mut random, Submission::Immediate).await?;
-        Ok(random)
-    }
-
     // Never lend the caller's slice to the device. An abandoned request
     // can outlive the slice and must retain its own DMA allocation.
-    async fn chunk(
-        &self,
-        dst: &mut [u8],
-        buffer: Buffer,
-        mode: Submission,
-    ) -> Result<(usize, Buffer), Error> {
-        let request = match mode {
-            Submission::Immediate => self.0.fill(buffer)?,
-            Submission::Wait => self.0.fill_wait(buffer).await?,
-        };
+    async fn chunk(&self, dst: &mut [u8], buffer: Buffer) -> Result<(usize, Buffer), Error> {
+        // fill_wait waits for capacity. Only DMA translation can fail.
+        let request = self
+            .0
+            .fill_wait(buffer)
+            .await
+            .map_err(|_| DmaError::Unreachable)?;
         let filled = request.await;
         let bytes = filled.bytes();
         if bytes.is_empty() {
@@ -189,20 +170,6 @@ impl Entropy {
         let count = bytes.len().min(dst.len());
         dst[..count].copy_from_slice(&bytes[..count]);
         Ok((count, filled.into_buffer()))
-    }
-
-    async fn fill_bytes(&self, mut dst: &mut [u8], mode: Submission) -> Result<(), Error> {
-        if dst.is_empty() {
-            return Ok(());
-        }
-        // Reuse the allocation even when each completion is only one byte.
-        let mut buffer = self.0.buffer(dst.len().min(MAX_CHUNK))?;
-        while !dst.is_empty() {
-            let (count, returned) = self.chunk(dst, buffer, mode).await?;
-            buffer = returned;
-            dst = &mut dst[count..];
-        }
-        Ok(())
     }
 }
 
@@ -220,13 +187,36 @@ impl Read for &Entropy {
             return Ok(0);
         }
         let buffer = self.0.buffer(dst.len().min(MAX_CHUNK))?;
-        let (count, _) = self.chunk(dst, buffer, Submission::Wait).await?;
+        let (count, _) = self.chunk(dst, buffer).await?;
         Ok(count)
     }
 
-    async fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), ReadExactError<Error>> {
-        self.fill_bytes(dst, Submission::Wait)
-            .await
-            .map_err(ReadExactError::Other)
+    async fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), ReadExactError<Error>> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        // Reuse the allocation even when each completion is only one byte.
+        let mut buffer = self
+            .0
+            .buffer(dst.len().min(MAX_CHUNK))
+            .map_err(Error::from)?;
+        while !dst.is_empty() {
+            let (count, returned) = self.chunk(dst, buffer).await?;
+            buffer = returned;
+            dst = &mut dst[count..];
+        }
+        Ok(())
     }
+}
+
+#[test]
+fn exact_read_errors_preserve_the_device_failure_or_report_empty_entropy() {
+    assert!(matches!(
+        Error::from(ReadExactError::UnexpectedEof),
+        Error::Empty
+    ));
+    assert!(matches!(
+        Error::from(ReadExactError::Other(Error::Stopped)),
+        Error::Stopped
+    ));
 }

@@ -74,14 +74,16 @@ impl driver::Diagnostic<driver_virtio_rng::VirtioRng, Interface> for Boot {
         log: driver::Log,
     ) -> Result<Interface, driver_virtio_rng::Error> {
         use embassy_futures::join::join;
+        use embedded_io_async::Read;
 
         let (a, b) = device
             .with_entropy(async |entropy| {
-                if entropy.capacity() == 1 {
-                    (entropy.random::<16>().await, entropy.random::<16>().await)
-                } else {
-                    join(entropy.random::<16>(), entropy.random::<16>()).await
-                }
+                let (mut first, mut second) = (entropy, entropy);
+                join(
+                    first.read_exact(&mut [0; 16]),
+                    second.read_exact(&mut [0; 16]),
+                )
+                .await
             })
             .await?;
         a?;
