@@ -5,10 +5,10 @@ use std::{
     pin::pin,
     ptr::NonNull,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use embedded_io_async::{Error as _, ErrorKind, Read};
@@ -453,14 +453,22 @@ impl Fake {
     }
 }
 
+async fn read_pair(
+    entropy: &driver_virtio_rng::Entropy,
+) -> Result<([u8; 2], [u8; 2]), driver_virtio_rng::Error> {
+    let (mut first, mut second) = (entropy, entropy);
+    let (mut a, mut b) = ([0; 2], [0; 2]);
+    let (left, right) =
+        embassy_futures::join::join(first.read_exact(&mut a), second.read_exact(&mut b)).await;
+    left?;
+    right?;
+    Ok((a, b))
+}
+
 #[test]
-fn config_interrupt_ends_pending_request_and_stops_dma() {
+fn config_interrupt_cancels_active_and_waiting_reads_and_stops_dma() {
     let fake = rng();
-    let mut run = pin!(with_test_entropy_reader(
-        fake.claim(),
-        &Now,
-        async |entropy| { entropy.random::<1>().await }
-    ));
+    let mut run = pin!(with_test_entropy_reader(fake.claim(), &Now, read_pair));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(run.as_mut().poll(&mut cx).is_pending());
     assert_eq!(fake.word(4) & 0xFFFF, 0);
@@ -478,28 +486,83 @@ fn config_interrupt_ends_pending_request_and_stops_dma() {
     assert_eq!(fake.word(5), 0);
 }
 
-/// Complete the only outstanding descriptor and signal its interrupt.
+/// Complete the oldest available descriptor and signal its interrupt.
 ///
 /// # Safety
-/// The fake must be running with one slot and a pending request.
+/// The fake must be running with live, identity-mapped rings.
 unsafe fn complete(fake: &Fake, bytes: &[u8], capacity: u32) -> usize {
-    use std::ptr::with_exposed_provenance_mut as at;
-    let desc = fake.address(8);
+    use std::{ptr::with_exposed_provenance_mut as at, sync::atomic::AtomicU16};
+    use virtio_spec::virtq::{Desc, UsedElem};
+
+    let size = fake.word(6) as u16;
+    let available = fake.address(10);
     let used = fake.address(12);
-    // SAFETY: The pending request owns the descriptor, its buffer, and
-    // the sole used entry until the release store publishes completion.
+    // SAFETY: The fake consumes in order. Acquire the next published
+    // descriptor before accessing its buffer, then publish one used entry.
     let buffer = unsafe {
-        let buffer = at::<u64>(desc).read() as usize;
-        assert_eq!(at::<u32>(desc + 8).read(), capacity);
+        let index = AtomicU16::from_ptr(at(used + 2));
+        let next = u16::from_le(index.load(Ordering::Relaxed));
+        let end = AtomicU16::from_ptr(at(available + 2)).load(Ordering::Acquire);
+        assert_ne!(next, u16::from_le(end), "no pending request");
+        let slot = usize::from(next % size);
+        let id = u16::from_le(at::<u16>(available + 4).add(slot).read());
+        assert!(id < size);
+        let desc = at::<Desc>(fake.address(8)).add(usize::from(id)).read();
+        assert_eq!(desc.len.to_ne(), capacity);
         assert!(bytes.len() <= capacity as usize);
+        let buffer = desc.addr.to_ne() as usize;
         at::<u8>(buffer).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        at::<u32>(used + 4).write(0);
-        at::<u32>(used + 8).write(bytes.len() as u32);
-        std::sync::atomic::AtomicU16::from_ptr(at(used + 2)).fetch_add(1, Ordering::Release);
+        at::<UsedElem>(used + 4).add(slot).write(UsedElem {
+            id: u32::from(id).into(),
+            len: (bytes.len() as u32).into(),
+        });
+        index.store(next.wrapping_add(1).to_le(), Ordering::Release);
         buffer
     };
     fake.interrupt_driver();
     buffer
+}
+
+struct WakeFlag(AtomicBool);
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn joined_exact_reads_share_one_slot_or_use_two_at_once() {
+    for slots in [1, 2] {
+        let fake = rng();
+        fake.memory[6].store(slots, Ordering::Relaxed);
+        let mut run = pin!(with_test_entropy_reader(fake.claim(), &Now, read_pair));
+        let flag = Arc::new(WakeFlag(AtomicBool::new(true)));
+        let waker = Waker::from(flag.clone());
+        let mut poll = || {
+            assert!(flag.0.swap(false, Ordering::Relaxed), "missing wake");
+            run.as_mut().poll(&mut Context::from_waker(&waker))
+        };
+        assert!(poll().is_pending());
+        // SAFETY: The running fake owns the rings until the work finishes.
+        let first = unsafe { complete(fake, b"a", 2) };
+        if slots == 1 {
+            // The waiting reader gets the slot before the short read retries.
+            assert!(poll().is_pending()); // service the interrupt
+            assert!(poll().is_pending()); // submit the second read
+        }
+        // With two slots, both reads were submitted on the initial poll.
+        // SAFETY: The fake still owns the live rings.
+        unsafe { complete(fake, b"bc", 2) };
+        assert!(poll().is_pending()); // service the interrupt
+        assert!(poll().is_pending()); // consume the second result
+        if slots == 1 {
+            assert!(poll().is_pending()); // the second reader woke the first
+        }
+        // SAFETY: The short read resubmitted its original buffer.
+        assert_eq!(unsafe { complete(fake, b"d", 2) }, first);
+        assert!(poll().is_pending());
+        assert!(matches!(poll(), Poll::Ready(Ok(Ok((a, b)))) if a == *b"ad" && b == *b"bc"));
+    }
 }
 
 #[test]
@@ -553,10 +616,8 @@ fn read_waits_for_a_cancelled_request_without_exposing_the_callers_slice() {
                 );
             }
             dst.fill(0xAB);
-            assert!(matches!(
-                reader.random::<1>().await,
-                Err(driver_virtio_rng::Error::Full(_))
-            ));
+            // Cancel a waiter too. It must not reserve the next free slot.
+            assert!(embassy_futures::poll_once(reader.read_exact(&mut [0; 1])).is_pending());
             assert_eq!(reader.read(&mut []).await.unwrap(), 0);
             reader.read_exact(&mut []).await.unwrap();
             let count = reader.read(&mut dst).await.unwrap();
@@ -640,10 +701,11 @@ fn one_slot_reuses_the_buffer_and_truncates_the_last_completion() {
     let mut run = pin!(with_test_entropy_reader(
         fake.claim(),
         &Now,
-        async |entropy| {
-            assert_eq!(entropy.capacity(), 1);
-            assert_eq!(entropy.random::<0>().await.unwrap(), []);
-            entropy.random::<3>().await
+        async |mut reader| {
+            assert_eq!(reader.capacity(), 1);
+            let mut bytes = [0; 3];
+            reader.read_exact(&mut bytes).await.unwrap();
+            bytes
         }
     ));
     let mut cx = Context::from_waker(Waker::noop());
@@ -660,7 +722,7 @@ fn one_slot_reuses_the_buffer_and_truncates_the_last_completion() {
     }
     assert!(matches!(
         run.poll(&mut cx),
-        Poll::Ready(Ok(Ok([b'a', b'b', b'c'])))
+        Poll::Ready(Ok([b'a', b'b', b'c']))
     ));
 }
 
@@ -755,7 +817,7 @@ mod binding {
             _: Log,
         ) -> Result<(), driver_virtio_rng::Error> {
             device
-                .with_entropy(async |rng| rng.random::<1>().await)
+                .with_entropy(async |mut rng| rng.read_exact(&mut [0; 1]).await)
                 .await??;
             Ok(())
         }
@@ -884,14 +946,30 @@ mod binding {
     }
 
     #[test]
-    fn timeout_is_a_driver_error_and_cancels_pending_dma() {
+    fn joined_reads_share_one_startup_deadline_even_after_partial_progress() {
+        use driver_virtio_rng::{Error, VirtioRng};
+
+        struct ReadPair;
+        impl Diagnostic<VirtioRng> for ReadPair {
+            async fn check(device: &mut VirtioRng, _: Address, _: Log) -> Result<(), Error> {
+                device.with_entropy(read_pair).await??;
+                Ok(())
+            }
+        }
+
         let stalled = rng();
-        let drivers = [Registration::new::<driver_virtio_rng::VirtioRng, ReadOnce>()];
+        let drivers = [Registration::new::<VirtioRng, ReadPair>()];
         let clock = Clock::default();
         let mut run = pin!(driver::start([discover(stalled)], &drivers, &clock, |_| {}));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
         assert_ne!(stalled.config(COMMAND) & BUS_MASTER, 0);
+        clock.0.set(driver::STARTUP_TICKS - 1);
+        // SAFETY: The first read holds the only descriptor. After a short
+        // completion it waits behind the second read until startup expires.
+        unsafe { complete(stalled, &[42], 2) };
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
         clock.0.set(driver::STARTUP_TICKS);
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("expected a timeout")

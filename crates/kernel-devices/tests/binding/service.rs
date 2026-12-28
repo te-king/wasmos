@@ -100,14 +100,6 @@ fn simultaneous_service_faults_are_drained_before_the_last_timeout() {
 
 #[test]
 fn interrupts_wake_startup_and_continue_during_guest_work() {
-    use std::{sync::Arc, task::Wake};
-    struct WakeFlag(AtomicBool);
-    impl Wake for WakeFlag {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     let live = rng();
     let slow = rng_at(Address::new(0, 0, 1, 0));
     let clock = Clock::default();

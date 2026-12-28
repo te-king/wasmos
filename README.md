@@ -31,7 +31,7 @@ can run independently from the repository root.
 | `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
 | `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers and single CPU |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
-| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, guest output imitating success, guest trap and stalled entropy retry |
+| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, guest output imitating success, guest trap and stalled entropy retry |
 
 The boot groups require Bash and the corresponding QEMU executable. Fault
 tests build modified images in a temporary directory and leave the checkout
@@ -130,8 +130,10 @@ cargo run --no-default-features --features edu -- --edu
 ```
 
 The kernel chooses the boot checks in [drivers.rs](crates/kernel/src/drivers.rs).
-Each result identifies the PCI function. The entropy check discards the
-bytes it reads. Both drivers run on the bootstrap processor with Embassy.
+Each result identifies the PCI function. The entropy check starts two
+16-byte reads together with Embassy and discards the bytes. On a single-slot
+queue the second read waits for the first to release its descriptor. Both
+drivers run on the bootstrap processor.
 
 ```text
 pci: 0000:00:03.0 -> edu

@@ -92,6 +92,16 @@ test "$(grep -c '^Slept for 5 ticks' "$log")" = 2
 grep -Fx $'\x1ewasmos/1 ready=0,2,3 guests=0,2 status=ok' "$log"
 cp "$arch/smp.rs" "$scratch/$arch/"
 
+# Negotiate a single descriptor. Both boot reads and the cancelled
+# post-start read's retry must make progress through the same queue.
+rng=drivers/virtio-rng/src/lib.rs
+sed 's/^const QUEUE_SIZE: u16 = .*;/const QUEUE_SIZE: u16 = 1;/' "$rng" > "$scratch/$rng"
+grep -Fx 'const QUEUE_SIZE: u16 = 1;' "$scratch/$rng"
+boot 2
+grep -E '^entropy: .* two 16-byte reads passed$' "$log"
+grep -E '^rng: .* post-start read passed$' "$log"
+cp "$rng" "$scratch/$rng"
+
 # A real guest splits an apparent result across writes and then traps.
 # Only the failure record should reach the wire with a literal separator.
 cat > "$scratch/crates/wshell/src/main.rs" <<'RUST'
@@ -110,7 +120,6 @@ grep -F 'kernel: cpu 0: guest:' "$log"
 # Hold both guests asleep while the post-start entropy retry stalls.
 # The read deadline must win and shutdown must drain the remote guest.
 sed 's/wlib::sleep(5)/wlib::sleep(50000)/' crates/wshell/src/main.rs > "$scratch/crates/wshell/src/main.rs"
-rng=drivers/virtio-rng/src/lib.rs
 sed '/queue.as_ref().read_exact(dst).await/i\        core::future::pending::<()>().await;
 ' "$rng" > "$scratch/$rng"
 expect_failure 2
