@@ -19,6 +19,8 @@ use kernel_log::Cursor;
 use kernel_time::Timer;
 use spin::Once;
 
+mod polled;
+
 // Nominally one second. The shutdown budget covers the entire backlog.
 const DRAIN_TICKS: u64 = 100;
 
@@ -49,57 +51,57 @@ pub fn interrupt() {
 
 pub fn emergency(args: Arguments) {
     if let Some(r) = UART.get() {
-        r.port.try_with(|p| p.emergency(args));
+        r.port.try_with(|port| {
+            port.begin_emergency();
+            let _ = polled::send(port, args, 100_000);
+        });
     }
 }
 
-struct Serial(&'static IrqMutex<Uart>, &'static Timer);
-struct Writer {
+struct Serial {
     port: &'static IrqMutex<Uart>,
-    timer: &'static Timer,
 }
 
 impl Driver for Serial {
     const NAME: &'static str = "serial";
-    type Resources = (&'static Reservation, &'static Timer);
-    type Interface = Writer;
+    type Resources = &'static Reservation;
+    // The single console task owns the bound device for its entire lifetime.
+    type Interface = ();
     type Error = ErrorKind;
-    async fn start(
-        (r, timer): Self::Resources,
-        _: &impl kernel_devices::Timer,
-    ) -> Result<Self, ErrorKind> {
+    async fn start(r: Self::Resources, _: &impl kernel_devices::Timer) -> Result<Self, ErrorKind> {
         let irq = r.irq.with(Option::take).ok_or(ErrorKind::Unsupported)?;
         if !r.port.with(Uart::prepare) || !arch::route_uart(irq) {
             return Err(ErrorKind::Unsupported);
         }
-        Ok(Self(&r.port, timer))
+        Ok(Self { port: &r.port })
     }
-    fn interface(&self) -> Writer {
-        Writer {
-            port: self.0,
-            timer: self.1,
-        }
-    }
+
+    fn interface(&self) {}
 }
 
 impl Drop for Serial {
     fn drop(&mut self) {
-        self.0.with(Uart::stop);
+        self.port.with(Uart::stop);
         TX.clear_waker();
         NEW_RECORD.clear_waker();
     }
 }
 
-impl ErrorType for Writer {
+struct Writer<'a> {
+    serial: Serial,
+    timer: &'a Timer,
+}
+
+impl ErrorType for Writer<'_> {
     type Error = ErrorKind;
 }
-impl Write for Writer {
+impl Write for Writer<'_> {
     // Only used during shutdown. Neither UART promises an IRQ when
     // the last stop bit leaves the shift register. Sleep between checks.
     async fn flush(&mut self) -> Result<(), ErrorKind> {
         if self
             .timer
-            .within(DRAIN_TICKS, || self.port.with(Uart::drained))
+            .within(DRAIN_TICKS, || self.serial.port.with(Uart::drained))
             .await
         {
             Ok(())
@@ -111,7 +113,7 @@ impl Write for Writer {
         if bytes.is_empty() {
             return Ok(0);
         }
-        Ok(transmit(&TX, || self.port.with(|p| p.queue(bytes))).await)
+        Ok(transmit(&TX, || self.serial.port.with(|p| p.queue(bytes))).await)
     }
 }
 
@@ -135,8 +137,8 @@ async fn pump(
     closing: &Cell<bool>,
 ) -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
     let r = UART.get().ok_or(ErrorKind::NotFound)?;
-    let (_owner, mut writer) =
-        bind::<Serial>((r, timer), &DeviceTimer(timer), async |_| Ok(())).await?;
+    let (serial, ()) = bind::<Serial>(r, &DeviceTimer(timer), async |_| Ok(())).await?;
+    let mut writer = Writer { serial, timer };
     let mut cursor = Cursor::default();
     let mut first = true;
     loop {

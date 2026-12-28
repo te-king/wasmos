@@ -2,10 +2,7 @@
 #![no_std]
 
 use arm_pl011_uart::{Interrupts, PL011Registers, UniqueMmioPointer};
-use core::{
-    fmt::{self, Write},
-    ptr::NonNull,
-};
+use core::ptr::NonNull;
 
 pub struct Uart<'a>(arm_pl011_uart::Uart<'a>);
 
@@ -31,10 +28,9 @@ impl<'a> Uart<'a> {
         self.0.set_interrupt_masks(Interrupts::TXI);
         let mut sent = 0;
         for &byte in bytes.iter().take(16) {
-            if self.0.is_tx_fifo_full() {
+            if !self.try_send(byte) {
                 break;
             }
-            self.0.write_word(byte);
             sent += 1;
         }
         sent
@@ -58,45 +54,16 @@ impl<'a> Uart<'a> {
         self.0.is_tx_fifo_empty() && !self.0.is_busy()
     }
 
-    pub fn emergency(&mut self, args: fmt::Arguments<'_>) {
+    pub fn begin_emergency(&mut self) {
         self.stop();
-        let _ = Bounded::new(self, 100_000).send(args);
-    }
-}
-
-struct Bounded<'a, 'b> {
-    uart: &'a mut Uart<'b>,
-    remaining: usize,
-}
-
-impl<'a, 'b> Bounded<'a, 'b> {
-    fn new(uart: &'a mut Uart<'b>, remaining: usize) -> Self {
-        Self { uart, remaining }
     }
 
-    fn wait(&mut self, mut ready: impl FnMut(&mut Uart<'_>) -> bool) -> fmt::Result {
-        while self.remaining > 0 {
-            self.remaining -= 1;
-            if ready(self.uart) {
-                return Ok(());
-            }
-            core::hint::spin_loop();
+    pub fn try_send(&mut self, byte: u8) -> bool {
+        if self.0.is_tx_fifo_full() {
+            return false;
         }
-        Err(fmt::Error)
-    }
-    fn send(mut self, args: fmt::Arguments<'_>) -> fmt::Result {
-        self.write_fmt(args)?;
-        self.wait(|uart| uart.drained())
-    }
-}
-
-impl Write for Bounded<'_, '_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            self.wait(|uart| !uart.0.is_tx_fifo_full())?;
-            self.uart.0.write_word(byte);
-        }
-        Ok(())
+        self.0.write_word(byte);
+        true
     }
 }
 
@@ -124,7 +91,7 @@ mod tests {
             let mut uart = unsafe { Uart::reserve(NonNull::from(&mut bank).cast()) };
             assert_eq!(uart.queue(b"hello"), 0);
             assert!(!uart.acknowledge());
-            assert!(Bounded::new(&mut uart, 3).send(format_args!("!")).is_err());
+            assert!(!uart.try_send(b'!'));
         }
         assert_eq!(bank.0[0], 0);
         assert_eq!(bank.0[0x38 / 4], 1 << 5);
@@ -140,11 +107,7 @@ mod tests {
             // SAFETY: exclusive aligned register storage for the test.
             let mut uart = unsafe { Uart::reserve(NonNull::from(&mut bank).cast()) };
             assert_eq!(uart.drained(), flags == EMPTY);
-            assert!(Bounded::new(&mut uart, 1).send(format_args!("!")).is_err());
-            assert_eq!(
-                Bounded::new(&mut uart, 2).send(format_args!("!")).is_ok(),
-                flags == EMPTY
-            );
+            assert!(uart.try_send(b'!'));
         }
     }
 
