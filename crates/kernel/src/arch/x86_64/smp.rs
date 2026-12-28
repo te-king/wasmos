@@ -80,21 +80,19 @@ impl Processors {
     fn iter(&self) -> impl Iterator<Item = (CpuId, &ProcessorInformation)> {
         (0..).map(CpuId::nth).zip(&self.0)
     }
-}
 
-/// The processors as log lines: a summary, then one per processor, marking
-/// the bootstrap processor.
-impl fmt::Display for Processors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// Each line gets a separate record, regardless of the number of CPUs.
+    pub fn report(&self, mut line: impl FnMut(fmt::Arguments<'_>)) {
         let total = self.len();
         let plural = if total == 1 { "" } else { "s" };
         let enabled = self.iter().filter(|(_, cpu)| cpu.is_enabled()).count();
-        writeln!(f, "smp: {total} processor{plural}, {enabled} enabled")?;
-        self.iter().try_for_each(|(id, cpu)| {
+        line(format_args!(
+            "smp: {total} processor{plural}, {enabled} enabled"
+        ));
+        for (id, cpu) in self.iter() {
             let role = if id == CpuId::BSP { " (bsp)" } else { "" };
             let loc = &cpu.location;
-            writeln!(
-                f,
+            line(format_args!(
                 "smp: cpu {id}{role}: apic {}, package {} core {} thread {}{}{}",
                 cpu.processor_id,
                 loc.package,
@@ -102,8 +100,8 @@ impl fmt::Display for Processors {
                 loc.thread,
                 if cpu.is_enabled() { "" } else { ", disabled" },
                 if cpu.is_healthy() { "" } else { ", unhealthy" },
-            )
-        })
+            ));
+        }
     }
 }
 
@@ -226,6 +224,29 @@ async fn start_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_inventory_emits_one_complete_record_per_cpu() {
+        let cpus = Processors(
+            (0..24)
+                .map(|id| {
+                    let mut cpu = ProcessorInformation::default();
+                    cpu.processor_id = id;
+                    cpu
+                })
+                .collect(),
+        );
+        let mut records = Vec::new();
+        cpus.report(|line| {
+            let record = kernel_log::Record::new(log::Level::Info, "smp", format_args!("{line}\n"));
+            assert!(!record.truncated);
+            records.push(record.message);
+        });
+        assert_eq!(records.len(), 25);
+        assert_eq!(records[0].as_str(), "smp: 24 processors, 0 enabled\n");
+        assert!(records[1].starts_with("smp: cpu 0 (bsp):"));
+        assert!(records[24].starts_with("smp: cpu 23: apic 23,"));
+    }
 
     #[test]
     fn bsp_is_first_and_aps_keep_firmware_order() {
