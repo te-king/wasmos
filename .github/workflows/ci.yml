@@ -36,5 +36,5 @@ jobs:
       - name: Boot AArch64 scenarios
         run: scripts/check aarch64
 
-      - name: Check startup faults, sparse CPUs and guest failure
+      - name: Check x86 exceptions, startup faults, sparse CPUs and guest failure
         run: scripts/check faults

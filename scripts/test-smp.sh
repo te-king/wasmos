@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Inject startup and workload faults in a scratch kernel. Keep the real runner, normal
-# kernel builds and the checkout free of test-only switches.
+# Inject exceptions, startup and workload faults in scratch kernels only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
@@ -26,6 +25,38 @@ expect_failure() {
     grep -Fx $'\x1ewasmos/1 status=failed' "$log"
     test "$(grep -c $'^\x1e' "$log")" = 1
 }
+
+# Exercise the installed IDT before enabling interrupts. Inject only in
+# scratch images, leaving the regular boot path and stack untouched.
+probe() {
+    sed "/int::INTERRUPT_TABLE.load();/a\\        $1" \
+        "$arch/boot.rs" > "$scratch/$arch/boot.rs"
+}
+
+probe 'interrupts::int3();'
+boot 4
+test "$(grep -cFx 'EXCEPTION: BREAKPOINT' "$log")" = 4
+grep -Fx $'\x1ewasmos/1 ready=0,1,2,3 guests=0,1 status=ok' "$log"
+
+probe 'unsafe { core::arch::asm!("ud2") };'
+expect_failure 1
+grep -E 'cpu 0: invalid opcode at 0x[[:xdigit:]]+' "$log"
+
+# A selector beyond the GDT limit supplies a nonzero error code.
+probe 'unsafe { core::arch::asm!("mov ds, ax", in("ax") 0xfff8u16) };'
+expect_failure 1
+grep -E 'cpu 0: general protection fault at 0x[[:xdigit:]]+, error code 0xfff8' "$log"
+
+# A canonical address outside OVMF's identity map. First fault on a read,
+# then fault during exception delivery to exercise the double-fault IST.
+probe 'unsafe { core::arch::asm!("mov rax, [rax]", inout("rax") 0x600000000000u64 => _) };'
+expect_failure 1
+grep -E 'cpu 0: page fault at 0x[[:xdigit:]]+, accessing 0x600000000000 \(PageFaultErrorCode' "$log"
+
+probe 'if id == CpuId::BSP { unsafe { core::arch::asm!("mov rsp, {0}", "ud2", in(reg) 0x600000000000u64, options(noreturn)) } }'
+expect_failure 1
+grep -E 'cpu 0: double fault at 0x[[:xdigit:]]+, last page fault at 0x5fffffff[[:xdigit:]]{4}' "$log"
+cp "$arch/boot.rs" "$scratch/$arch/"
 
 # CPU 2 has no guest. Successful execution on CPUs 0 and 1 used to hide
 # its failure after the trampoline released the shared handoff.

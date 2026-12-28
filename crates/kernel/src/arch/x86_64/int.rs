@@ -8,12 +8,13 @@ use spin::LazyLock;
 use x2apic::lapic::{LocalApic, LocalApicBuilder, xapic_base};
 use x86_64::{
     instructions::port::Port,
+    registers::segmentation::{CS, Segment},
     structures::idt::{InterruptDescriptorTable, InterruptStackFrame},
 };
 
 use super::{
     cpu::{CpuId, Local},
-    exception, pci,
+    exception, gdt, pci,
 };
 use crate::logln;
 
@@ -210,19 +211,16 @@ pub unsafe fn disable_legacy_pic() {
     }
 }
 
-/// Every processor's interrupt table: the exception handlers, plus the
-/// local APIC's interrupts and the devices'. Its gates name the kernel's code segment and the
-/// task state segment's interrupt stacks, so a processor may only load it
-/// once it has its own descriptor table (see `boot::Heap::init_cpu`).
+/// Every CPU loads its own GDT and TSS before using this shared table.
 pub static INTERRUPT_TABLE: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
+    // set_handler_fn copies the active CS into each gate. All CPUs use the
+    // same kernel selector after gdt::load_own.
+    assert_eq!(CS::get_reg(), gdt::KERNEL_CODE);
     let mut idt = exception::table();
-    exception::gate(&mut idt[InterruptIndex::Timer.vector()], timer_handler);
-    exception::gate(&mut idt[InterruptIndex::Error.vector()], error_handler);
-    exception::gate(
-        &mut idt[InterruptIndex::Spurious.vector()],
-        spurious_handler,
-    );
-    exception::gate(&mut idt[InterruptIndex::Wake.vector()], wake_handler);
+    idt[InterruptIndex::Timer.vector()].set_handler_fn(timer_handler);
+    idt[InterruptIndex::Error.vector()].set_handler_fn(error_handler);
+    idt[InterruptIndex::Spurious.vector()].set_handler_fn(spurious_handler);
+    idt[InterruptIndex::Wake.vector()].set_handler_fn(wake_handler);
     pci::install_gates(&mut idt);
     idt
 });

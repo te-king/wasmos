@@ -31,7 +31,7 @@ can run independently from the repository root.
 | `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
 | `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers and single CPU |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
-| `scripts/check faults` | x86 startup deadlines, sparse CPU IDs, guest output imitating success, guest trap and stalled entropy retry |
+| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, guest output imitating success, guest trap and stalled entropy retry |
 
 The boot groups require Bash and the corresponding QEMU executable. Fault
 tests build modified images in a temporary directory and leave the checkout
