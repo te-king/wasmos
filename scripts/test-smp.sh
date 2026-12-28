@@ -12,8 +12,10 @@ log="$scratch/boot.log"
 # anchor must stop the test before it can boot the wrong image.
 edit_once() {
     local text=$1 action=$2 anchor=$3 code=$4
+    # Strip through the first (#) and last (##) match. Different suffixes
+    # mean multiple matches, even when they share characters.
     local suffix=${text#*"$anchor"}
-    if [[ -z $anchor || $text == "$suffix" || $suffix == *"$anchor"* ]]; then
+    if [[ -z $anchor || $text == "$suffix" || ${text##*"$anchor"} != "$suffix" ]]; then
         echo "expected exactly one occurrence of '$anchor'" >&2
         return 1
     fi
@@ -35,10 +37,11 @@ inject() {
     }
 }
 
-# Verify the two failure modes that silent substitutions used to miss.
-for input in 'aXb' 'a.b a.b' $'a.b\na.b'; do
-    if edit_once "$input" replace 'a.b' 'change' >/dev/null 2>&1; then
-        echo "accepted missing or ambiguous fault anchor" >&2
+# Include overlapping occurrences and a near match with different punctuation.
+test "$(edit_once 'aXa.a' replace 'a.a' 'ok')" = 'aXok'
+for input in 'aXa' 'a.a a.a' $'a.a\na.a' 'a.a.a'; do
+    if edit_once "$input" replace 'a.a' 'change' >/dev/null 2>&1; then
+        echo "accepted missing or ambiguous fault anchor in '$input'" >&2
         exit 1
     fi
 done
