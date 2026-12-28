@@ -24,6 +24,8 @@ impl<'a> Uart<'a> {
         self.0.read_identification().is_valid()
     }
 
+    /// A short write may never cross the TX interrupt threshold. Report
+    /// accepted bytes immediately. Only a full FIFO needs a wakeup.
     pub fn queue(&mut self, bytes: &[u8]) -> usize {
         // Arm before priming. QEMU may complete the write immediately.
         self.0.set_interrupt_masks(Interrupts::TXI);
@@ -76,6 +78,16 @@ mod tests {
     use super::*;
     #[repr(align(4096))]
     struct Bank([u32; 1024]);
+    #[test]
+    fn short_writes_succeed_without_a_threshold_interrupt() {
+        let mut bank = Bank([0; 1024]);
+        // SAFETY: exclusive aligned register storage for the test.
+        let mut uart = unsafe { Uart::reserve(NonNull::from(&mut bank).cast()) };
+        assert_eq!(uart.queue(b"x"), 1);
+        assert!(!uart.acknowledge());
+        assert_eq!(uart.queue(b"abc"), 3);
+        assert!(!uart.acknowledge());
+    }
     #[test]
     fn full_fifo_arms_tx_without_overwriting_data() {
         let mut bank = Bank([0; 1024]);
