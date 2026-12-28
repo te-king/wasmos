@@ -14,17 +14,6 @@ pub(super) struct Completed {
     pub remote: Option<CpuId>,
 }
 
-impl Completed {
-    pub fn report(&self) {
-        let result = wasmos_abi::boot::Success {
-            ready: &self.ready,
-            remote: self.remote,
-        };
-        // The last guest print need not have ended with a newline.
-        crate::logging::terminal(format_args!("\n{result}\n"));
-    }
-}
-
 type GuestResult = Result<(), kernel_wasm::Error>;
 
 /// Keep cancellation independent of the FIFO. Dropping the sender also

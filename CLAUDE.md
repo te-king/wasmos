@@ -51,7 +51,7 @@ The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `t
 ### Architecture layer (`crates/kernel/src/arch/`)
 - `arch/mod.rs` picks the architecture module with `#[cfg(target_arch)]` and re-exports the only interface the rest of the kernel may use: `Uart`, `route_uart`, `hardware_id`, `CpuId`, `WakeTarget` and `wake` (for the executor's cross-processor wake-ups), `disable_interrupts` for the log. What drivers need goes through `kernel_devices::Platform` instead, implemented in each architecture’s `pci.rs`.
 - Code outside `arch/` must not use `x86_64`, `x2apic` or other architecture crates directly. Those are `cfg(target_arch = "x86_64")` dependencies in `crates/kernel/Cargo.toml`. If neutral code needs something new, add it to the interface.
-- Each architecture owns its preparation before firmware exit, early hardware initialization, stack switch, interrupt handling, panic handler and shutdown policy.
+- Each architecture owns its preparation before firmware exit, early hardware initialization, stack switch, interrupt handling, shutdown mechanism. Shared logging code emits the terminal outcome and handles panics.
 - Both targets share the UEFI entry point in `boot.rs`, the allocator in `memory/mod.rs`, stack allocation in `memory/stack.rs` and logical CPU IDs.
 
 ### Shared UEFI handoff (`crates/kernel/src/boot.rs`)

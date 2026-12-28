@@ -65,15 +65,38 @@ fn append(level: Level, target: &str, args: Arguments) {
 /// never append a second verdict or wait on the interrupted writer.
 static TERMINAL: AtomicBool = AtomicBool::new(false);
 
-pub fn terminal(args: Arguments) {
+fn terminal(args: Arguments) {
     if !TERMINAL.swap(true, Ordering::Relaxed) {
         crate::console::emergency(args);
     }
 }
 
-/// Never wait for a lock held by interrupted code.
-#[cfg(not(test))]
-pub fn log_panic(args: Arguments) {
+/// Report only after the console has drained. No normal writer or replay
+/// may follow the terminal record.
+pub(crate) fn finish(result: Result<crate::run::Completed, impl core::fmt::Display>) -> ! {
     arch::disable_interrupts();
-    terminal(args);
+    match result {
+        Ok(completed) => {
+            let result = wasmos_abi::boot::Success {
+                ready: &completed.ready,
+                remote: completed.remote,
+            };
+            // The last guest print need not have ended with a newline.
+            terminal(format_args!("\n{result}\n"));
+            arch::succeed()
+        }
+        Err(err) => fail(format_args!("kernel: {err}")),
+    }
+}
+
+fn fail(message: Arguments) -> ! {
+    terminal(format_args!("\n{message}\n{}\n", wasmos_abi::boot::FAILED));
+    arch::fail()
+}
+
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    arch::disable_interrupts();
+    fail(format_args!("Kernel panic: {info}"))
 }

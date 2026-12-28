@@ -33,7 +33,7 @@ pub enum Error {
     #[error("cpu {cpu}: guest job cancelled")]
     Cancelled { cpu: CpuId },
     // Each driver's error was already logged as it happened.
-    #[error("PCI driver startup failed")]
+    #[error("PCI driver startup failed: {0}")]
     Driver(#[source] drivers::Error),
     #[error("PCI device failed: {0}")]
     Service(#[source] drivers::Error),

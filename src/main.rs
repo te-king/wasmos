@@ -190,7 +190,11 @@ fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
         bail!("truncated or oversized kernel boot result");
     };
     // Accept either line ending from the serial backend.
-    if line.strip_suffix(b"\r").unwrap_or(line) != expected.as_bytes() {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line == wasmos_abi::boot::FAILED.as_bytes() {
+        bail!("kernel reported failure");
+    }
+    if line != expected.as_bytes() {
         bail!("invalid kernel boot result for {cpus} requested CPU(s)");
     }
     Ok(())

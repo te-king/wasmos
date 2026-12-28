@@ -1,4 +1,4 @@
-use core::{convert::Infallible, fmt::Display};
+use core::convert::Infallible;
 
 #[cfg(feature = "qemu-exit")]
 use driver_qemu_exit::ExitCode;
@@ -8,7 +8,7 @@ use x86_64::instructions::{hlt, interrupts};
 
 #[cfg(debug_assertions)]
 use super::critical;
-use crate::{kernel_main, logging, work};
+use crate::{kernel_main, logging::finish, work};
 
 mod boot;
 mod cpu;
@@ -16,7 +16,6 @@ mod exception;
 mod gdt;
 mod int;
 mod paging;
-mod panic;
 mod pci;
 mod smp;
 mod stack;
@@ -94,36 +93,18 @@ fn run(local: cpu::Local, root: impl Future<Output = Infallible> + 'static) -> !
     )
 }
 
-/// Ends the kernel with its result. This is the only place that decides
-/// whether the kernel succeeded.
-///
-/// Boot services are gone, so there is no firmware left to return to. Under
-/// QEMU the debug-exit port ends the emulator. Elsewhere, success powers the
-/// machine off and failure halts, leaving the log readable.
-fn finish(result: Result<crate::run::Completed, impl Display>) -> ! {
-    match result {
-        Ok(completed) => {
-            completed.report();
-            #[cfg(feature = "qemu-exit")]
-            // SAFETY: The runner reserves the debug-exit port for this build.
-            unsafe {
-                ExitCode::Success.exit()
-            };
-            uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
-        }
-        Err(err) => {
-            logging::terminal(format_args!(
-                "kernel: {err}\n{}\n",
-                wasmos_abi::boot::FAILED
-            ));
-            fail()
-        }
-    }
+pub(crate) fn succeed() -> ! {
+    #[cfg(feature = "qemu-exit")]
+    // SAFETY: The runner reserves the debug-exit port for this build.
+    unsafe {
+        ExitCode::Success.exit()
+    };
+    uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None)
 }
 
 /// Ends the kernel in failure, once the failure has been logged: under QEMU
 /// the debug-exit port ends the emulator, and elsewhere this processor halts.
-fn fail() -> ! {
+pub(crate) fn fail() -> ! {
     #[cfg(feature = "qemu-exit")]
     // SAFETY: The runner reserves the debug-exit port for this build.
     unsafe {
