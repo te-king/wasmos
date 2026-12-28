@@ -41,7 +41,7 @@ fn bsp_main(heap: boot::Heap<boot::Bsp>, startup: Result<smp::Startup, smp::Prep
         Ok(startup) => startup,
         Err(err) => finish(Err(KernelError::Prepare(err))),
     };
-    log!("{}", startup.processors);
+    startup.processors.report(|line| crate::logln!("{line}"));
     work::init(startup.processors.len());
     run(local, async move {
         let result = clock
