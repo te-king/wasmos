@@ -75,14 +75,13 @@ fn bsp_main(
         },
         |executor| interrupts::idle(smp, || executor.is_pending()),
         async move {
-            let result = clock
-                .serve(async |timer| {
-                    #[cfg(debug_assertions)]
-                    check_busy_timer();
-                    let ready = smp::start(&targets, timer).await;
-                    kernel_main(timer, pci, ready).await
-                })
-                .await;
+            let result = crate::run_bsp(clock, async |timer| {
+                #[cfg(debug_assertions)]
+                check_busy_timer();
+                let ready = smp::start(&targets, timer).await;
+                kernel_main(timer, pci, ready).await
+            })
+            .await;
             finish(result)
         },
     )

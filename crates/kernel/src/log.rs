@@ -1,6 +1,9 @@
 use crate::arch;
 use ::log::{Level, LevelFilter, Log, Metadata};
-use core::fmt::Arguments;
+use core::{
+    fmt::Arguments,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use kernel_log::{History, Record, SLOTS};
 
 pub(super) static HISTORY: History<SLOTS> = History::new();
@@ -50,9 +53,14 @@ pub fn _log(level: Level, target: &str, args: Arguments) {
     crate::console::notify();
 }
 
-/// Terminal framing bypasses history and is never replayed.
+/// At most one CPU can start a terminal record. A concurrent panic must
+/// never append a second verdict or wait on the interrupted writer.
+static TERMINAL: AtomicBool = AtomicBool::new(false);
+
 pub fn terminal(args: Arguments) {
-    crate::console::emergency(args);
+    if !TERMINAL.swap(true, Ordering::Relaxed) {
+        crate::console::emergency(args);
+    }
 }
 
 /// Never wait for a lock held by interrupted code.

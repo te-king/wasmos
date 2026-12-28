@@ -53,21 +53,48 @@ impl<'a> Uart<'a> {
         self.0.clear_interrupts(Interrupts::TXI);
     }
 
+    /// The FIFO can be empty while the shift register is still busy.
+    pub fn drained(&mut self) -> bool {
+        self.0.is_tx_fifo_empty() && !self.0.is_busy()
+    }
+
     pub fn emergency(&mut self, args: fmt::Arguments<'_>) {
         self.stop();
-        let _ = Bounded(&mut self.0, 100_000).write_fmt(args);
+        let _ = Bounded::new(self, 100_000).send(args);
     }
 }
 
-struct Bounded<'a, 'b>(&'a mut arm_pl011_uart::Uart<'b>, usize);
+struct Bounded<'a, 'b> {
+    uart: &'a mut Uart<'b>,
+    remaining: usize,
+}
+
+impl<'a, 'b> Bounded<'a, 'b> {
+    fn new(uart: &'a mut Uart<'b>, remaining: usize) -> Self {
+        Self { uart, remaining }
+    }
+
+    fn wait(&mut self, mut ready: impl FnMut(&mut Uart<'_>) -> bool) -> fmt::Result {
+        while self.remaining > 0 {
+            self.remaining -= 1;
+            if ready(self.uart) {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(fmt::Error)
+    }
+    fn send(mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        self.write_fmt(args)?;
+        self.wait(|uart| uart.drained())
+    }
+}
+
 impl Write for Bounded<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
-            while self.0.is_tx_fifo_full() {
-                self.1 = self.1.checked_sub(1).ok_or(fmt::Error)?;
-                core::hint::spin_loop();
-            }
-            self.0.write_word(byte);
+            self.wait(|uart| !uart.0.is_tx_fifo_full())?;
+            self.uart.0.write_word(byte);
         }
         Ok(())
     }
@@ -97,10 +124,28 @@ mod tests {
             let mut uart = unsafe { Uart::reserve(NonNull::from(&mut bank).cast()) };
             assert_eq!(uart.queue(b"hello"), 0);
             assert!(!uart.acknowledge());
-            assert!(Bounded(&mut uart.0, 3).write_str("!").is_err());
+            assert!(Bounded::new(&mut uart, 3).send(format_args!("!")).is_err());
         }
         assert_eq!(bank.0[0], 0);
         assert_eq!(bank.0[0x38 / 4], 1 << 5);
+    }
+
+    #[test]
+    fn drain_requires_empty_fifo_and_idle_transmitter() {
+        const EMPTY: u32 = 1 << 7;
+        const BUSY: u32 = 1 << 3;
+        for flags in [0, BUSY, EMPTY | BUSY, EMPTY] {
+            let mut bank = Bank([0; 1024]);
+            bank.0[0x18 / 4] = flags;
+            // SAFETY: exclusive aligned register storage for the test.
+            let mut uart = unsafe { Uart::reserve(NonNull::from(&mut bank).cast()) };
+            assert_eq!(uart.drained(), flags == EMPTY);
+            assert!(Bounded::new(&mut uart, 1).send(format_args!("!")).is_err());
+            assert_eq!(
+                Bounded::new(&mut uart, 2).send(format_args!("!")).is_ok(),
+                flags == EMPTY
+            );
+        }
     }
 
     #[test]

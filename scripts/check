@@ -61,6 +61,12 @@ pc() {
     grep -F '1af4:1044' "$log"
     test "$(grep -c '^pci: .* -> ' "$log")" = 0
     cargo run --locked --no-default-features -- --cpus 1 --no-virtio-rng
+    # More processor lines than fit in one record. Replay must also
+    # start early enough to keep the first lines in the bounded history.
+    boot "$log" -- --cpus 24 --memory 512 --timeout 120
+    grep -Fx 'smp: 24 processors, 24 enabled' "$log"
+    test "$(grep -c '^smp: cpu ' "$log")" = 24
+    test "$(grep -cF '[truncated]' "$log")" = 0
     cargo run --locked --release
 }
 

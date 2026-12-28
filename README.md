@@ -29,9 +29,9 @@ can run independently from the repository root.
 | Command | Coverage |
 | --- | --- |
 | `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
-| `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers and single CPU |
+| `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers, one and 24 CPUs |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
-| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, guest output imitating success, guest trap and stalled entropy retry |
+| `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, guest output imitating success, guest trap, stalled entropy retry, unavailable console, masked TX interrupt and log overflow |
 
 The boot groups require Bash and the corresponding QEMU executable. Fault
 tests build modified images in a temporary directory and leave the checkout
@@ -66,6 +66,33 @@ firmware left the entire advertised bus range identity-mapped as readable
 device memory. If the window is missing or fails that check, the kernel
 logs the reason and continues without scanning PCI. The x86_64 kernel
 continues to use the standard configuration ports.
+
+## Kernel log and console
+
+The kernel keeps a 64 KiB in-memory [log](crates/kernel-log/) from entry.
+Each record owns its text, level, target, CPU identifier and available tick
+count. Long messages are truncated at a UTF-8 boundary. Each reader has
+its own cursor and can count exactly how many records it missed.
+
+Before leaving UEFI the kernel replays the history to firmware stdout if
+available. It then buffers messages until a [console](crates/kernel/src/console.rs)
+binds on the bootstrap processor. The console replays all retained records,
+so a serial terminal shared with firmware can show the boot banner twice.
+
+The console starts alongside secondary CPUs and runs through PCI startup and guest work. Its asynchronous
+writer returns the number of bytes accepted by the FIFO. When the port
+cannot accept more, the writer waits for a transmit interrupt. The PC uses
+the standard COM1 or COM2 pin on the IOAPIC. Arm virt uses a GICv2 SPI
+from ACPI SPCR or the PL011 Device Tree node. Missing or unsupported
+routing leaves the log in RAM. A stalled write times out after 100 ticks.
+Other drivers and guests continue in either case.
+
+At shutdown the console has 100 ticks to finish the backlog and drain the
+transmitter. The kernel then masks UART interrupts and sends the terminal
+result. One polling budget covers the whole result, including the wait
+for the final byte to leave the UART. Panics also use this path and
+skip output when the port is busy. A broken serial link can still
+prevent the runner from verifying the result. No log is saved to disk.
 
 ## PCI drivers
 
@@ -143,8 +170,10 @@ entropy: 0000:00:02.0 two 16-byte reads passed
 
 Driver crates live under [drivers/](drivers/). The platform selects the
 console, PCI configuration ports and QEMU exit device during startup.
-Only PCI functions participate in runtime binding. The kernel does not
-load external code or rescan for hotplug events.
+The console binds directly to the board's resources. PCI drivers match
+enumerated functions. Both use the [same startup routine](crates/kernel-devices/src/driver.rs)
+to start the driver, run any diagnostic and publish the typed interface
+after success. All drivers are compiled in. Hotplug is unsupported.
 
 ## WebAssembly limits
 

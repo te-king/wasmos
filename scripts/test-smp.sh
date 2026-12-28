@@ -26,6 +26,36 @@ expect_failure() {
     test "$(grep -c $'^\x1e' "$log")" = 1
 }
 
+# Console availability is independent of the workload verdict. Without
+# a route, or with the IOAPIC pin left masked so the first TX interrupt
+# never reaches the writer, normal output must stop. Emergency framing
+# still has to work.
+expect_console_loss() {
+    boot 2
+    test "$(grep -c $'\x1e' "$log")" = 1
+    grep -Fx $'\x1ewasmos/1 ready=0,1 guests=0,1 status=ok' "$log"
+    test "$(grep -Ec 'platform: UEFI|uart: TX|Hello, world!' "$log")" = 0
+}
+
+sed 's/reserve(port, board.uart_irq)/reserve(port, None)/' "$arch/boot.rs" > "$scratch/$arch/boot.rs"
+expect_console_loss
+cp "$arch/boot.rs" "$scratch/$arch/"
+
+sed '/apic.enable_irq(irq);/d' "$arch/int.rs" > "$scratch/$arch/int.rs"
+expect_console_loss
+cp "$arch/int.rs" "$scratch/$arch/"
+
+# Overwrite the oldest boot records before a console subscribes. The
+# reader must report the gap, deliver the tail, then follow live records.
+main=$arch/mod.rs
+sed '/startup.processors.report/i\    for n in 0..80 { crate::logln!("backlog {n}"); }' "$main" > "$scratch/$main"
+boot 2
+grep -E '^log: lost [1-9][0-9]* records$' "$log"
+grep -Fx 'backlog 79' "$log"
+test "$(grep -cFx 'Slept for 5 ticks' "$log")" = 2
+test "$(grep -c $'\x1e' "$log")" = 1
+cp "$main" "$scratch/$main"
+
 # Exercise the installed IDT before enabling interrupts. Inject only in
 # scratch images, leaving the regular boot path and stack untouched.
 probe() {
