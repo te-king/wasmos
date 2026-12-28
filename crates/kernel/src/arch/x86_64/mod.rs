@@ -150,3 +150,6 @@ pub(crate) fn hardware_id() -> u64 {
         (__cpuid(1).ebx >> 24).into()
     }
 }
+
+#[cfg(not(test))]
+pub(crate) use driver_uart16550::panic_write;

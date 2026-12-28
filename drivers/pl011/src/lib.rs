@@ -29,6 +29,26 @@ pub unsafe fn open(base: NonNull<u8>) -> (Console, EmergencyConsole) {
     (Uart::new(regs), EmergencyConsole)
 }
 
+/// The firmware-configured UART remains exclusively borrowed. Bound the
+/// entire message so a stalled FIFO cannot prevent termination.
+pub fn panic_write(port: &mut Console, _: EmergencyConsole, args: fmt::Arguments<'_>) {
+    use fmt::Write;
+    struct Bounded<'a>(&'a mut Console, usize);
+    impl Write for Bounded<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for byte in s.bytes() {
+                while self.0.is_tx_fifo_full() {
+                    self.1 = self.1.checked_sub(1).ok_or(fmt::Error)?;
+                    core::hint::spin_loop();
+                }
+                self.0.write_word(byte);
+            }
+            Ok(())
+        }
+    }
+    let _ = Bounded(port, 100_000).write_fmt(args);
+}
+
 #[test]
 fn panic_fallback_never_touches_the_busy_uart() {
     use core::fmt::Write;

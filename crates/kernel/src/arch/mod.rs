@@ -65,3 +65,6 @@ impl fmt::Display for CpuId {
         write!(f, "{}", self.0)
     }
 }
+
+#[cfg(not(test))]
+pub(crate) use imp::panic_write;
