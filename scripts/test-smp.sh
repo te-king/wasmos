@@ -8,6 +8,41 @@ cp -R .cargo Cargo.toml Cargo.lock rust-toolchain.toml build.rs src crates drive
 arch=crates/kernel/src/arch/x86_64
 log="$scratch/boot.log"
 
+# Match literal Rust source, including punctuation. An ambiguous or stale
+# anchor must stop the test before it can boot the wrong image.
+edit_once() {
+    local text=$1 action=$2 anchor=$3 code=$4
+    local suffix=${text#*"$anchor"}
+    if [[ -z $anchor || $text == "$suffix" || $suffix == *"$anchor"* ]]; then
+        echo "expected exactly one occurrence of '$anchor'" >&2
+        return 1
+    fi
+    case "$action" in
+        before) code="$code"$'\n'"$anchor" ;;
+        after)  code="$anchor"$'\n'"$code" ;;
+        replace) ;;
+        *) echo "unknown edit '$action'" >&2; return 1 ;;
+    esac
+    printf '%s%s%s\n' "${text%%"$anchor"*}" "$code" "$suffix"
+}
+
+inject() {
+    local file=$1
+    # Each probe starts from the original, even when several target one file.
+    edit_once "$(<"$file")" "$2" "$3" "$4" > "$scratch/$file" || {
+        echo "could not inject fault in $file" >&2
+        return 1
+    }
+}
+
+# Verify the two failure modes that silent substitutions used to miss.
+for input in 'aXb' 'a.b a.b' $'a.b\na.b'; do
+    if edit_once "$input" replace 'a.b' 'change' >/dev/null 2>&1; then
+        echo "accepted missing or ambiguous fault anchor" >&2
+        exit 1
+    fi
+done
+
 boot() {
     : > "$log"
     (cd "$scratch" && cargo build --locked -p kernel --features qemu-exit \
@@ -37,18 +72,18 @@ expect_console_loss() {
     test "$(grep -Ec 'platform: UEFI|uart: TX|Hello, world!' "$log")" = 0
 }
 
-sed 's/reserve(port, board.uart_irq)/reserve(port, None)/' "$arch/boot.rs" > "$scratch/$arch/boot.rs"
+inject "$arch/boot.rs" replace 'reserve(port, board.uart_irq)' 'reserve(port, None)'
 expect_console_loss
 cp "$arch/boot.rs" "$scratch/$arch/"
 
-sed '/apic.enable_irq(irq);/d' "$arch/int.rs" > "$scratch/$arch/int.rs"
+inject "$arch/int.rs" replace 'apic.enable_irq(irq);' ''
 expect_console_loss
 cp "$arch/int.rs" "$scratch/$arch/"
 
 # Overwrite the oldest boot records before a console subscribes. The
 # reader must report the gap, deliver the tail, then follow live records.
 main=$arch/mod.rs
-sed '/startup.processors.report/i\    for n in 0..80 { log::info!("backlog {n}"); }' "$main" > "$scratch/$main"
+inject "$main" before 'startup.processors.report' 'for n in 0..80 { log::info!("backlog {n}"); }'
 boot 2
 grep -E '^log: lost [1-9][0-9]* records$' "$log"
 grep -Fx 'backlog 79' "$log"
@@ -59,8 +94,7 @@ cp "$main" "$scratch/$main"
 # Exercise the installed IDT before enabling interrupts. Inject only in
 # scratch images, leaving the regular boot path and stack untouched.
 probe() {
-    sed "/int::INTERRUPT_TABLE.load();/a\\        $1" \
-        "$arch/boot.rs" > "$scratch/$arch/boot.rs"
+    inject "$arch/boot.rs" after 'int::INTERRUPT_TABLE.load();' "$1"
 }
 
 probe 'interrupts::int3();'
@@ -92,25 +126,23 @@ cp "$arch/boot.rs" "$scratch/$arch/"
 # its failure after the trampoline released the shared handoff.
 stall() {
     local position=$1 phase=$2
-    sed "/\.arrived }\.store(true, Ordering::Release)/$position\
-        if id.index() == 2 { loop { core::hint::spin_loop() } }" \
-        "$arch/trampoline.rs" > "$scratch/$arch/trampoline.rs"
+    inject "$arch/trampoline.rs" "$position" \
+        'unsafe { &(*handoff).next.arrived }.store(true, Ordering::Release);' \
+        'if id.index() == 2 { loop { core::hint::spin_loop() } }'
     expect_failure 4
     grep -E "cpu 2: apic [0-9]+ $phase timed out" "$log"
     test "$(grep -c '^Hello, world!' "$log")" = 0
 }
 
-# sed inserts before (i) or after (a) the arrival store.
-stall i 'trampoline arrival'
-stall a 'mailbox worker'
+stall before 'trampoline arrival'
+stall after 'mailbox worker'
 
 # Ask firmware to disable AP 1 and mark AP 4 unhealthy before discovery.
 # Both retain their logical slots. AP 2 must run the second guest.
 cp "$arch/trampoline.rs" "$scratch/$arch/"
-sed '/let count = mp.get_number_of_processors()/i\
-    mp.enable_disable_ap(1, false, None)?;\
-    mp.enable_disable_ap(4, true, Some(false))?;
-' "$arch/smp.rs" > "$scratch/$arch/smp.rs"
+inject "$arch/smp.rs" before 'let count = mp.get_number_of_processors()' \
+    'mp.enable_disable_ap(1, false, None)?;
+    mp.enable_disable_ap(4, true, Some(false))?;'
 boot 5
 grep -Fx 'smp: 5 processors, 4 enabled' "$log"
 grep -E '^smp: cpu 1: apic 1, .* disabled$' "$log"
@@ -125,8 +157,7 @@ cp "$arch/smp.rs" "$scratch/$arch/"
 # Negotiate a single descriptor. Both boot reads and the cancelled
 # post-start read's retry must make progress through the same queue.
 rng=drivers/virtio-rng/src/lib.rs
-sed 's/^const QUEUE_SIZE: u16 = .*;/const QUEUE_SIZE: u16 = 1;/' "$rng" > "$scratch/$rng"
-grep -Fx 'const QUEUE_SIZE: u16 = 1;' "$scratch/$rng"
+inject "$rng" replace 'const QUEUE_SIZE: u16 = 8;' 'const QUEUE_SIZE: u16 = 1;'
 boot 2
 grep -E '^entropy: .* two 16-byte reads passed$' "$log"
 grep -E '^rng: .* post-start read passed$' "$log"
@@ -149,9 +180,8 @@ grep -F 'kernel: cpu 0: guest:' "$log"
 
 # Hold both guests asleep while the post-start entropy retry stalls.
 # The read deadline must win and shutdown must drain the remote guest.
-sed 's/wlib::sleep(5)/wlib::sleep(50000)/' crates/wshell/src/main.rs > "$scratch/crates/wshell/src/main.rs"
-sed '/queue.as_ref().read_exact(dst).await/i\        core::future::pending::<()>().await;
-' "$rng" > "$scratch/$rng"
+inject crates/wshell/src/main.rs replace 'wlib::sleep(5)' 'wlib::sleep(50000)'
+inject "$rng" before 'queue.as_ref().read_exact(dst).await' 'core::future::pending::<()>().await;'
 expect_failure 2
 test "$(grep -c '^Hello, world!' "$log")" = 2
 test "$(grep -c '^Slept for' "$log")" = 0
