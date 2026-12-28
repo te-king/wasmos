@@ -233,6 +233,15 @@ The kernel keeps the firmware mappings and uses PL011 for the console.
 Only QEMU `virt` at EL1 is supported. Firmware
 boots from a VirtIO disk and uses a temporary snapshot for its variables.
 
+To test a locally built wasmos image, use `--wasmos-kernel PATH`. This keeps
+the bundled machine defaults, device order and serial checks. Build the
+x86_64 image with the `qemu-exit` feature.
+
+```sh
+cargo build -p kernel --target aarch64-unknown-uefi
+cargo run -- --arch aarch64 --wasmos-kernel target/aarch64-unknown-uefi/debug/kernel.efi
+```
+
 To boot your own AArch64 UEFI executable, supply `--kernel`. External images
 retain the four-CPU default and can override the machine and CPU count.
 
@@ -244,7 +253,7 @@ On x86_64 the runner requires the success code from `isa-debug-exit`.
 On AArch64 it requires QEMU to exit with status zero. These exit rules
 also apply to external EFI images supplied with `--kernel`.
 
-Both bundled kernels must also end the serial stream with exactly one
+Bundled and replacement wasmos kernels must also end the serial stream with exactly one
 [versioned result](crates/abi/src/boot.rs). For example, a four-CPU run
 ends with `wasmos/1 ready=0,1,2,3 guests=0,1 status=ok` preceded by the
 ASCII record separator (0x1e). The runner checks the exact requested CPU

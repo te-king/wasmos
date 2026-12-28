@@ -17,7 +17,7 @@ enum Architecture {
     /// PC with ISA debug-exit. Uses the bundled wasmos kernel by default.
     #[value(name = "x86_64")]
     X86_64,
-    /// Arm virt board. The bundled kernel supports up to eight CPUs and GICv2.
+    /// Arm virt board. Wasmos supports up to eight CPUs and GICv2.
     Aarch64,
 }
 
@@ -74,11 +74,15 @@ struct Options {
     #[arg(long, value_enum, default_value = "x86_64")]
     arch: Architecture,
 
-    /// UEFI executable to boot. x86_64 images must signal success via ISA debug-exit.
+    /// External EFI image with its own serial format. x86_64 images must signal success via ISA debug-exit.
     #[arg(long, value_name = "EFI")]
     kernel: Option<PathBuf>,
 
-    /// Virtual CPUs (bundled AArch64 defaults to one and accepts 1–8, others default to four).
+    /// Replacement wasmos EFI image. Retain board defaults and verify the boot record.
+    #[arg(long, value_name = "EFI", conflicts_with = "kernel")]
+    wasmos_kernel: Option<PathBuf>,
+
+    /// Virtual CPUs (wasmos on AArch64 defaults to one and accepts 1–8, others default to four).
     #[arg(long)]
     cpus: Option<NonZeroU16>,
 
@@ -136,10 +140,10 @@ struct Options {
 
 fn main() -> Result<()> {
     let options = Options::parse();
-    options.validate()?;
-    let drive = options.boot_drive()?;
+    let launch = options.resolve()?;
+    let drive = launch.boot_drive()?;
     let (code, vars) = options.firmware()?;
-    let mut command = options.qemu_command(&code, &vars, drive.path());
+    let mut command = launch.qemu_command(&code, &vars, drive.path());
     let mut qemu = command.spawn().with_context(|| {
         format!(
             "failed to launch {}",
@@ -148,13 +152,7 @@ fn main() -> Result<()> {
     })?;
     let timeout = (options.timeout != 0).then(|| Duration::from_secs(options.timeout));
     let status = wait_with_timeout(&mut qemu, timeout)?;
-    options.arch.outcome(status.code())?;
-    if options.kernel.is_none() {
-        check_completion(
-            BufReader::new(fs::File::open(drive.path().join("serial.log"))?),
-            options.cpu_count(),
-        )?;
-    }
+    launch.verify(status.code(), drive.path())?;
     drive.close()?;
     Ok(())
 }
@@ -173,7 +171,7 @@ fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
             Some(b) if b == SEPARATOR as u8 && boundary => break,
             Some(b) if b == SEPARATOR as u8 => bail!("misplaced kernel result separator"),
             Some(b) => boundary = b == b'\n',
-            None => bail!("bundled kernel did not report a boot result"),
+            None => bail!("wasmos kernel did not report a boot result"),
         }
     }
     let ready: Vec<_> = (0..cpus).collect();
@@ -191,45 +189,55 @@ fn check_completion(serial: impl BufRead, cpus: u16) -> Result<()> {
     let Some(line) = record.strip_suffix(b"\n") else {
         bail!("truncated or oversized kernel boot result");
     };
-    // The x86 TTY emits CRLF, while the Arm UART writes LF.
+    // Accept either line ending from the serial backend.
     if line.strip_suffix(b"\r").unwrap_or(line) != expected.as_bytes() {
         bail!("invalid kernel boot result for {cpus} requested CPU(s)");
     }
     Ok(())
 }
 
+/// Resolve image selection and the guest contract before staging any files.
+struct Launch<'a> {
+    options: &'a Options,
+    image: &'a Path,
+    machine: &'a str,
+    cpus: u16,
+    wasmos: bool,
+}
+
 impl Options {
-    fn cpu_count(&self) -> u16 {
-        self.cpus
-            .map_or(if self.bundled_arm() { 1 } else { 4 }, NonZeroU16::get)
-    }
-
-    fn bundled_arm(&self) -> bool {
-        matches!(self.arch, Architecture::Aarch64) && self.kernel.is_none()
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self.bundled_arm()
-            && (self.cpus.is_some_and(|n| n.get() > 8)
-                || !matches!(
-                    self.machine.as_deref(),
-                    None | Some("virt" | "virt,gic-version=2")
-                ))
-        {
-            bail!("the bundled AArch64 kernel requires --machine virt and 1 to 8 CPUs");
-        }
-        Ok(())
-    }
-
-    /// Copy the selected image to the removable-media boot path for this guest.
-    fn boot_drive(&self) -> Result<TempDir> {
-        let kernel = self.kernel.as_deref().unwrap_or_else(|| self.arch.kernel());
-        let dir = tempfile::Builder::new().prefix("kernel").tempdir()?;
-        let efi_boot = dir.path().join("disk").join("EFI").join("BOOT");
-        fs::create_dir_all(&efi_boot)?;
-        fs::copy(kernel, efi_boot.join(self.arch.boot_file()))
-            .with_context(|| format!("failed to copy UEFI image {}", kernel.display()))?;
-        Ok(dir)
+    fn resolve(&self) -> Result<Launch<'_>> {
+        let (image, wasmos) = match self.kernel.as_deref() {
+            Some(external) => (external, false),
+            None => (
+                self.wasmos_kernel
+                    .as_deref()
+                    .unwrap_or_else(|| self.arch.kernel()),
+                true,
+            ),
+        };
+        let (machine, default_cpus) = match (self.arch, wasmos) {
+            (Architecture::X86_64, _) => (self.machine.as_deref().unwrap_or("pc"), 4),
+            (Architecture::Aarch64, false) => (self.machine.as_deref().unwrap_or("virt"), 4),
+            (Architecture::Aarch64, true) => {
+                if self.cpus.is_some_and(|n| n.get() > 8)
+                    || !matches!(
+                        self.machine.as_deref(),
+                        None | Some("virt" | "virt,gic-version=2")
+                    )
+                {
+                    bail!("the AArch64 wasmos kernel requires --machine virt and 1 to 8 CPUs");
+                }
+                ("virt,gic-version=2", 1)
+            }
+        };
+        Ok(Launch {
+            options: self,
+            image,
+            machine,
+            cpus: self.cpus.map_or(default_cpus, NonZeroU16::get),
+            wasmos,
+        })
     }
 
     fn firmware(&self) -> Result<(PathBuf, PathBuf)> {
@@ -247,11 +255,41 @@ impl Options {
             ovmf.get_file(arch, FileType::Vars),
         ))
     }
+}
+
+impl Launch<'_> {
+    fn verify(&self, code: Option<i32>, drive: &Path) -> Result<()> {
+        self.options.arch.outcome(code)?;
+        if self.wasmos {
+            check_completion(
+                BufReader::new(fs::File::open(drive.join("serial.log"))?),
+                self.cpus,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Copy the selected image to the removable-media boot path for this guest.
+    fn boot_drive(&self) -> Result<TempDir> {
+        let kernel = self.image;
+        let dir = tempfile::Builder::new().prefix("kernel").tempdir()?;
+        let efi_boot = dir.path().join("disk").join("EFI").join("BOOT");
+        fs::create_dir_all(&efi_boot)?;
+        fs::copy(kernel, efi_boot.join(self.options.arch.boot_file()))
+            .with_context(|| format!("failed to copy UEFI image {}", kernel.display()))?;
+        Ok(dir)
+    }
 
     fn qemu_command(&self, code: &Path, vars: &Path, drive: &Path) -> Command {
-        let mut qemu = Command::new(self.qemu.as_deref().unwrap_or(Path::new(self.arch.qemu())));
+        let options = self.options;
+        let mut qemu = Command::new(
+            options
+                .qemu
+                .as_deref()
+                .unwrap_or(Path::new(options.arch.qemu())),
+        );
         qemu.args(["-nodefaults", "-display", "none", "-no-reboot"]);
-        if self.kernel.is_none() {
+        if self.wasmos {
             // Keep the completion log outside the FAT directory exposed to the guest.
             qemu.arg("-chardev").arg(format!(
                 "stdio,id=console,logfile={}",
@@ -261,27 +299,20 @@ impl Options {
         } else {
             qemu.args(["-serial", "stdio"]);
         }
-        let (machine, cpu, memory) = match self.arch {
-            Architecture::X86_64 => (self.machine.as_deref().unwrap_or("pc"), None, 128),
-            Architecture::Aarch64 if self.bundled_arm() => {
-                ("virt,gic-version=2", Some("cortex-a72"), 512)
-            }
-            Architecture::Aarch64 => (
-                self.machine.as_deref().unwrap_or("virt"),
-                Some("cortex-a72"),
-                512,
-            ),
+        let (cpu, memory) = match options.arch {
+            Architecture::X86_64 => (None, 128),
+            Architecture::Aarch64 => (Some("cortex-a72"), 512),
         };
-        qemu.arg("-smp").arg(self.cpu_count().to_string());
-        qemu.arg("-machine").arg(machine);
-        if let Some(cpu) = self.cpu.as_deref().or(cpu) {
+        qemu.arg("-smp").arg(self.cpus.to_string());
+        qemu.arg("-machine").arg(self.machine);
+        if let Some(cpu) = options.cpu.as_deref().or(cpu) {
             qemu.arg("-cpu").arg(cpu);
         }
         qemu.arg("-m")
-            .arg(self.memory.map_or(memory, NonZeroU32::get).to_string());
+            .arg(options.memory.map_or(memory, NonZeroU32::get).to_string());
         // AAVMF needs writable variables during boot. A snapshot lets it
         // update them without modifying the firmware template on disk.
-        let vars_mode = match self.arch {
+        let vars_mode = match options.arch {
             Architecture::X86_64 => "readonly=on",
             Architecture::Aarch64 => "snapshot=on",
         };
@@ -291,21 +322,22 @@ impl Options {
                 drive_path(path)
             ));
         }
-        // Keep the bundled Arm boot disk in slot one and preserve the
+        // Keep the wasmos Arm boot disk in slot one and preserve the
         // existing device order for external kernels.
         let add_devices = |qemu: &mut Command| {
-            if !self.no_virtio_rng {
+            if !options.no_virtio_rng {
                 qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
             }
-            for _ in 0..self.edu {
+            for _ in 0..options.edu {
                 qemu.args(["-device", "edu"]);
             }
         };
-        if !self.bundled_arm() {
+        let disk_first = self.wasmos && matches!(options.arch, Architecture::Aarch64);
+        if !disk_first {
             add_devices(&mut qemu);
         }
         let disk = format!("format=raw,file=fat:rw:{}", drive_path(&drive.join("disk")));
-        match self.arch {
+        match options.arch {
             Architecture::X86_64 => {
                 qemu.arg("-device")
                     .arg(format!("isa-debug-exit,iobase={PORT:#x},iosize=0x04"));
@@ -315,7 +347,7 @@ impl Options {
                 // The virt board has no IDE controller.
                 qemu.arg("-drive").arg(format!("if=none,id=boot,{disk}"));
                 qemu.args(["-device", "virtio-blk-pci,drive=boot"]);
-                if self.bundled_arm() {
+                if disk_first {
                     add_devices(&mut qemu);
                 }
             }
