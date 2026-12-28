@@ -91,14 +91,24 @@ mod tests {
 
     #[test]
     fn stalled_writes_and_final_drain_share_the_budget() {
-        for ready in [false, true] {
+        // Formatting constant arguments can collapse them into one write.
+        struct Fragments;
+        impl fmt::Display for Fragments {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a")?;
+                f.write_str("b")
+            }
+        }
+
+        // Exhaust the budget before the first byte, between writes, or on drain.
+        for (ready, budget, sent) in [(false, 4, ""), (true, 1, "a"), (true, 4, "ab")] {
             let mut port = Fake {
                 ready,
                 ..Fake::default()
             };
-            assert!(send(&mut port, format_args!("{}{}", 1, 2), 4).is_err());
-            assert_eq!(port.polls, 4);
-            assert_eq!(port.bytes.len(), if ready { 2 } else { 0 });
+            assert!(send(&mut port, format_args!("{Fragments}"), budget).is_err());
+            assert_eq!(port.polls, budget);
+            assert_eq!(port.bytes, sent.as_bytes());
         }
     }
 

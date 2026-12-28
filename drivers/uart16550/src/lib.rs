@@ -6,12 +6,15 @@ use uart_16550::spec::{
     FIFO_SIZE,
     registers::{FCR, IER, LCR, LSR, MCR, offsets},
 };
+#[cfg(not(test))]
 use x86_64::instructions::port::Port;
 
 pub const COM1: u16 = 0x3f8;
 
+#[cfg(not(test))]
 pub struct Uart(u16);
 
+#[cfg(not(test))]
 impl Uart {
     /// # Safety
     /// The caller transfers exclusive access to all eight registers of
@@ -29,7 +32,9 @@ impl Uart {
         // SAFETY: private offsets within the reserved register block.
         unsafe { Port::new(self.0 + offset as u16).write(value) }
     }
+}
 
+impl Uart {
     /// 115200 8N1. Avoid the blocking drain in uart_16550::init.
     pub fn prepare(&mut self) -> bool {
         if self.read(offsets::LSR) == 0xff {
@@ -102,5 +107,34 @@ impl Uart {
         }
         self.write(offsets::DATA, byte);
         true
+    }
+}
+
+// Substitute only the port accesses so host tests exercise the driver itself.
+#[cfg(test)]
+pub struct Uart([u8; 8]);
+
+#[cfg(test)]
+impl Uart {
+    fn read(&mut self, offset: usize) -> u8 {
+        self.0[offset]
+    }
+
+    fn write(&mut self, offset: usize, value: u8) {
+        self.0[offset] = value;
+    }
+}
+
+#[test]
+fn fifo_space_and_transmitter_drain_use_distinct_status_bits() {
+    // Bit 5 permits a new byte. Only bit 6 confirms the last stop bit left
+    // the shift register. Receive and error flags must not affect either.
+    for status in 0..=u8::MAX {
+        let mut uart = Uart([0; 8]);
+        uart.0[offsets::LSR] = status;
+        let ready = status & (1 << 5) != 0;
+        assert_eq!(uart.drained(), status & (1 << 6) != 0, "LSR {status:#04x}");
+        assert_eq!(uart.try_send(b'x'), ready, "LSR {status:#04x}");
+        assert_eq!(uart.0[offsets::DATA], if ready { b'x' } else { 0 });
     }
 }
