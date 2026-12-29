@@ -104,8 +104,8 @@ pub struct Identity {
 
 impl Identity {
     /// Use the same inventory line for read-only and claimable functions.
-    pub fn report(self, log: driver::Log) {
-        log(format_args!("pci: {self}"));
+    pub fn report(self) {
+        log::info!(target: "pci", "pci: {self}");
     }
 }
 

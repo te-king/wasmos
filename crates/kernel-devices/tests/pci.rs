@@ -783,8 +783,38 @@ mod binding {
     mod service;
 
     use super::*;
-    use kernel_devices::pci::driver::{self, Diagnostic, Driver, Log, Registration};
+    use kernel_devices::pci::driver::{self, Diagnostic, Driver, Registration};
     use std::cell::Cell;
+
+    // Each test polls its own devices synchronously on one test thread.
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn capture() {
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                RECORDS.with_borrow_mut(|events| {
+                    events.push(format!("{} {} {}", r.level(), r.target(), r.args()))
+                });
+            }
+            fn flush(&self) {}
+        }
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            log::set_logger(&Capture).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        RECORDS.with_borrow_mut(Vec::clear);
+    }
+
+    fn records() -> Vec<String> {
+        RECORDS.with_borrow(Clone::clone)
+    }
 
     // Mirror the supervisor's service-first ordering for local test work.
     async fn drive<P: Unpin, R>(
@@ -830,7 +860,7 @@ mod binding {
         ] {
             let fake = Fake::new(&[]);
             let before = *fake.config.lock().unwrap();
-            let run = pin!(driver::start([discover(fake)], drivers, &Now, |_| {}));
+            let run = pin!(driver::start([discover(fake)], drivers, &Now));
             assert!(matches!(
                 run.poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Ready(Ok(_))
@@ -846,7 +876,7 @@ mod binding {
         let found = discover(fake);
         fake.config.lock().unwrap()[0] = 0x1042_1af4;
         let drivers = [Registration::<Now>::new::<VirtioRng, ()>()];
-        let start = pin!(driver::start([found], &drivers, &Now, |_| {}));
+        let start = pin!(driver::start([found], &drivers, &Now));
         let Poll::Ready(Err(err)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("changed device should fail binding");
         };
@@ -863,7 +893,6 @@ mod binding {
         async fn check(
             device: &mut driver_virtio_rng::VirtioRng,
             _: Address,
-            _: Log,
         ) -> Result<(), driver_virtio_rng::Error> {
             device
                 .with_entropy(async |mut rng| rng.read_exact(&mut [0; 1]).await)
@@ -908,12 +937,7 @@ mod binding {
             Registration::<_>::new::<driver_virtio_rng::VirtioRng, ReadOnce>(),
         ];
         let clock = Clock::default();
-        let mut run = pin!(driver::start(
-            [discover(a), discover(b)],
-            &drivers,
-            &clock,
-            |_| {}
-        ));
+        let mut run = pin!(driver::start([discover(a), discover(b)], &drivers, &clock));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
         for fake in [a, b] {
@@ -955,8 +979,7 @@ mod binding {
         let mut run = pin!(driver::start(
             [discover(bad), discover(good)],
             &drivers,
-            &clock,
-            |_| {}
+            &clock
         ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -964,8 +987,8 @@ mod binding {
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("expected driver failure")
         };
-        assert_eq!(err.address, bad.location);
-        assert_eq!(err.driver, "edu");
+        assert_eq!(err.binding.address, bad.location);
+        assert_eq!(err.binding.driver, "edu");
         assert!(matches!(
             err.source.downcast_ref::<driver_edu::Error>(),
             Some(driver_edu::Error::Identification(0))
@@ -974,24 +997,26 @@ mod binding {
 
     #[test]
     fn reports_each_failure_and_returns_the_first() {
-        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        capture();
         let first = Fake::at(Address::new(0, 0, 2, 0), &[(0, 0x11e8_1234)]);
         let second = Fake::at(Address::new(0, 0, 3, 0), &[(0, 0x11e8_1234)]);
         let drivers = [Registration::<_>::new::<driver_edu::Edu, ()>()];
         let run = pin!(driver::start(
             [discover(first), discover(second)],
             &drivers,
-            &Now,
-            |line| LOG.lock().unwrap().push(line.to_string())
+            &Now
         ));
         let Poll::Ready(Err(err)) = run.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("expected both devices to fail")
         };
-        assert_eq!(err.address, first.location);
-        let log = LOG.lock().unwrap();
+        assert_eq!(err.binding.address, first.location);
+        let log = records();
+        assert_eq!(log.len(), 6);
         for device in [first, second] {
+            assert!(log.contains(&format!("INFO pci pci: {} 1234:11e8", device.location)));
+            assert!(log.contains(&format!("INFO pci pci: {} -> edu", device.location)));
             let expected = format!(
-                "edu at {}: invalid identification register",
+                "ERROR pci pci: edu at {}: invalid identification register",
                 device.location
             );
             assert_eq!(
@@ -1007,7 +1032,7 @@ mod binding {
 
         struct ReadPair;
         impl Diagnostic<VirtioRng> for ReadPair {
-            async fn check(device: &mut VirtioRng, _: Address, _: Log) -> Result<(), Error> {
+            async fn check(device: &mut VirtioRng, _: Address) -> Result<(), Error> {
                 device.with_entropy(read_pair).await??;
                 Ok(())
             }
@@ -1016,7 +1041,7 @@ mod binding {
         let stalled = rng();
         let drivers = [Registration::<_>::new::<VirtioRng, ReadPair>()];
         let clock = Clock::default();
-        let mut run = pin!(driver::start([discover(stalled)], &drivers, &clock, |_| {}));
+        let mut run = pin!(driver::start([discover(stalled)], &drivers, &clock));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
         assert_ne!(stalled.config(COMMAND) & BUS_MASTER, 0);
@@ -1030,8 +1055,8 @@ mod binding {
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("expected a timeout")
         };
-        assert_eq!(err.address, stalled.location);
-        assert_eq!(err.driver, "virtio-rng");
+        assert_eq!(err.binding.address, stalled.location);
+        assert_eq!(err.binding.driver, "virtio-rng");
         assert!(err.source.is::<driver::StartupTimeout>());
         assert_eq!(stalled.config(COMMAND) & BUS_MASTER, 0);
         assert_eq!(stalled.word(5), 0);
@@ -1039,7 +1064,7 @@ mod binding {
 
     #[test]
     fn reports_failure_before_stalled_rng_times_out() {
-        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        capture();
         let bad = Fake::at(Address::new(0, 0, 2, 0), &[(0, 0x11e8_1234)]);
         let stalled = rng();
         let drivers = [
@@ -1050,15 +1075,13 @@ mod binding {
         let mut run = pin!(driver::start(
             [discover(stalled), discover(bad)],
             &drivers,
-            &clock,
-            |line| LOG.lock().unwrap().push(line.to_string())
+            &clock
         ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(run.as_mut().poll(&mut cx).is_pending());
         assert_ne!(stalled.config(COMMAND) & BUS_MASTER, 0);
         assert!(
-            LOG.lock()
-                .unwrap()
+            records()
                 .iter()
                 .any(|line| line.contains("edu at 0000:00:02.0: invalid identification register"))
         );
@@ -1069,9 +1092,9 @@ mod binding {
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("stalled device kept boot waiting")
         };
-        assert_eq!(err.address, bad.location);
+        assert_eq!(err.binding.address, bad.location);
         assert!(err.source.is::<driver_edu::Error>());
-        let log = LOG.lock().unwrap();
+        let log = records();
         assert_eq!(
             log.iter()
                 .filter(|line| line.contains("virtio-rng at 0000:00:00.0: startup timed out"))
@@ -1084,11 +1107,7 @@ mod binding {
     fn entering_diagnostics_does_not_restart_the_deadline() {
         struct Stall;
         impl Diagnostic<Probe> for Stall {
-            async fn check(
-                _: &mut Probe,
-                _: Address,
-                _: Log,
-            ) -> Result<(), core::convert::Infallible> {
+            async fn check(_: &mut Probe, _: Address) -> Result<(), core::convert::Infallible> {
                 std::future::pending().await
             }
         }
@@ -1096,7 +1115,7 @@ mod binding {
         let clock = Clock::default();
         let drivers = [Registration::<_>::new::<Probe, Stall>()];
         let fake = Fake::new(&[]);
-        let mut start = pin!(driver::start([discover(fake)], &drivers, &clock, |_| {}));
+        let mut start = pin!(driver::start([discover(fake)], &drivers, &clock));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(start.as_mut().poll(&mut cx).is_pending());
         // Probe yields once, so only the last tick is left for Stall.
@@ -1117,7 +1136,7 @@ mod binding {
             driver_virtio_rng::VirtioRng,
             ReadOnce,
         >()];
-        let mut start = pin!(driver::start([discover(fake)], &drivers, &clock, |_| {}));
+        let mut start = pin!(driver::start([discover(fake)], &drivers, &clock));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(start.as_mut().poll(&mut cx).is_pending());
         // SAFETY: ReadOnce has submitted the sole one-byte request.
@@ -1126,7 +1145,7 @@ mod binding {
         let Poll::Ready(Err(err)) = start.poll(&mut cx) else {
             panic!("empty entropy should fail the diagnostic");
         };
-        assert_eq!(err.address, fake.location);
+        assert_eq!(err.binding.address, fake.location);
         assert!(matches!(
             err.source.downcast_ref::<driver_virtio_rng::Error>(),
             Some(driver_virtio_rng::Error::Empty)
@@ -1143,7 +1162,7 @@ mod binding {
             driver_virtio_rng::VirtioRng,
             ReadOnce,
         >()];
-        let mut start = pin!(driver::start([discover(fake)], &drivers, &clock, |_| {}));
+        let mut start = pin!(driver::start([discover(fake)], &drivers, &clock));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(start.as_mut().poll(&mut cx).is_pending());
         // SAFETY: ReadOnce has submitted the sole one-byte request.
@@ -1167,7 +1186,7 @@ mod binding {
 
     fn start_without_checks(fake: &'static Fake) -> driver::Devices {
         let drivers = [Registration::<_>::new::<driver_virtio_rng::VirtioRng, ()>()];
-        let start = pin!(driver::start([discover(fake)], &drivers, &Now, |_| {}));
+        let start = pin!(driver::start([discover(fake)], &drivers, &Now));
         let Poll::Ready(Ok(devices)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("starting without diagnostics must not wait for entropy");
         };
@@ -1202,8 +1221,8 @@ mod binding {
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("expected a runtime failure");
         };
-        assert_eq!(err.driver, "virtio-rng");
-        assert_eq!(err.address, fake.location);
+        assert_eq!(err.binding.driver, "virtio-rng");
+        assert_eq!(err.binding.address, fake.location);
         assert!(matches!(
             err.source.downcast_ref::<driver_virtio_rng::Error>(),
             Some(driver_virtio_rng::Error::Broken(
@@ -1225,13 +1244,12 @@ mod binding {
         let start = pin!(driver::start(
             [discover(good), discover(bad)],
             &drivers,
-            &Now,
-            |_| {}
+            &Now
         ));
         let Poll::Ready(Err(err)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("expected the second device to fail");
         };
-        assert_eq!(err.address, bad.location);
+        assert_eq!(err.binding.address, bad.location);
         assert_ne!(good.address(8), 0, "the RNG never started");
         assert_eq!(good.config(COMMAND) & BUS_MASTER, 0);
         assert_eq!(good.word(5), 0);

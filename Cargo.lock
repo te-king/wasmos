@@ -881,6 +881,7 @@ dependencies = [
  "embassy-futures",
  "embedded-io-async",
  "kernel-interrupts",
+ "log",
  "pci_types",
  "safe-mmio",
  "thiserror",

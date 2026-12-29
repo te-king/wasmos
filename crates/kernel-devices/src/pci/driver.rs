@@ -8,7 +8,7 @@ use embassy_futures::select::{Either, select, select_slice};
 use super::{Address, DeviceId, Found, Function};
 use crate::Timer;
 
-pub use crate::driver::{Driver, Log, STARTUP_TICKS, StartupTimeout};
+pub use crate::driver::{Driver, STARTUP_TICKS, StartupTimeout};
 
 pub trait PciDriver: Driver<Resources = Function> {
     /// Match the enumeration snapshot. Recheck the live ID before using device registers.
@@ -33,39 +33,47 @@ impl<I> Publish<I> for Option<I> {
 
 /// Optional PCI boot diagnostic. Publication is independent of checks.
 pub trait Diagnostic<D: Driver> {
-    fn check(
-        device: &mut D,
-        address: Address,
-        log: Log,
-    ) -> impl Future<Output = Result<(), D::Error>>;
+    fn check(device: &mut D, address: Address) -> impl Future<Output = Result<(), D::Error>>;
 }
 
 impl<D: Driver> Diagnostic<D> for () {
-    async fn check(_: &mut D, _: Address, _: Log) -> Result<(), D::Error> {
+    async fn check(_: &mut D, _: Address) -> Result<(), D::Error> {
         Ok(())
     }
 }
 
-/// Keep the address as well as the cause when several devices use one driver.
-#[derive(Debug, thiserror::Error)]
-#[error("{driver} at {address}: {source}")]
-pub struct Error {
+/// One driver instance, even when several functions use the same driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
     pub address: Address,
     pub driver: &'static str,
+}
+
+impl Binding {
+    pub fn error(self, source: impl Into<Box<dyn core::error::Error>>) -> Error {
+        Error {
+            binding: self,
+            source: source.into(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{} at {}: {source}", .binding.driver, .binding.address)]
+pub struct Error {
+    pub binding: Binding,
     #[source]
     pub source: Box<dyn core::error::Error>,
 }
 
 /// A selected handle retains the identity of the device that published it.
 pub struct Interface<I> {
-    pub address: Address,
-    pub driver: &'static str,
+    pub binding: Binding,
     pub handle: I,
 }
 
 struct Service<P> {
-    driver: &'static str,
-    address: Address,
+    binding: Binding,
     interface: P,
     task: Pin<Box<dyn Future<Output = Error>>>,
 }
@@ -85,7 +93,7 @@ type Task<'a, P> = Pin<Box<dyn Future<Output = Result<Service<P>, Error>> + 'a>>
 pub struct Registration<T, P = ()> {
     name: &'static str,
     supports: fn(DeviceId) -> bool,
-    start: fn(Found, &T, Log) -> Task<'_, P>,
+    start: fn(Found, &T) -> Task<'_, P>,
 }
 
 impl<T: Timer, P: 'static> Registration<T, P> {
@@ -96,25 +104,22 @@ impl<T: Timer, P: 'static> Registration<T, P> {
         Self {
             name: D::NAME,
             supports: D::supports,
-            start: |found, timer, log| {
+            start: |found, timer| {
                 Box::pin(async move {
-                    let address = found.identity.address;
-                    let failure = move |source| Error {
-                        address,
+                    let binding = Binding {
+                        address: found.identity.address,
                         driver: D::NAME,
-                        source,
                     };
                     let (mut device, interface) =
                         crate::driver::bind::<D>(found.claim(), timer, async |device| {
-                            C::check(device, address, log).await
+                            C::check(device, binding.address).await
                         })
                         .await
-                        .map_err(failure)?;
+                        .map_err(|e| binding.error(e))?;
                     Ok(Service {
-                        driver: D::NAME,
-                        address,
+                        binding,
                         interface: P::publish(interface),
-                        task: Box::pin(async move { failure(Box::new(device.service().await)) }),
+                        task: Box::pin(async move { binding.error(device.service().await) }),
                     })
                 })
             },
@@ -135,10 +140,9 @@ impl<P> Devices<P> {
         self.0
             .iter()
             .filter_map(|s| Some((s, get(&s.interface)?)))
-            .min_by_key(|(service, _)| service.address)
+            .min_by_key(|(service, _)| service.binding.address)
             .map(|(service, handle)| Interface {
-                driver: service.driver,
-                address: service.address,
+                binding: service.binding,
                 handle: handle.clone(),
             })
     }
@@ -164,17 +168,13 @@ pub async fn start<T: Timer, P: Unpin + 'static>(
     devices: impl IntoIterator<Item = Found>,
     drivers: &[Registration<T, P>],
     timer: &T,
-    log: Log,
 ) -> Result<Devices<P>, Error> {
     let mut tasks = Vec::new();
     for found in devices {
-        found.identity.report(log);
+        found.identity.report();
         if let Some(driver) = drivers.iter().find(|d| (d.supports)(found.id())) {
-            log(format_args!(
-                "pci: {} -> {}",
-                found.identity.address, driver.name
-            ));
-            tasks.push((driver.start)(found, timer, log));
+            log::info!(target: "pci", "pci: {} -> {}", found.identity.address, driver.name);
+            tasks.push((driver.start)(found, timer));
         }
     }
 
@@ -195,7 +195,7 @@ pub async fn start<T: Timer, P: Unpin + 'static>(
         match result {
             Ok(service) => running.0.push(service),
             Err(err) => {
-                log(format_args!("pci: {err}"));
+                log::error!(target: "pci", "pci: {err}");
                 first_error.get_or_insert(err);
             }
         }

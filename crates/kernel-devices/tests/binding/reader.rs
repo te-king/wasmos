@@ -4,7 +4,7 @@ use driver_virtio_rng::{Error, Reader, VirtioRng};
 
 fn start<const N: usize>(devices: [&'static Fake; N]) -> driver::Devices<Option<Reader>> {
     let drivers = [Registration::new::<VirtioRng, ()>()];
-    let start = pin!(driver::start(devices.map(discover), &drivers, &Now, |_| {}));
+    let start = pin!(driver::start(devices.map(discover), &drivers, &Now));
     let Poll::Ready(Ok(devices)) = start.poll(&mut Context::from_waker(Waker::noop())) else {
         panic!("fake RNGs should start without waiting");
     };
@@ -29,8 +29,8 @@ fn lower_address_wins_even_when_it_started_last() {
     let low = rng();
     let mut devices = start([high, low]);
     let selected = devices.first_interface(Option::as_ref).unwrap();
-    assert_eq!(selected.address, low.location);
-    assert_eq!(selected.driver, VirtioRng::NAME);
+    assert_eq!(selected.binding.address, low.location);
+    assert_eq!(selected.binding.driver, VirtioRng::NAME);
     let mut reader = selected.handle;
     let mut cx = Context::from_waker(Waker::noop());
     let mut dst = [0; 4];
@@ -50,12 +50,16 @@ fn lower_address_wins_even_when_it_started_last() {
     high.needs_reset();
     assert!(
         matches!(pin!(devices.next_failure()).poll(&mut cx), Poll::Ready(err)
-        if err.address == high.location)
+        if err.binding.address == high.location)
     );
     assert_eq!(high.config(COMMAND) & BUS_MASTER, 0);
     assert_ne!(low.config(COMMAND) & BUS_MASTER, 0);
     assert_eq!(
-        devices.first_interface(Option::as_ref).unwrap().address,
+        devices
+            .first_interface(Option::as_ref)
+            .unwrap()
+            .binding
+            .address,
         low.location
     );
     drop(devices);
@@ -104,8 +108,8 @@ fn service_failure_cancels_the_live_read_and_stops_dma() {
         let Poll::Ready(Err(err)) = run.poll(&mut cx) else {
             panic!("expected a service error")
         };
-        assert_eq!(err.address, fake.location);
-        assert_eq!(err.driver, VirtioRng::NAME);
+        assert_eq!(err.binding.address, fake.location);
+        assert_eq!(err.binding.driver, VirtioRng::NAME);
         assert!(matches!(
             err.source.downcast_ref::<Error>(),
             Some(Error::Broken(virtqueue::Broken::NeedsReset))

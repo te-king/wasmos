@@ -1,7 +1,7 @@
 //! Common lifecycle for platform and bus devices.
 use crate::Timer;
 use alloc::boxed::Box;
-use core::{fmt::Arguments, future::pending};
+use core::future::pending;
 use embassy_futures::select::{Either, select};
 
 /// Per-device budget for startup and the boot check together, nominally
@@ -11,9 +11,6 @@ pub const STARTUP_TICKS: u64 = 500;
 #[derive(Debug, thiserror::Error)]
 #[error("startup timed out after {STARTUP_TICKS} ticks")]
 pub struct StartupTimeout;
-
-/// A line of diagnostic output, consumed synchronously.
-pub type Log = fn(Arguments<'_>);
 
 /// One live instance per claimed device. Dropping it must stop the device
 /// or retain any memory it could still access, even on cancellation.
