@@ -565,3 +565,40 @@ fn select_complete_firmware_pairs_in_priority_order() {
     );
     assert!(arm.local_firmware(|_| None).unwrap().is_none());
 }
+
+#[test]
+fn shared_cache_uses_a_release_subdirectory_for_both_boards() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("custom cache");
+    let dir = root.join("wasmos/ovmf").join(Source::LATEST.tag);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(root.join("keep"), b"unrelated").unwrap();
+    // Simulate a cache hit so this unit test never needs the network.
+    fs::write(dir.join("sha256"), Source::LATEST.sha256).unwrap();
+    for (arch, subdir) in [("x86_64", "x64"), ("aarch64", "aarch64")] {
+        let options = parse(&["--arch", arch, "--ovmf-cache", root.to_str().unwrap()]).unwrap();
+        let (code, vars) = options.cached_firmware().unwrap();
+        assert_eq!(code, dir.join(subdir).join("code.fd"));
+        assert_eq!(vars, dir.join(subdir).join("vars.fd"));
+    }
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"unrelated");
+}
+
+#[test]
+fn local_images_skip_even_an_unusable_firmware_cache() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let options = parse(&[
+        "--ovmf-code",
+        "local.fd",
+        "--ovmf-vars",
+        "vars.fd",
+        "--ovmf-cache",
+        file.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        options.firmware().unwrap(),
+        ("local.fd".into(), "vars.fd".into())
+    );
+    assert!(options.cached_firmware().is_err());
+}

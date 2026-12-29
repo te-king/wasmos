@@ -292,6 +292,12 @@ with `--no-virtio-rng`. RNG devices precede any EDU cards.
 
 Use `--qemu PATH` to override the executable. Use `--ovmf-code PATH` and
 `--ovmf-vars PATH` together for local firmware matching the guest architecture.
+The runner stores downloaded firmware under `wasmos/ovmf/<release>` in
+the user cache directory. Override the cache root with `--ovmf-cache DIR`
+or `WASMOS_OVMF_CACHE`. Local firmware pairs bypass the cache entirely.
+Bundled kernel images still come from Cargo's build output. To run a copied
+runner without that output, supply an EFI file with `--wasmos-kernel` or `--kernel`.
+
 The timeout defaults to 60 seconds. Set `--timeout 0` to disable it.
 
 The runner also reads `WASMOS_OVMF_CODE`, `WASMOS_OVMF_VARS` and `WASMOS_TIMEOUT`.
