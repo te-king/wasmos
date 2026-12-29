@@ -47,11 +47,7 @@ for input in 'aXa' 'a.a a.a' $'a.a\na.a' 'a.a.a'; do
 done
 
 target=x86_64
-boot() (
-    if [[ $target == aarch64 && ( -n ${WASMOS_ARM_OVMF_CODE:-} || -n ${WASMOS_ARM_OVMF_VARS:-} ) ]]; then
-        export WASMOS_OVMF_CODE=${WASMOS_ARM_OVMF_CODE:?supply both Arm firmware files}
-        export WASMOS_OVMF_VARS=${WASMOS_ARM_OVMF_VARS:?supply both Arm firmware files}
-    fi
+boot() {
     local cpus=$1
     shift
     local features=()
@@ -62,7 +58,7 @@ boot() (
     cargo run --locked -- --arch "$target" --cpus "$cpus" "$@" \
         --wasmos-kernel "$scratch/target/$target-unknown-uefi/debug/kernel.efi" \
         2>&1 | tr -d '\r' | tee "$log"
-)
+}
 
 expect_failure() {
     if boot "$1"; then

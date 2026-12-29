@@ -40,8 +40,9 @@ mixing incompatible `critical-section` restore types.
 
 To run the whole suite with local firmware, set `WASMOS_OVMF_CODE` and
 `WASMOS_OVMF_VARS` for the PC and `WASMOS_ARM_OVMF_CODE` and
-`WASMOS_ARM_OVMF_VARS` for Arm. The Arm-specific pair applies only to
-`scripts/check` and its fault fixtures.
+`WASMOS_ARM_OVMF_VARS` for Arm. The runner prefers an explicit pair of
+command-line paths, then the Arm pair on AArch64, then the generic pair.
+A partial pair is an error.
 
 ## Platform discovery
 
@@ -274,6 +275,17 @@ is available only with an explicit replacement wasmos image. The runner
 still checks the exact guest completions and the entire final record.
 
 ## Configure a run
+
+Reproduce the Arm Device Tree and SMMU checks directly with the runner.
+
+```sh
+cargo run -- --arch aarch64 --cpus 2 --no-acpi --virtio-rng-count 2 --edu
+cargo run -- --arch aarch64 --iommu smmuv3
+```
+
+The board options require a bundled or replacement wasmos Arm image.
+`--virtio-rng-count` defaults to one on both architectures and conflicts
+with `--no-virtio-rng`. RNG devices precede any EDU cards.
 
 Use `--qemu PATH` to override the executable. Use `--ovmf-code PATH` and
 `--ovmf-vars PATH` together for local firmware matching the guest architecture.
