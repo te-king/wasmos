@@ -34,7 +34,7 @@ The kernel harness uses the host allocator and panic handler. Use QEMU to verify
 MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-permissive-provenance" cargo miri test -p virtqueue -p kernel-devices
 ```
 
-The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `target/ovmf` on first run, so `cargo clean` forces a re-download. To use other images instead (a distribution's OVMF, or when the download can't work, e.g. behind a proxy that re-signs TLS, since `ovmf-prebuilt` only trusts its built-in roots), set both `WASMOS_OVMF_CODE` and `WASMOS_OVMF_VARS` to their paths.
+The runner downloads OVMF firmware (via `ovmf-prebuilt`, SHA-256 pinned) into `wasmos/ovmf/<release>` under the user cache directory or the root selected by `--ovmf-cache` or `WASMOS_OVMF_CACHE`. The cache survives `cargo clean`. To use other images instead (a distribution's OVMF, or when the download can't work, e.g. behind a proxy that re-signs TLS, since `ovmf-prebuilt` only trusts its built-in roots), set both `WASMOS_OVMF_CODE` and `WASMOS_OVMF_VARS` to their paths.
 
 ## Architecture
 

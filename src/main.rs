@@ -147,6 +147,10 @@ struct Options {
     #[arg(long, value_name = "PATH")]
     qemu: Option<PathBuf>,
 
+    /// Root for downloaded firmware (defaults to the user cache directory).
+    #[arg(long, env = "WASMOS_OVMF_CACHE", value_name = "DIR")]
+    ovmf_cache: Option<PathBuf>,
+
     /// Local UEFI firmware code image. Supply both images to skip the download.
     #[arg(long, requires = "ovmf_vars", value_name = "PATH")]
     ovmf_code: Option<PathBuf>,
@@ -315,11 +319,27 @@ impl Options {
         if let Some(pair) = self.local_firmware(|name| std::env::var_os(name).map(PathBuf::from))? {
             return Ok(pair);
         }
-        let ovmf = Prebuilt::fetch(
-            Source::LATEST,
-            concat!(env!("CARGO_MANIFEST_DIR"), "/target/ovmf"),
-        )
-        .context("failed to fetch UEFI firmware (or supply --ovmf-code and --ovmf-vars)")?;
+        self.cached_firmware()
+    }
+
+    fn cached_firmware(&self) -> Result<(PathBuf, PathBuf)> {
+        let root = self
+            .ovmf_cache
+            .clone()
+            .or_else(dirs::cache_dir)
+            .context("no user cache directory, supply --ovmf-cache or local firmware")?
+            .join("wasmos/ovmf");
+        fs::create_dir_all(&root)
+            .with_context(|| format!("creating firmware cache {}", root.display()))?;
+        // ovmf-prebuilt replaces its directory on refresh. Isolate releases
+        // and serialize downloads across concurrent runner processes.
+        let lock = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(root.join("fetch.lock"))?;
+        lock.lock()?;
+        let ovmf = Prebuilt::fetch(Source::LATEST, root.join(Source::LATEST.tag))
+            .context("failed to fetch UEFI firmware (or supply --ovmf-code and --ovmf-vars)")?;
         let arch = self.arch.firmware();
         Ok((
             ovmf.get_file(arch, FileType::Code),
