@@ -22,6 +22,21 @@ impl Mmio {
     }
 }
 
+/// Why a readable PCI window cannot be used to claim devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ReadOnlyReason {
+    #[error("coherent direct DMA unavailable")]
+    Dma,
+    #[error("no GICv2m frame")]
+    NoFrame,
+    #[error("unsupported MSI routing")]
+    Routing,
+    #[error("ECAM is not writable")]
+    Ecam,
+    #[error("GICv2m setup failed")]
+    Controller,
+}
+
 /// GICv2m MSI frame. MADT may override the SPI range in MSI_TYPER.
 #[derive(Clone, Copy)]
 pub(crate) struct MsiFrame {
@@ -73,7 +88,7 @@ impl UartRoute {
 
 pub(crate) struct Virt {
     pub processors: Processors,
-    pub msi: Option<MsiFrame>,
+    pub pci_route: Result<MsiFrame, ReadOnlyReason>,
     pub pl011: Mmio,
     pub uart_irq: Option<UartRoute>,
     pub gic_distributor: Mmio,
@@ -85,7 +100,7 @@ pub(crate) struct Virt {
 impl Virt {
     pub(super) const DEFAULT: Self = Self {
         processors: Processors(Vec::new()),
-        msi: None,
+        pci_route: Err(ReadOnlyReason::NoFrame),
         uart_irq: None,
         pl011: Mmio::new(0x0900_0000).unwrap(),
         gic_distributor: Mmio::new(0x0800_0000).unwrap(),
@@ -110,7 +125,7 @@ impl Virt {
         }
         Some(Self {
             processors: Processors(Vec::new()),
-            msi: None,
+            pci_route: Err(ReadOnlyReason::NoFrame),
             uart_irq: None,
             pl011: Mmio::new(uart)?,
             gic_distributor: Mmio::new(distributor)?,
@@ -204,9 +219,13 @@ impl Virt {
             UartRoute::new(word(data, offset_of!(Spcr, global_system_interrupt))?)
         });
         board.processors = processors.unwrap_or_default();
-        if !tables.unsupported_dma {
-            board.msi = frame.and_then(|(base, range)| board.msi_frame(base, range));
-        }
+        board.pci_route = if tables.unsupported_dma {
+            Err(ReadOnlyReason::Dma)
+        } else if let Some((base, range)) = frame {
+            board.msi_frame(base, range).ok_or(ReadOnlyReason::Routing)
+        } else {
+            Err(ReadOnlyReason::NoFrame)
+        };
         Some(board)
     }
 }

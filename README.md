@@ -111,8 +111,9 @@ entropy: 0000:00:02.0 two 16-byte reads passed
 
 On Arm, driver binding requires a writable ECAM window, coherent direct
 DMA and a GICv2m frame for MSI-X interrupts. The kernel falls back to
-read-only enumeration if any of these are unavailable. For example, it
-leaves devices behind an Arm SMMU unclaimed.
+read-only enumeration and reports which requirement failed. For example,
+an Arm SMMU produces `pci: coherent direct DMA unavailable, scanning read-only`.
+Missing or unreadable ECAM skips the scan entirely.
 
 Both architectures bind each function to the first compiled-in driver
 that supports it. A driver can handle multiple

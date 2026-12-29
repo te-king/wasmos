@@ -70,7 +70,7 @@ extern "C" fn on_kernel_stack(platform: &Platform) -> ! {
             timer,
             IntId::ppi(board.virtual_timer_ppi),
             platform.ecam,
-            board.msi,
+            board.pci_route,
         )
     };
     super::bsp_main(

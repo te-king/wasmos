@@ -134,10 +134,10 @@ mod virt;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use pc::{Pc as Hardware, UartRoute};
-#[cfg(any(target_arch = "aarch64", test))]
-pub(crate) use virt::SPIS;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use virt::{AFFINITY, MsiFrame, UartRoute, Virt as Hardware};
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) use virt::{ReadOnlyReason, SPIS};
 
 pub(crate) struct Platform {
     pub hardware: Hardware,

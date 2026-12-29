@@ -102,6 +102,13 @@ pub struct Identity {
     pub device: u16,
 }
 
+impl Identity {
+    /// Use the same inventory line for read-only and claimable functions.
+    pub fn report(self, log: driver::Log) {
+        log(format_args!("pci: {self}"));
+    }
+}
+
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
