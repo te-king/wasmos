@@ -127,6 +127,8 @@ services its interrupts without a deadline while other checks continue.
 
 If a start, check or live service fails during startup, the kernel logs the
 driver, PCI address and cause immediately and drops the failed device.
+The log target is `pci`. Discovery and successful checks use `Info`, and
+startup, live service and shutdown failures use `Error`.
 Other checks keep their original deadlines. The first error fails the boot
 once all checks finish or time out.
 

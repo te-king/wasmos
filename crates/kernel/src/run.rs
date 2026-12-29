@@ -103,6 +103,9 @@ pub(super) async fn supervise(
         Either::Second(Ok(joined)) => return Ok(joined),
     };
 
+    if let Error::Service(err) = &cause {
+        log::error!(target: "pci", "pci: {err}");
+    }
     if let Some(mut job) = remote {
         let _ = job.cancel.send(());
         // Start the deadline only now. Later device faults cannot extend
@@ -115,7 +118,9 @@ pub(super) async fn supervise(
                     // The kernel panic handlers terminate without unwinding.
                     panic!("{cause}. cpu {}: guest shutdown timed out", job.cpu);
                 }
-                Either3::Third(err) => log::info!("PCI device failed during shutdown: {err}"),
+                Either3::Third(err) => {
+                    log::error!(target: "pci", "PCI device failed during shutdown: {err}")
+                }
             }
         }
     }

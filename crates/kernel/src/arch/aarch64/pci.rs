@@ -64,12 +64,12 @@ impl Pci {
         gic: &mut GicV2<'_>,
     ) -> Option<(&'static Self, PciRoot)> {
         let Some(ecam) = ecam else {
-            log::info!("pci: no ECAM window");
+            log::info!(target: "pci", "pci: no ECAM window");
             return None;
         };
         let window = ecam.range().start as u64..ecam.range().end as u64;
         if !accessible(window.clone(), Memory::Device, false) {
-            log::info!("pci: skipping ECAM without a readable identity-mapped device window");
+            log::info!(target: "pci", "pci: skipping ECAM without a readable identity-mapped device window");
             return None;
         }
         let route = mapping::activate(
@@ -81,15 +81,15 @@ impl Pci {
         let (doorbell, ids) = match route {
             Ok(route) => route,
             Err(reason) => {
-                log::info!("pci: {reason}, scanning read-only");
+                log::info!(target: "pci", "pci: {reason}, scanning read-only");
                 // SAFETY: The entire window is readable. No drivers can claim it.
                 for id in pci::scan(ecam.buses(), unsafe { ecam.reader() }) {
-                    id.report(|line| log::info!("{line}"));
+                    id.report();
                 }
                 return None;
             }
         };
-        log::info!(
+        log::info!(target: "pci",
             "pci: GICv2m at {doorbell:#x}, SPIs {}-{}",
             ids.start,
             ids.end - 1

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+log = "0.4"
 embassy-futures = "0.1.2"
 pci_types = "0.10.1"
 virtio-spec = { version = "0.5", features = ["pci", "zerocopy"] }

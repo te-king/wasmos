@@ -58,8 +58,5 @@ pub async fn start(
     let Some(root) = root else {
         return Ok(Devices::default());
     };
-    driver::start(pci::enumerate(root), DRIVERS, &DeviceTimer(timer), |line| {
-        log::info!("{line}")
-    })
-    .await
+    driver::start(pci::enumerate(root), DRIVERS, &DeviceTimer(timer)).await
 }

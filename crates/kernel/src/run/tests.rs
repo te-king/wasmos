@@ -27,11 +27,11 @@ fn start(mailbox: &Mailbox) -> core::pin::Pin<Box<impl Future + '_>> {
 }
 
 fn fault() -> drivers::Error {
-    drivers::Error {
+    kernel_devices::pci::driver::Binding {
         driver: "test",
         address: Default::default(),
-        source: Box::new(core::fmt::Error),
     }
+    .error(core::fmt::Error)
 }
 
 fn spawn(
@@ -46,7 +46,7 @@ fn startup_error_keeps_the_first_device_and_cause_without_log_replay() {
     let cause = fault();
     let expected = alloc::format!(
         "PCI driver startup failed: test at {}: {}",
-        cause.address,
+        cause.binding.address,
         cause.source
     );
     assert_eq!(alloc::format!("{}", Error::Driver(cause)), expected);
@@ -248,7 +248,7 @@ fn later_fault_during_shutdown_preserves_first_cause_and_deadline() {
             let mut error = fault();
             if faults.get() == 0 {
                 embassy_futures::yield_now().await;
-                error.driver = "first";
+                error.binding.driver = "first";
             }
             faults.set(faults.get() + 1);
             error
@@ -269,7 +269,7 @@ fn later_fault_during_shutdown_preserves_first_cause_and_deadline() {
     assert_eq!(faults.get(), 2);
     assert!(worker.as_mut().poll(&mut cx).is_pending());
     assert!(
-        matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.driver == "first")
+        matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.binding.driver == "first")
     );
 }
 
@@ -321,7 +321,7 @@ fn a_failed_local_device_check_cancels_and_joins_the_remote_guest() {
     assert!(run.as_mut().poll(&mut cx).is_pending());
     assert!(worker.as_mut().poll(&mut cx).is_pending());
     assert!(
-        matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.driver == "test")
+        matches!(run.poll(&mut cx), Poll::Ready(Err(Error::Service(err))) if err.binding.driver == "test")
     );
 }
 

@@ -77,9 +77,9 @@ fn checks(
         #[cfg(feature = "virtio-rng")]
         if let Some(reader) = entropy {
             const READ_TICKS: u64 = 500;
-            let address = reader.address;
+            let address = reader.binding.address;
             check_entropy(reader, timer.sleep(READ_TICKS)).await?;
-            log::info!("rng: {address} post-start read passed");
+            log::info!(target: "pci", "rng: {address} post-start read passed");
         }
         Ok(())
     }
@@ -93,24 +93,19 @@ async fn check_entropy<R: embedded_io_async::Read>(
 where
     R::Error: 'static,
 {
-    use alloc::boxed::Box;
     use embassy_futures::select::{Either, select};
 
     let mut reader = interface.handle;
-    let failure = |source| drivers::Error {
-        address: interface.address,
-        driver: interface.driver,
-        source,
-    };
+    let binding = interface.binding;
     // Submit once and drop the pending read. The retry must progress even
     // on a one-slot queue after the abandoned descriptor is returned.
     if let core::task::Poll::Ready(result) = embassy_futures::poll_once(reader.read(&mut [0; 16])) {
-        result.map_err(|err| failure(Box::new(err)))?;
+        result.map_err(|err| binding.error(err))?;
     }
     match select(reader.read_exact(&mut [0; 16]), deadline).await {
         Either::First(Ok(())) => Ok(()),
-        Either::First(Err(err)) => Err(failure(Box::new(err))),
-        Either::Second(()) => Err(failure("post-start entropy read timed out".into())),
+        Either::First(Err(err)) => Err(binding.error(err)),
+        Either::Second(()) => Err(binding.error("post-start entropy read timed out")),
     }
 }
 
@@ -122,13 +117,10 @@ impl driver::Diagnostic<driver_edu::Edu> for Boot {
     async fn check(
         device: &mut driver_edu::Edu,
         address: pci::Address,
-        log: driver::Log,
     ) -> Result<(), driver_edu::Error> {
         let (major, minor) = device.version();
         device.check_liveness()?;
-        log(format_args!(
-            "edu: {address} version {major}.{minor}, liveness passed"
-        ));
+        log::info!(target: "pci", "edu: {address} version {major}.{minor}, liveness passed");
         Ok(())
     }
 }
@@ -138,7 +130,6 @@ impl driver::Diagnostic<driver_virtio_rng::VirtioRng> for Boot {
     async fn check(
         device: &mut driver_virtio_rng::VirtioRng,
         address: pci::Address,
-        log: driver::Log,
     ) -> Result<(), driver_virtio_rng::Error> {
         use embassy_futures::join::join;
         use embedded_io_async::Read;
@@ -155,7 +146,7 @@ impl driver::Diagnostic<driver_virtio_rng::VirtioRng> for Boot {
             .await?;
         a?;
         b?;
-        log(format_args!("entropy: {address} two 16-byte reads passed"));
+        log::info!(target: "pci", "entropy: {address} two 16-byte reads passed");
         Ok(())
     }
 }
@@ -225,8 +216,10 @@ mod tests {
         let calls = Cell::new(0);
         let Poll::Ready(Err(err)) = poll_once(check_entropy(
             driver::Interface {
-                address,
-                driver: "test-rng",
+                binding: driver::Binding {
+                    address,
+                    driver: "test-rng",
+                },
                 handle: Stalled(&calls),
             },
             ready(()),
@@ -234,8 +227,8 @@ mod tests {
             panic!("stalled read exceeded the deadline");
         };
         assert_eq!(calls.get(), 2);
-        assert_eq!(err.address, address);
-        assert_eq!(err.driver, "test-rng");
+        assert_eq!(err.binding.address, address);
+        assert_eq!(err.binding.driver, "test-rng");
         assert_eq!(
             alloc::format!("{}", err.source),
             "post-start entropy read timed out"

@@ -81,6 +81,15 @@ expect_console_loss() {
 
 inject "$arch/boot.rs" replace 'reserve(port, board.uart_irq)' 'reserve(port, None)'
 expect_console_loss
+
+# With normal log replay offline, the emergency line must retain the first
+# failed driver's name, PCI address and original cause.
+rng=drivers/virtio-rng/src/lib.rs
+inject "$rng" replace 'if !Self::supports(function.id()) {' 'if Self::supports(function.id()) {'
+expect_failure 2
+grep -E '^kernel: PCI driver startup failed: virtio-rng at [[:xdigit:]:.]+: not a modern virtio entropy device$' "$log"
+test "$(grep -Ec '^pci: |^uart: TX|^Hello, world!' "$log")" = 0
+cp "$rng" "$scratch/$rng"
 cp "$arch/boot.rs" "$scratch/$arch/"
 
 inject "$arch/int.rs" replace 'apic.enable_irq(irq);' ''
@@ -160,7 +169,6 @@ cp "$arch/smp.rs" "$scratch/$arch/"
 
 # Negotiate a single descriptor. Both boot reads and the cancelled
 # post-start read's retry must make progress through the same queue.
-rng=drivers/virtio-rng/src/lib.rs
 inject "$rng" replace 'const QUEUE_SIZE: u16 = 8;' 'const QUEUE_SIZE: u16 = 1;'
 boot 2
 grep -E '^entropy: .* two 16-byte reads passed$' "$log"

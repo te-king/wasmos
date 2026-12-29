@@ -148,7 +148,7 @@ pub(super) fn idle(smp: bool, ready: impl FnOnce() -> bool) {
         let id = FIRST_MSI.load(Ordering::Relaxed);
         if id != 0 && id != u32::MAX {
             FIRST_MSI.store(u32::MAX, Ordering::Relaxed);
-            log::info!("pci: delivered MSI-X on SPI {id}");
+            log::info!(target: "pci", "pci: delivered MSI-X on SPI {id}");
         }
     }
     // Check readiness *after* masking. Otherwise an IRQ could post work
