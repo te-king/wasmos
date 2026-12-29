@@ -33,12 +33,31 @@ struct Handoff {
     cpu: CpuId,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum StartError {
+    #[error("cpu {cpu}: PSCI CPU_ON({target:#x}): {source}")]
+    CpuOn {
+        cpu: CpuId,
+        target: u64,
+        source: psci::Error,
+    },
+    #[error("cpu {cpu}: mailbox worker timed out (MPIDR {target:#x})")]
+    Worker { cpu: CpuId, target: u64 },
+    #[cfg(debug_assertions)]
+    #[error("cpu {cpu}: mailbox and timer check {reason} (MPIDR {target:#x})")]
+    Probe {
+        cpu: CpuId,
+        target: u64,
+        reason: &'static str,
+    },
+}
+
 /// Bring up one CPU at a time. Each handoff and stack stays reserved
 /// even after a timeout, since PSCI may still transfer control to it.
-pub(super) async fn start(targets: &[u64], timer: &Timer) -> Vec<CpuId> {
+pub(super) async fn start(targets: &[u64], timer: &Timer) -> Result<Vec<CpuId>, StartError> {
     let mut ready = alloc::vec![CpuId::BSP];
     if targets.is_empty() {
-        return ready;
+        return Ok(ready);
     }
     assert_eq!(CurrentEL.read(CurrentEL::EL), 1, "PSCI HVC requires EL1");
     for (index, &target) in targets.iter().enumerate() {
@@ -72,30 +91,47 @@ pub(super) async fn start(targets: &[u64], timer: &Timer) -> Vec<CpuId> {
         }
         barrier::dsb(barrier::SY);
         // The firmware's identity mappings cover the image and heap.
-        psci::cpu_on::<Hvc>(target, trampoline as *const () as u64, context as u64)
-            .unwrap_or_else(|e| panic!("cpu {cpu}: PSCI CPU_ON({target:#x}): {e}"));
-        assert!(
-            work::wait_for_worker(cpu, timer).await,
-            "cpu {cpu}: mailbox worker timed out (MPIDR {target:#x})"
-        );
-        ready.push(cpu);
+        psci::cpu_on::<Hvc>(target, trampoline as *const () as u64, context as u64).map_err(
+            |source| StartError::CpuOn {
+                cpu,
+                target,
+                source,
+            },
+        )?;
+        if !work::wait_for_worker(cpu, timer).await {
+            return Err(StartError::Worker { cpu, target });
+        }
         #[cfg(debug_assertions)]
         {
             // Exercise every mailbox, including CPUs without a guest.
             // The BSP dispatches the timer and the AP resumes the job.
+            use embassy_futures::select::{Either, select};
+
+            let failed = |reason| StartError::Probe {
+                cpu,
+                target,
+                reason,
+            };
             let tick = timer.next_tick();
             let job = work::spawn_on(cpu, async move {
                 tick.await;
                 affinity()
             })
-            .expect("open AP mailbox");
-            assert_eq!(job.await, Ok(target));
+            .ok_or_else(|| failed("could not start"))?;
+            // A dropped join handle detaches the job. A timeout must end boot.
+            match select(job, timer.sleep(100)).await {
+                Either::First(Ok(id)) if id == target => {}
+                Either::First(Ok(_)) => return Err(failed("ran on the wrong CPU")),
+                Either::First(Err(_)) => return Err(failed("cancelled")),
+                Either::Second(()) => return Err(failed("timed out")),
+            }
             log::info!("smp: mailbox and timer passed on cpu {cpu}");
         }
+        ready.push(cpu);
     }
     #[cfg(debug_assertions)]
     super::critical::check_contention(ready[1]).await;
-    ready
+    Ok(ready)
 }
 
 /// # Safety

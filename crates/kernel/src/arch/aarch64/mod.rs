@@ -56,6 +56,14 @@ pub fn wake(target: WakeTarget) {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum KernelError {
+    #[error(transparent)]
+    Start(#[from] smp::StartError),
+    #[error(transparent)]
+    Kernel(#[from] crate::Error),
+}
+
 fn bsp_main(
     targets: Vec<u64>,
     interrupts: interrupts::Interrupts,
@@ -78,8 +86,10 @@ fn bsp_main(
             let result = crate::run_bsp(clock, async |timer| {
                 #[cfg(debug_assertions)]
                 check_busy_timer();
-                let ready = smp::start(&targets, timer).await;
-                kernel_main(timer, pci, ready).await
+                let ready = smp::start(&targets, timer).await?;
+                kernel_main(timer, pci, ready)
+                    .await
+                    .map_err(KernelError::from)
             })
             .await;
             crate::logging::finish(result)

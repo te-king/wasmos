@@ -213,7 +213,10 @@ On both architectures the bootstrap processor waits up to 100 ticks for
 each secondary CPU to poll its mailbox worker before admitting jobs. On
 x86_64 this follows a separate wait for the CPU to release the startup
 trampoline. A timeout in either phase fails the boot, even on a CPU with
-no guest. The second shell runs on the first available secondary CPU,
+no guest. Arm debug builds also give each admitted CPU a fresh 100-tick
+deadline to complete its mailbox and timer check. A PSCI error or a missed
+deadline reports the CPU and its MPIDR and ends boot before any guest runs.
+The second shell runs on the first available secondary CPU,
 skipping disabled or unhealthy entries in the PC firmware list.
 
 The bundled AArch64 kernel supports one to eight CPUs on QEMU `virt`
