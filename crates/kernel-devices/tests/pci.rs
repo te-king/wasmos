@@ -1,182 +1,24 @@
 //! Claims a fake PCI function, on the host.
 
+mod support;
+
 use std::{
-    ops::{Range, RangeInclusive},
     pin::pin,
-    ptr::NonNull,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
 };
 
 use embedded_io_async::{Error as _, ErrorKind, Read};
 use kernel_devices::{
-    Dma, Platform, Timer,
-    pci::{self, Address, Function, Message, PciRoot, Registers},
+    Platform, Timer,
+    pci::{self, Address, Function, Registers},
     virtio,
 };
-use kernel_interrupts::IrqSignal;
 use safe_mmio::{field, fields::ReadPureWrite};
-
-const COMMAND: usize = 0x04;
-const MEMORY_SPACE: u32 = 1 << 1;
-const BUS_MASTER: u32 = 1 << 2;
-const INTERRUPT_DISABLE: u32 = 1 << 10;
-const HAS_CAPABILITIES: u32 = 1 << 20;
-
-/// What the 64-bit BAR 0 covers. Its upper half, 0x10, would pass for a
-/// 32-bit BAR.
-const MEMORY: u64 = 0x10_0000_0000;
-const MEMORY_LEN: u64 = 0x1000;
-
-const MESSAGE: Message = Message {
-    address: 0x1_FEE0_1000,
-    data: 48,
-};
-
-/// A machine with one configurable PCI function.
-struct Fake {
-    location: Address,
-    buses: RangeInclusive<u8>,
-    config: Mutex<[u32; 64]>,
-    memory: [AtomicU32; MEMORY_LEN as usize / 4],
-    signal: &'static IrqSignal,
-    reset_pending: AtomicBool,
-}
-
-impl Fake {
-    /// The function's configuration: BAR 0, and then `extra` registers, by
-    /// offset.
-    fn new(extra: &[(usize, u32)]) -> &'static Self {
-        Self::at(Address::default(), extra)
-    }
-
-    fn at(location: Address, extra: &[(usize, u32)]) -> &'static Self {
-        Self::on_buses(location, extra, 0..=u8::MAX)
-    }
-
-    fn on_buses(
-        location: Address,
-        extra: &[(usize, u32)],
-        buses: RangeInclusive<u8>,
-    ) -> &'static Self {
-        let mut config = [0; 64];
-        config[0] = 0x1044_1AF4;
-        // As the firmware may leave it: running.
-        config[COMMAND / 4] = HAS_CAPABILITIES | MEMORY_SPACE | BUS_MASTER;
-        config[0x10 / 4] = MEMORY as u32 | 0b1100;
-        config[0x14 / 4] = (MEMORY >> 32) as u32;
-        for &(offset, value) in extra {
-            config[offset / 4] = value;
-        }
-        Box::leak(Box::new(Fake {
-            location,
-            buses,
-            config: Mutex::new(config),
-            memory: [const { AtomicU32::new(0) }; _],
-            signal: Box::leak(Box::new(IrqSignal::new())),
-            reset_pending: AtomicBool::new(false),
-        }))
-    }
-
-    fn claim(&'static self) -> Function {
-        // SAFETY: Each test makes one root for its own machine.
-        let root = unsafe { PciRoot::new(self, self.buses.clone()) };
-        pci::enumerate(root).next().unwrap().claim()
-    }
-
-    fn config(&self, offset: usize) -> u32 {
-        self.config.lock().unwrap()[offset / 4]
-    }
-
-    fn word(&self, index: usize) -> u32 {
-        self.memory[index].load(Ordering::Relaxed)
-    }
-}
-
-// SAFETY: The one function's registers are `memory`, which is leaked. It
-// uses process addresses for DMA and signals only its own interrupt.
-unsafe impl Platform for Fake {
-    fn config_read(&self, address: Address, offset: u8) -> u32 {
-        assert!(
-            self.buses.contains(&address.bus()),
-            "outside the host window: {address}"
-        );
-        if address == self.location {
-            return self.config(offset.into());
-        }
-        // A nonzero function needs a multifunction header at function zero.
-        if self.location.function() != 0
-            && address == Address::new(0, self.location.bus(), self.location.device(), 0)
-        {
-            return match offset {
-                0 => 0x1234_8086,
-                0x0c => 1 << 23,
-                _ => 0,
-            };
-        }
-        u32::MAX
-    }
-
-    unsafe fn config_write(&self, address: Address, offset: u8, value: u32) {
-        assert_eq!(address, self.location);
-        let mut config = self.config.lock().unwrap();
-        let index = usize::from(offset / 4);
-        if offset == 0x04 {
-            assert_eq!(value >> 16, 0, "write-one-to-clear status bits");
-        }
-        let is_bar = (0x10..0x28).contains(&offset);
-        assert!(
-            !is_bar || config[COMMAND / 4] & MEMORY_SPACE == 0,
-            "a BAR changed while the function was in memory"
-        );
-        if offset == 0x88 && value & (1 << 31) != 0 {
-            assert_eq!(config[0x98 / 4] & (1 << 16), 0, "MSI still enabled");
-            assert_ne!(config[index] & (1 << 30), 0, "table was never masked");
-        }
-        if offset == 0x04 && value & BUS_MASTER == 0 && self.reset_pending.load(Ordering::Relaxed) {
-            // Emulate a device still reporting DRIVER_OK at the final check.
-            self.memory[5].store(4, Ordering::Relaxed);
-        }
-        config[index] = match offset {
-            0x04 => (config[index] & 0xFFFF_0000) | (value & 0xFFFF),
-            0x10 => (value & !(MEMORY_LEN as u32 - 1)) | 0b1100,
-            _ => value,
-        };
-    }
-
-    fn map(&self, physical: Range<u64>) -> Option<NonNull<u8>> {
-        let inside = MEMORY <= physical.start && physical.end <= MEMORY + MEMORY_LEN;
-        assert!(inside, "mapped {physical:#x?}, which isn't the function's");
-        let offset = (physical.start - MEMORY) as usize;
-        NonNull::new(
-            self.memory
-                .as_ptr()
-                .cast_mut()
-                .cast::<u8>()
-                .wrapping_add(offset),
-        )
-    }
-
-    fn dma(&self) -> Dma {
-        // SAFETY: The fake uses process addresses only while the queue owns them.
-        unsafe { Dma::new(|start, _| Some(start.expose_provenance() as u64)) }
-    }
-
-    fn interrupt(&self) -> Option<(Message, &'static IrqSignal)> {
-        Some((MESSAGE, self.signal))
-    }
-}
-
-struct Now;
-
-impl Timer for Now {
-    async fn within(&self, _: u64, done: impl Fn() -> bool) -> bool {
-        done()
-    }
-}
+use support::*;
 
 #[repr(C)]
 struct Word {
@@ -229,18 +71,14 @@ fn claimable_and_read_only_scans_respect_the_same_nonzero_window() {
         expected,
         ["0000:43:1f.0 8086:1234", "0000:43:1f.7 1af4:1044"]
     );
-    // SAFETY: The read-only scan is complete and this fake has no other root.
-    let root = unsafe { PciRoot::new(fake, buses) };
-    let found: Vec<_> = pci::enumerate(root).map(|f| f.to_string()).collect();
+    let found: Vec<_> = pci::enumerate(fake.root()).map(|f| f.to_string()).collect();
     assert_eq!(found, expected);
 }
 
 #[test]
 fn enumeration_and_claim_preserve_the_last_multifunction_address() {
     let fake = Fake::at(pci_types::PciAddress::new(0, 0xff, 31, 7), &[]);
-    // SAFETY: This is the only root for this machine.
-    let root = unsafe { PciRoot::new(fake, fake.buses.clone()) };
-    let mut found = pci::enumerate(root);
+    let mut found = pci::enumerate(fake.root());
     assert_eq!(found.next().unwrap().to_string(), "0000:ff:1f.0 8086:1234");
     let last = found.next().unwrap();
     assert_eq!(last.to_string(), "0000:ff:1f.7 1af4:1044");
@@ -279,9 +117,7 @@ fn toggling_dma_changes_only_the_bus_master_bit() {
 #[test]
 fn claiming_stops_dma_and_leaves_the_bars_as_they_were() {
     let fake = Fake::new(&[]);
-    // SAFETY: This is the only root for this machine.
-    let root = unsafe { PciRoot::new(fake, fake.buses.clone()) };
-    let mut found = pci::enumerate(root);
+    let mut found = pci::enumerate(fake.root());
     let _function = found.next().unwrap().claim();
     assert!(found.next().is_none());
     assert_eq!(fake.config(COMMAND) & BUS_MASTER, 0);
@@ -372,40 +208,6 @@ fn a_virtio_capability_must_hold_its_registers() {
         reset(0x0110_0009, 55),
         Err(virtio::Error::Capability)
     ));
-}
-
-/// One descriptor, with unusable alternatives before both usable capabilities.
-fn rng() -> &'static Fake {
-    rng_at(Address::default())
-}
-
-fn rng_at(location: Address) -> &'static Fake {
-    let capabilities = &[
-        (0x34, 0x40),
-        (0x40, 0x0110_5009),
-        (0x44, 1),
-        (0x4C, 56),
-        (0x50, 0x0110_6009),
-        (0x5C, 56),
-        (0x60, 0x0214_7409),
-        (0x68, 0x100),
-        (0x6C, 2),
-        (0x70, 4),
-        (0x74, 0x0214_8809),
-        (0x7C, 0x100),
-        (0x80, 8),
-        (0x84, 4),
-        (0x88, 0x9811),
-        (0x8C, 0x200),
-        (0x98, 0x0001_0005),
-    ];
-    let fake = Fake::at(location, capabilities);
-    fake.memory[1].store(1, Ordering::Relaxed); // VERSION_1
-    fake.memory[4].store(0xFFFF, Ordering::Relaxed); // no config vector yet
-    fake.memory[6].store(1, Ordering::Relaxed); // queue size
-    fake.memory[7].store(1 << 16, Ordering::Relaxed); // notify index
-    fake.memory[0x104 / 4].store(1, Ordering::Relaxed);
-    fake
 }
 
 #[test]
@@ -847,9 +649,7 @@ mod binding {
     }
 
     fn discover(fake: &'static Fake) -> pci::Found {
-        // SAFETY: Each call below uses a fresh fake with its own registers.
-        let root = unsafe { PciRoot::new(fake, fake.buses.clone()) };
-        pci::enumerate(root).next().unwrap()
+        pci::enumerate(fake.root()).next().unwrap()
     }
 
     #[test]

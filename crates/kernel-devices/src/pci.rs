@@ -1,11 +1,25 @@
-//! PCI devices: finding them, claiming them, and what a claimed one gives
-//! its driver.
+//! Discover PCI functions and give each driver exclusive access to its device.
 //!
-//! Each step hands over something that can't be had otherwise. The one
-//! [`PciRoot`] finds each device once, claiming one consumes it, and a
-//! claimed [`Function`] hands out each of its registers once. A function
-//! can't access memory until its driver has answered for the addresses it
-//! was given.
+//! Both paths probe the supplied segment-zero bus range in address order.
+//!
+//! ```text
+//! configuration reads  -> scan      -> Identity (copyable inventory)
+//! PciRoot              -> enumerate -> Found    -> claim -> Function
+//! ```
+//!
+//! Use [`scan`] when the platform can read configuration space but cannot
+//! safely run a driver. [`Identity`] carries no authority to write to the
+//! device. With a [`PciRoot`], [`enumerate`] yields one [`Found`] per
+//! function. [`driver::start`] chooses a driver before [`Found::claim`]
+//! changes the device configuration.
+//!
+//! # Register and DMA access
+//!
+//! Claiming turns off bus mastering and probes the firmware-assigned base
+//! address registers (BARs). The driver can then take typed MMIO ranges
+//! with [`Function::registers`] and configure MSI-X with [`Function::interrupt`].
+//! Enabling bus mastering requires a separate [`Function::start_dma`] call.
+//! The [VirtIO transport](crate::virtio) handles that step for its drivers.
 
 pub mod driver;
 
@@ -27,19 +41,24 @@ use crate::{Dma, Platform};
 /// Vendor and device numbers, in configuration register order.
 pub type DeviceId = (u16, u16);
 
-/// The right to look for PCI devices. There's only one per platform, so each
-/// device is only found once.
+/// Exclusive authority to enumerate claimable functions on this platform.
+/// For a read-only inventory, use [`scan`] without constructing a root.
 pub struct PciRoot {
     platform: &'static dyn Platform,
     buses: RangeInclusive<u8>,
 }
 
 impl PciRoot {
+    /// Reserve the platform's PCI functions on an inclusive range of buses.
+    ///
+    /// Construction performs no configuration reads or BAR validation.
+    ///
     /// # Safety
-    /// Must be called at most once for the platform's devices, and nothing
-    /// else may drive them or move them in memory. The firmware's BARs are
-    /// trusted: each must cover that device's registers and nothing else.
-    /// The configuration backend must support probing every bus in this range.
+    ///
+    /// Call at most once for the platform's devices. No other owner may
+    /// drive them or move their registers. Each firmware-assigned BAR must
+    /// cover only that device's registers. The configuration backend must
+    /// support probing every bus in `buses`.
     pub unsafe fn new(platform: &'static dyn Platform, buses: RangeInclusive<u8>) -> Self {
         Self { platform, buses }
     }
@@ -76,13 +95,21 @@ const MSIX_MASK_ALL: u32 = 1 << 30;
 /// so a longer list must be a loop.
 const MAX_CAPABILITIES: usize = (256 - 64) / 4;
 
-/// Why a device can't be used.
+/// Failure to reserve PCI registers or configure an interrupt.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The requested register range cannot be mapped exclusively as the requested type.
     #[error("the registers at {offset:#x} in BAR {bar} are missing, misaligned or already taken")]
-    Registers { bar: u8, offset: u64 },
+    Registers {
+        /// Zero-based index of the base address register.
+        bar: u8,
+        /// Byte offset from the start of the BAR.
+        offset: u64,
+    },
+    /// The function has no usable MSI-X capability.
     #[error("no MSI-X support")]
     NoMsix,
+    /// The platform could not allocate another interrupt.
     #[error("no interrupt vector left")]
     NoVector,
 }
@@ -90,20 +117,25 @@ pub enum Error {
 /// What a device writes to memory, and where, to raise an interrupt.
 #[derive(Clone, Copy, Debug)]
 pub struct Message {
+    /// Bus address of the interrupt controller's message register.
     pub address: u64,
+    /// Value the device writes to select the allocated interrupt.
     pub data: u32,
 }
 
 /// The result of a read-only probe. This carries no right to claim a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
+    /// Segment, bus, device and function of this observation.
     pub address: Address,
+    /// PCI vendor ID from the low half of configuration word zero.
     pub vendor: u16,
+    /// Vendor-assigned device ID from the high half of configuration word zero.
     pub device: u16,
 }
 
 impl Identity {
-    /// Use the same inventory line for read-only and claimable functions.
+    /// Log the address and vendor/device pair at `Info` on the `pci` target.
     pub fn report(self) {
         log::info!(target: "pci", "pci: {self}");
     }
@@ -120,8 +152,32 @@ impl fmt::Display for Identity {
     }
 }
 
-/// Probe segment zero through configuration reads alone. A missing
-/// function zero or a single-function header rules out the other seven.
+/// Probe segment zero through configuration reads alone.
+///
+/// The iterator calls `read` lazily with a PCI address and a byte offset.
+/// Return the 32-bit configuration word, with vendor ID `0xffff` for an
+/// absent function. A missing function zero or a single-function header
+/// rules out the other seven functions in that slot.
+///
+/// # Examples
+///
+/// Simulate one QEMU EDU card at slot 2 on bus 7.
+///
+/// ```
+/// use kernel_devices::pci::{Address, scan};
+///
+/// let card = Address::new(0, 7, 2, 0);
+/// let mut inventory = scan(7..=7, |address, offset| match offset {
+///     0 if address == card => 0x11e8_1234,
+///     0 => u32::MAX,
+///     0x0c => 0, // Single-function header.
+///     _ => unreachable!(),
+/// });
+/// let id = inventory.next().unwrap();
+/// assert_eq!(id.address, card);
+/// assert_eq!((id.vendor, id.device), (0x1234, 0x11e8));
+/// assert!(inventory.next().is_none());
+/// ```
 pub fn scan(
     buses: RangeInclusive<u8>,
     read: impl Fn(Address, u8) -> u32 + Copy,
@@ -164,6 +220,19 @@ impl fmt::Display for Found {
 }
 
 /// Find functions only on the buses assigned to this segment-zero root.
+///
+/// Consumes the root. Dropping the iterator leaves undiscovered functions
+/// untouched. Pass it to [`driver::start`] to finish discovery before the
+/// first claim.
+///
+/// ```compile_fail,E0382
+/// use kernel_devices::pci::{PciRoot, enumerate};
+///
+/// fn scan_twice(root: PciRoot) {
+///     let first = enumerate(root);
+///     let second = enumerate(root); // The first call consumed the root.
+/// }
+/// ```
 pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
     let PciRoot { platform, buses } = root;
     scan(buses, move |address, offset| {
@@ -173,13 +242,26 @@ pub fn enumerate(root: PciRoot) -> impl Iterator<Item = Found> {
 }
 
 impl Found {
-    /// The vendor's and device's numbers.
+    /// Vendor and device IDs captured during enumeration.
+    /// Use [`Function::id`] to check the live values after claiming.
     pub fn id(&self) -> DeviceId {
         (self.identity.vendor, self.identity.device)
     }
 
-    /// Claims the function for a driver. Whatever the firmware had it doing,
-    /// it can't access memory from here on, nor raise legacy interrupts.
+    /// Take exclusive ownership and disable bus mastering and legacy interrupts.
+    ///
+    /// For an endpoint, temporarily disable memory decoding while measuring
+    /// its BARs. Restore the BAR values and enable memory decoding for MMIO.
+    /// Bus mastering stays off until [`Function::start_dma`].
+    ///
+    /// ```compile_fail,E0382
+    /// use kernel_devices::pci::Found;
+    ///
+    /// fn claim_twice(found: Found) {
+    ///     let first = found.claim();
+    ///     let second = found.claim(); // A claim consumes the discovery result.
+    /// }
+    /// ```
     pub fn claim(self) -> Function {
         let mut function = Function {
             address: self.identity.address,
@@ -236,12 +318,16 @@ impl Function {
         (id as u16, (id >> 16) as u16)
     }
 
-    /// Reads the 32-bit configuration register at `offset`.
+    /// Read the 32-bit configuration word containing byte `offset`.
     pub fn config(&self, offset: u8) -> u32 {
         self.platform.config_read(self.address, offset)
     }
 
-    /// The function's capabilities: each one's id and offset.
+    /// Walk the conventional PCI capability list in device order.
+    ///
+    /// Yields (capability ID, byte offset) pairs. The walk is bounded even
+    /// if malformed pointers form a cycle. Check the length of each
+    /// capability before reading its payload.
     pub fn capabilities(&self) -> impl Iterator<Item = (u8, u8)> {
         // A pointer's two lowest bits are reserved.
         let offset = |pointer: u32| Some(pointer as u8 & !3).filter(|&offset| offset >= 0x40);
@@ -259,7 +345,14 @@ impl Function {
     /// can only be taken once by physical range. Different ranges can
     /// still control the same device state.
     ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Registers`] if the range is outside a memory BAR,
+    /// overflows, overlaps an earlier reservation, or cannot be mapped with
+    /// the required alignment. Dropping the handle does not free the range.
+    ///
     /// # Safety
+    ///
     /// The caller must ensure that accesses have the intended register
     /// semantics and cannot redirect DMA or interrupts to unrelated memory.
     /// Keep exclusive control of any aliases, including alternative PCI
@@ -343,8 +436,17 @@ impl Function {
             .map(|end| start..end)
     }
 
-    /// Gives the function an interrupt: entry 0 of its MSI-X table, the
-    /// others being masked.
+    /// Program MSI-X entry zero and mask the remaining table entries.
+    ///
+    /// Reserves the table as MMIO and disables conventional MSI before
+    /// changing it. Keep the returned [`Interrupt`] to service the signal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoMsix`] for a missing or truncated capability,
+    /// [`Error::Registers`] for an inaccessible table or [`Error::NoVector`]
+    /// if the platform runs out of interrupts. Entries already reserved
+    /// remain taken on failure.
     pub fn interrupt(&mut self) -> Result<Interrupt, Error> {
         let (_, capability) = self
             .capabilities()
@@ -396,7 +498,8 @@ impl Function {
         Ok(Interrupt(signal))
     }
 
-    /// Allocates memory that the function can reach.
+    /// Obtain the DMA allocator for this function. This does not enable
+    /// bus mastering.
     pub fn dma(&self) -> Dma {
         self.platform.dma()
     }
@@ -405,17 +508,22 @@ impl Function {
         self.platform.dma_write_barrier();
     }
 
-    /// Lets the function access memory, which it also needs to raise
-    /// interrupts.
+    /// Enable bus mastering for DMA and message-signalled interrupts.
     ///
     /// # Safety
-    /// Until [`Function::stop_dma`] returns true, every address the function
-    /// has been given, or will be, must be of memory it may access.
+    ///
+    /// Every address the function can use must refer to memory it may access,
+    /// including addresses left by a previous owner. Keep those allocations
+    /// valid until the device returns them or [`Function::stop_dma`] confirms
+    /// that DMA has stopped. Dropping `Function` alone does not stop DMA.
     pub unsafe fn start_dma(&mut self) {
         self.change_command(|command| command | Command::BUS_MASTER_ENABLE);
     }
 
-    /// Stops the function accessing memory, and returns whether it has.
+    /// Disable bus mastering and read the command register back.
+    ///
+    /// A `false` result means the function may still access memory. Retain
+    /// its DMA allocations until it is safe to reclaim them.
     pub fn stop_dma(&mut self) -> bool {
         self.change_command(|command| command.difference(Command::BUS_MASTER_ENABLE));
         // On PCI, the answer to a read can't overtake what the function
@@ -441,10 +549,13 @@ impl Function {
     }
 }
 
-/// Register layouts.
+/// A register layout suitable for [`Function::registers`].
 ///
 /// # Safety
-/// Every value of the registers must be a valid one of the type.
+///
+/// Every bit pattern the device can produce must be valid for this type.
+/// Use a stable layout such as `#[repr(C)]` with volatile register fields.
+/// The driver must separately verify the meaning of the registers it maps.
 pub unsafe trait Registers {}
 
 // SAFETY: It's all integers.
@@ -458,14 +569,21 @@ pub fn write_address(registers: UniqueMmioPointer<'_, [ReadPureWrite<u32>; 2]>, 
     high.write((address >> 32) as u32);
 }
 
-/// A function's interrupt.
+/// The single consumer of a function's MSI-X signal.
 pub struct Interrupt(&'static IrqSignal);
 
 impl Interrupt {
-    /// Runs `service` now, and again after every interrupt, until it fails.
+    /// Call `service` immediately and again on each wakeup until it fails.
     ///
-    /// An interrupt that comes while `service` runs makes it run again, so
-    /// whatever the interrupt was about can't be missed.
+    /// Several interrupts can coalesce into one pending signal. Recheck
+    /// device state and drain all available work on each call. An interrupt
+    /// arriving during a call leaves the signal pending for another pass.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Dropping the future stops polling. Calling `serve` again checks the
+    /// device immediately. Dropping the [`Interrupt`] clears the registered
+    /// waker but does not disable the hardware or recycle the vector.
     pub async fn serve<E>(&mut self, mut service: impl FnMut() -> Result<(), E>) -> E {
         loop {
             if let Err(error) = service() {

@@ -1,4 +1,16 @@
 //! Bind compiled-in PCI drivers to the functions discovered at boot.
+//!
+//! A [`Registration`] combines three independent choices.
+//!
+//! - The [`PciDriver`] matches a vendor and device ID and owns the function.
+//! - The caller's [`Diagnostic`] checks the instance before it goes live.
+//! - [`Publish`] converts the driver's interface into the type the registry
+//!   stores for each live service.
+//!
+//! [`start`] selects the first matching registration in slice order. It can
+//! start several instances of the same driver. Each has its own [`Binding`]
+//! and deadline. Once startup completes, poll [`Devices::next_failure`]
+//! concurrently with the workload so interrupt-driven clients can progress.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::pin::Pin;
@@ -10,14 +22,22 @@ use crate::Timer;
 
 pub use crate::driver::{Driver, STARTUP_TICKS, StartupTimeout};
 
+/// A driver that takes ownership of one claimed PCI [`Function`].
 pub trait PciDriver: Driver<Resources = Function> {
-    /// Match the enumeration snapshot. Recheck the live ID before using device registers.
+    /// Test the enumeration snapshot without touching hardware.
+    ///
+    /// Recheck [`Function::id`] in [`Driver::start`] before interpreting
+    /// device-specific registers. A failed start does not retry other drivers.
     fn supports(id: DeviceId) -> bool;
 }
 
-/// Select which interfaces the kernel retains. Tests and headless
-/// consumers can discard them without disabling the service.
+/// Convert a driver-specific interface into the registry's common type.
+///
+/// Choose `()` to discard all handles while keeping services running,
+/// `Option<I>` to retain a single kind, or implement this trait for a
+/// struct with fields for each interface the kernel uses.
 pub trait Publish<I> {
+    /// Store or discard the handle after the diagnostic succeeds.
     fn publish(interface: I) -> Self;
 }
 
@@ -31,8 +51,14 @@ impl<I> Publish<I> for Option<I> {
     }
 }
 
-/// Optional PCI boot diagnostic. Publication is independent of checks.
+/// A caller-selected boot check for driver `D`. Use `()` to skip it.
+///
+/// The check shares the startup deadline. If it needs interrupts, it must
+/// service them while borrowing the driver. The registry starts polling
+/// [`Driver::service`] only after the check succeeds.
 pub trait Diagnostic<D: Driver> {
+    /// Test the initialized device at `address`. Returning an error prevents
+    /// publication and drops this instance.
     fn check(device: &mut D, address: Address) -> impl Future<Output = Result<(), D::Error>>;
 }
 
@@ -45,11 +71,15 @@ impl<D: Driver> Diagnostic<D> for () {
 /// One driver instance, even when several functions use the same driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
+    /// PCI function claimed by this instance.
     pub address: Address,
+    /// [`Driver::NAME`] of the selected registration.
     pub driver: &'static str,
 }
 
 impl Binding {
+    /// Attach this instance's identity to a failure, including failures
+    /// observed through a published handle.
     pub fn error(self, source: impl Into<Box<dyn core::error::Error>>) -> Error {
         Error {
             binding: self,
@@ -58,17 +88,22 @@ impl Binding {
     }
 }
 
+/// A startup, diagnostic, service or client failure tied to one PCI function.
 #[derive(Debug, thiserror::Error)]
 #[error("{} at {}: {source}", .binding.driver, .binding.address)]
 pub struct Error {
+    /// Driver and function that failed.
     pub binding: Binding,
+    /// Original cause, including [`StartupTimeout`] for the shared deadline.
     #[source]
     pub source: Box<dyn core::error::Error>,
 }
 
 /// A selected handle retains the identity of the device that published it.
 pub struct Interface<I> {
+    /// Identity to use when reporting a client operation's failure.
     pub binding: Binding,
+    /// Clone of the selected handle. Its driver remains in [`Devices`].
     pub handle: I,
 }
 
@@ -88,8 +123,11 @@ impl<P: Unpin> Future for Service<P> {
 
 type Task<'a, P> = Pin<Box<dyn Future<Output = Result<Service<P>, Error>> + 'a>>;
 
-/// A table entry erases the concrete driver's future type. Allocate only
-/// for matched functions, never for each candidate during enumeration.
+/// One entry in an ordered driver table.
+///
+/// `T` supplies deadlines and `P` stores published handles. Erasing the
+/// concrete driver's future type lets different drivers share one slice.
+/// Only matched functions allocate startup futures.
 pub struct Registration<T, P = ()> {
     name: &'static str,
     supports: fn(DeviceId) -> bool,
@@ -97,6 +135,30 @@ pub struct Registration<T, P = ()> {
 }
 
 impl<T: Timer, P: 'static> Registration<T, P> {
+    /// Register driver `D` with diagnostic `C`. Construction is constant
+    /// and touches no hardware.
+    ///
+    /// # Examples
+    ///
+    /// Keep the entropy reader and skip the optional boot diagnostic.
+    /// The example runs against one simulated VirtIO RNG. The caller
+    /// supplies the root and clock.
+    ///
+    /// ```
+    /// # mod support { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs")); }
+    /// # let root = support::rng().root();
+    /// # let timer = support::Now;
+    /// # embassy_futures::block_on(async {
+    /// use driver_virtio_rng::{Reader, VirtioRng};
+    /// use kernel_devices::pci::{self, driver::{self, Registration}};
+    ///
+    /// let drivers = [Registration::<_, Option<Reader>>::new::<VirtioRng, ()>()];
+    /// let devices = driver::start(pci::enumerate(root), &drivers, &timer).await?;
+    /// let entropy = devices.first_interface(Option::as_ref).unwrap();
+    /// assert_eq!(entropy.binding.driver, "virtio-rng");
+    /// # Ok::<(), driver::Error>(())
+    /// # }).unwrap();
+    /// ```
     pub const fn new<D: PciDriver, C: Diagnostic<D>>() -> Self
     where
         P: Publish<D::Interface>,
@@ -127,12 +189,19 @@ impl<T: Timer, P: 'static> Registration<T, P> {
     }
 }
 
-/// Owns all successfully started devices until the kernel finishes its work.
+/// Live drivers, their service futures and the handles retained by [`Publish`].
+///
+/// No background tasks are spawned. Dropping this collection drops the
+/// remaining services and their drivers.
 #[derive(Default)]
 pub struct Devices<P = ()>(Vec<Service<P>>);
 
 impl<P> Devices<P> {
-    /// Select by PCI address, independent of discovery and startup order.
+    /// Clone the handle with the lowest PCI address for which `get` returns
+    /// `Some`, independent of discovery and startup order.
+    ///
+    /// Returns `None` if no live device exposes the requested interface.
+    /// The clone leaves the collection free for [`Self::next_failure`].
     pub fn first_interface<I: Clone>(
         &self,
         get: impl Fn(&P) -> Option<&I>,
@@ -149,9 +218,17 @@ impl<P> Devices<P> {
 }
 
 impl<P: Unpin> Devices<P> {
-    /// Service all devices until one fails. Stop the failed device and
-    /// leave the others with the caller for the rest of shutdown. With no
-    /// devices this stays pending. Cancelling the wait preserves services.
+    /// Poll live services until one fails, removing the failed driver and
+    /// returning its error. An empty collection stays pending.
+    ///
+    /// Poll this alongside clients, including during shutdown if they still
+    /// depend on device completions. Call it again after an error to keep
+    /// servicing healthy devices.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Dropping a pending wait leaves the underlying service futures in
+    /// place. Progress resumes when the next wait is polled.
     pub async fn next_failure(&mut self) -> Error {
         let (err, index) = select_slice(Pin::new(self.0.as_mut_slice())).await;
         drop(self.0.swap_remove(index));
@@ -159,11 +236,27 @@ impl<P: Unpin> Devices<P> {
     }
 }
 
-/// Select the first matching registration for each function. Finish scanning
-/// before any claims can change configuration space. Unmatched functions
-/// stay untouched. Run all matches concurrently on the calling executor.
-/// Service each device as soon as its check passes. Report failures immediately,
-/// then return the first after all starts have completed or timed out.
+/// Match the entire inventory, then start all matched drivers concurrently.
+///
+/// Each function goes to the first matching registration. Scanning finishes
+/// before any claim can change configuration space. Unmatched devices stay
+/// untouched. An empty inventory or no matches produces an empty [`Devices`].
+///
+/// Each match gets its own [`crate::driver::bind`] deadline. The calling
+/// executor services successful devices while other checks are pending.
+/// After this returns, the caller drives [`Devices::next_failure`].
+///
+/// # Errors
+///
+/// Each startup, check or service fault is logged immediately at `Error`
+/// on the `pci` target. The first observed error is returned after all
+/// other starts finish or time out. Their deadlines do not restart.
+///
+/// # Cancellation safety
+///
+/// Cancellation drops both pending starts and running drivers. A failed
+/// batch also drops all remaining drivers before returning the error.
+/// Neither path restores the original firmware configuration.
 pub async fn start<T: Timer, P: Unpin + 'static>(
     devices: impl IntoIterator<Item = Found>,
     drivers: &[Registration<T, P>],

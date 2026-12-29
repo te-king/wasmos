@@ -1,9 +1,48 @@
-//! Virtio devices on PCI, up to the point where a queue is running.
+//! Bring up queue zero on a modern VirtIO PCI function.
 //!
-//! Setting one up is a chain of stages, each of which only allows what comes
-//! next: [`Reset`], then [`Negotiated`], then a [`Prepared`] device with
-//! its own queue to start. Only that last step gives the device any
-//! address and lets it access memory.
+//! Each step consumes the previous state. The driver first checks the
+//! [device kind](modern_kind) it implements.
+//!
+//! 1. [`Reset::new`] verifies the transport, resets the device and marks
+//!    the driver present.
+//! 2. [`Reset::negotiate`] agrees on `VIRTIO_F_VERSION_1`.
+//! 3. [`Negotiated::queue`] allocates a split queue and routes queue and
+//!    configuration events to one MSI-X entry.
+//! 4. [`Prepared::start`] gives the device the ring addresses, enables
+//!    DMA and sets `DRIVER_OK`.
+//!
+//! The driver owns both the [`virtqueue::Running`] queue and its
+//! [`Interrupt`]. Its service can use [`Interrupt::serve`] to call
+//! [`virtqueue::Running::finish`] on each wakeup.
+//!
+//! # Examples
+//!
+//! A simulated entropy device offers one descriptor. The caller supplies
+//! a claimed `function` and a `timer`. The requested size is an upper bound.
+//!
+//! ```
+//! # mod support { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs")); }
+//! # let fake = support::rng();
+//! # let function = fake.claim();
+//! # let timer = support::Now;
+//! # embassy_futures::block_on(async {
+//! use kernel_devices::virtio::{self, Id, Reset};
+//!
+//! assert_eq!(virtio::modern_kind(function.id()), Some(Id::Rng));
+//! let reset = Reset::new(function, &timer).await?;
+//! let (prepared, interrupt) = reset.negotiate()?.queue(8)?;
+//! # assert_eq!(fake.config(support::COMMAND) & support::BUS_MASTER, 0);
+//! let queue = prepared.start();
+//! assert_eq!(queue.capacity(), 1);
+//! # assert_ne!(fake.config(support::COMMAND) & support::BUS_MASTER, 0);
+//!
+//! // The driver would service the queue here. Dropping it initiates shutdown.
+//! drop(queue);
+//! # assert_eq!(fake.config(support::COMMAND) & support::BUS_MASTER, 0);
+//! drop(interrupt);
+//! # Ok::<(), virtio::Error>(())
+//! # }).unwrap();
+//! ```
 
 use safe_mmio::{
     UniqueMmioPointer, field, field_shared,
@@ -37,22 +76,31 @@ const RESET_TIMEOUT: u64 = 100;
 /// Why a virtio device can't be used.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// PCI register mapping or MSI-X setup failed.
     #[error(transparent)]
     Pci(#[from] pci::Error),
+    /// The queue rings could not be allocated in device-visible memory.
     #[error(transparent)]
     Dma(#[from] DmaError),
+    /// The live vendor and device IDs do not identify modern VirtIO PCI.
     #[error("not a modern virtio PCI function")]
     UnsupportedDevice,
+    /// An advertised capability cannot cover the required register range.
     #[error("no usable capability for these registers")]
     Capability,
+    /// A required modern capability or the version 1 feature is absent.
     #[error("it's a legacy virtio device")]
     Legacy,
+    /// The driver could not confirm that device status returned to zero.
     #[error("it didn't reset")]
     ResetTimeout,
+    /// The device cleared `FEATURES_OK` after negotiation.
     #[error("it refused its features")]
     Features,
+    /// Queue zero or the caller's size limit allows no descriptors.
     #[error("it has no usable queue")]
     NoQueue,
+    /// The device rejected MSI-X entry zero for configuration or queue events.
     #[error("it refused its interrupt")]
     Interrupt,
 }
@@ -90,7 +138,10 @@ type Notify = WriteOnly<u16>;
 // SAFETY: It's an integer.
 unsafe impl Registers for Notify {}
 
-/// Modern PCI device IDs encode the virtio device kind in the low six bits.
+/// Decode the VirtIO device kind from a vendor and device ID pair.
+///
+/// Returns `None` outside vendor `0x1af4` and the modern device range
+/// `0x1040..=0x107f`. A matching ID alone cannot establish feature support.
 pub fn modern_kind(id: pci::DeviceId) -> Option<Id> {
     match id {
         (VENDOR, device @ 0x1040..=0x107F) => Some(Id::from((device - 0x1040) as u8)),
@@ -175,7 +226,22 @@ impl Transport {
 pub struct Reset(Transport);
 
 impl Reset {
-    /// Resets the device, whatever state it was in.
+    /// Reset the claimed function and wait up to 100 ticks for zero status.
+    ///
+    /// The timer bounds the wait. A separate status read confirms reset
+    /// before the driver acknowledges the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedDevice`] before accessing registers on
+    /// an unrelated function. Mapping the common configuration can fail
+    /// with [`Error::Legacy`], [`Error::Capability`] or [`Error::Pci`].
+    /// An unconfirmed reset returns [`Error::ResetTimeout`].
+    ///
+    /// # Cancellation safety
+    ///
+    /// Cancellation can leave a reset in progress. The transport has yet
+    /// to supply queue addresses or enable bus mastering.
     pub async fn new(mut function: Function, timer: &impl Timer) -> Result<Self, Error> {
         // Capability 0x09 is vendor-specific. Establish its meaning before
         // interpreting even the first register as virtio configuration.
@@ -198,7 +264,12 @@ impl Reset {
         Ok(Reset(device))
     }
 
-    /// Settles which features to use: only that it isn't a legacy device.
+    /// Select only `VIRTIO_F_VERSION_1` and verify the device accepts it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Legacy`] if version 1 is unavailable or
+    /// [`Error::Features`] if the device rejects the selection.
     pub fn negotiate(self) -> Result<Negotiated, Error> {
         let Reset(mut device) = self;
         let mut common = device.common.reborrow();
@@ -223,8 +294,18 @@ impl Reset {
 pub struct Negotiated(Transport);
 
 impl Negotiated {
-    /// Makes a queue for the device's queue 0, with at most `max_size`
-    /// descriptors, and gives it an interrupt.
+    /// Prepare queue zero and its interrupt without starting DMA.
+    ///
+    /// The descriptor count is the largest power of two no greater than
+    /// both `max_size` and the device limit. Configuration changes use the
+    /// same interrupt so the driver can detect a reset request even when
+    /// the device stops returning buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoQueue`] for zero capacity or [`Error::Interrupt`]
+    /// for a rejected vector. Errors from interrupt allocation, notification
+    /// register discovery and ring allocation also propagate.
     pub fn queue(self, max_size: u16) -> Result<(Prepared, Interrupt), Error> {
         let Negotiated(mut device) = self;
         let interrupt = device.function.interrupt()?;
@@ -262,14 +343,19 @@ impl Negotiated {
     }
 }
 
-/// The only way to start this device is with the queue negotiated for it.
+/// A device paired with the queue allocated through its own DMA mapper.
+/// Keeping both fields private prevents swapping in another device's rings.
 pub struct Prepared {
     device: Stopped,
     queue: Queue,
 }
 
 impl Prepared {
-    /// Start the queue negotiated for this device.
+    /// Publish the rings and enable the device.
+    ///
+    /// Dropping the returned queue attempts to reset the device and stop
+    /// bus mastering. If either cannot be confirmed, the queue retains its
+    /// DMA memory to prevent the device from accessing freed allocations.
     pub fn start(self) -> Running<Stopped> {
         // SAFETY: Negotiated::queue used this function's DMA mapper and
         // bounded the size by queue zero's maximum. The private fields
@@ -278,7 +364,10 @@ impl Prepared {
     }
 }
 
-/// A device that's ready to be started on a queue.
+/// The transport owned first by [`Prepared`] and then by [`virtqueue::Running`].
+///
+/// The name describes its state before the queue starts. While running,
+/// the queue controls notification and shutdown through [`virtqueue::Device`].
 pub struct Stopped {
     device: Transport,
     notify: UniqueMmioPointer<'static, Notify>,
