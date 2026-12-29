@@ -2,7 +2,7 @@ use super::{
     Ecam,
     acpi::Acpi,
     dtb, firmware,
-    virt::{UartRoute, Virt},
+    virt::{ReadOnlyReason, UartRoute, Virt},
 };
 use alloc::vec::Vec;
 use uefi::boot::{MemoryDescriptor, MemoryType};
@@ -197,10 +197,13 @@ fn both_formats_supply_nondefault_devices_and_high_ecam() {
     let tables = acpi(&bytes).unwrap();
     let (board, window) = dtb(&tree()).unwrap();
     let acpi_board = Virt::from_acpi(&tables).unwrap();
-    assert_eq!(acpi_board.msi.unwrap().spi_override, Some((96, 16)));
-    assert_eq!(board.msi.unwrap().spi_override, None);
+    assert_eq!(acpi_board.pci_route.unwrap().spi_override, Some((96, 16)));
+    assert_eq!(board.pci_route.unwrap().spi_override, None);
     for hw in [acpi_board, board] {
-        assert_eq!(hw.msi.unwrap().registers.base().addr().get(), 0x0804_0000);
+        assert_eq!(
+            hw.pci_route.unwrap().registers.base().addr().get(),
+            0x0804_0000
+        );
         assert_eq!(hw.uart_irq, UartRoute::new(33));
         assert_eq!(hw.pl011.base().addr().get(), 0x0901_0000);
         assert_eq!(hw.gic_distributor.base().addr().get(), 0x0802_0000);
@@ -297,9 +300,12 @@ fn broken_optional_mcfg_does_not_discard_working_devices() {
 
 #[test]
 fn unsupported_msi_routing_preserves_read_only_enumeration() {
-    for blob in [tree_with_msi(42, true), tree_with_msi(0x123, false)] {
+    for (blob, reason) in [
+        (tree_with_msi(42, true), ReadOnlyReason::Routing),
+        (tree_with_msi(0x123, false), ReadOnlyReason::Dma),
+    ] {
         let (board, window) = dtb(&blob).unwrap();
-        assert!(board.msi.is_none());
+        assert_eq!(board.pci_route.err(), Some(reason));
         assert!(window.is_some());
     }
     for base in [
@@ -313,7 +319,10 @@ fn unsupported_msi_routing_preserves_read_only_enumeration() {
         bytes[412..420].copy_from_slice(&base.to_le_bytes());
         fix_sum(&mut bytes[256..428], 9);
         let tables = acpi(&bytes).unwrap();
-        assert!(Virt::from_acpi(&tables).unwrap().msi.is_none());
+        assert_eq!(
+            Virt::from_acpi(&tables).unwrap().pci_route.err(),
+            Some(ReadOnlyReason::Routing)
+        );
         assert!(tables.ecam.is_some());
     }
 }
@@ -327,7 +336,10 @@ fn acpi_io_remapping_disables_direct_dma() {
     fix_sum(&mut bytes[64..140], 9);
     let tables = acpi(&bytes).unwrap();
     assert!(tables.ecam.is_some());
-    assert!(Virt::from_acpi(&tables).unwrap().msi.is_none());
+    assert_eq!(
+        Virt::from_acpi(&tables).unwrap().pci_route.err(),
+        Some(ReadOnlyReason::Dma)
+    );
 
     // IORT with a coherent root complex and an interrupt translation
     // group is normal even without an SMMU.
@@ -344,7 +356,10 @@ fn acpi_io_remapping_disables_direct_dma() {
         bytes[788] = coherent;
         fix_sum(&mut bytes[700..828], 9);
         let tables = acpi(&bytes).unwrap();
-        assert_eq!(Virt::from_acpi(&tables).unwrap().msi.is_some(), supported);
+        assert_eq!(
+            Virt::from_acpi(&tables).unwrap().pci_route.err(),
+            (!supported).then_some(ReadOnlyReason::Dma)
+        );
     }
 }
 
@@ -435,7 +450,10 @@ fn madt_rejects_malformed_tails_after_valid_controllers() {
     let madt = tables.madt.unwrap();
     // CPU and distributor are already present. The MSI frame is optional.
     tables.madt = Some(&madt[..148]);
-    assert!(Virt::from_acpi(&tables).is_some());
+    assert_eq!(
+        Virt::from_acpi(&tables).unwrap().pci_route.err(),
+        Some(ReadOnlyReason::NoFrame)
+    );
     for end in 149..madt.len() {
         tables.madt = Some(&madt[..end]);
         assert!(Virt::from_acpi(&tables).is_none());

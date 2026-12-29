@@ -115,11 +115,17 @@ arm() (
     grep -F "edu: $edu version " "$dtb" | grep -F 'liveness passed'
     grep -Fx 'smp: mailbox and timer passed on cpu 1' "$dtb"
 
-    boot "$smmu" -- --arch aarch64 --iommu smmuv3
-    grep -Fx 'timer: IRQ during a single poll' "$smmu"
-    grep -F 'scanning read-only' "$smmu"
-    grep -F '1af4:1044' "$smmu"
-    test "$(grep -c '^pci: .* -> ' "$smmu")" = 0
+    for mode in ACPI DTB; do
+        local extra=()
+        if [[ $mode == DTB ]]; then extra=(--no-acpi); fi
+        boot "$smmu" -- --arch aarch64 --iommu smmuv3 --edu "${extra[@]}"
+        grep -Fx "platform: devices=$mode" "$smmu"
+        grep -Fx 'timer: IRQ during a single poll' "$smmu"
+        grep -Fx 'pci: coherent direct DMA unavailable, scanning read-only' "$smmu"
+        grep -F '1af4:1044' "$smmu"
+        grep -F '1234:11e8' "$smmu"
+        test "$(grep -c '^pci: .* -> ' "$smmu")" = 0
+    done
     cargo run --locked --release -- --arch aarch64 --cpus 4
 )
 

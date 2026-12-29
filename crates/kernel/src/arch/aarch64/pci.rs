@@ -22,7 +22,7 @@ use kernel_devices::{
 };
 use kernel_interrupts::IrqSignal;
 
-use crate::platform::{MsiFrame, SPIS};
+use crate::platform::{MsiFrame, ReadOnlyReason, SPIS};
 use mapping::{Memory, mapped, spi_range};
 
 fn accessible(range: Range<u64>, memory: Memory, write: bool) -> bool {
@@ -60,7 +60,7 @@ impl Pci {
     /// Hosts behind an IOMMU can only be scanned read-only.
     pub(super) unsafe fn open(
         ecam: Option<Ecam>,
-        frame: Option<MsiFrame>,
+        frame: Result<MsiFrame, ReadOnlyReason>,
         gic: &mut GicV2<'_>,
     ) -> Option<(&'static Self, PciRoot)> {
         let Some(ecam) = ecam else {
@@ -72,17 +72,22 @@ impl Pci {
             log::info!("pci: skipping ECAM without a readable identity-mapped device window");
             return None;
         }
-        let route = frame
-            .filter(|_| accessible(window, Memory::Device, true))
+        let route = mapping::activate(
+            frame,
+            || accessible(window, Memory::Device, true),
             // SAFETY: Firmware identifies the frame and we own the GIC.
-            .and_then(|frame| unsafe { enable_msi(frame, gic) });
-        let Some((doorbell, ids)) = route else {
-            log::info!("pci: driver requirements unavailable, scanning read-only");
-            // SAFETY: The entire window is readable. No drivers can claim it.
-            for id in pci::scan(ecam.buses(), unsafe { ecam.reader() }) {
-                log::info!("pci: {id}");
+            |frame| unsafe { enable_msi(frame, gic) },
+        );
+        let (doorbell, ids) = match route {
+            Ok(route) => route,
+            Err(reason) => {
+                log::info!("pci: {reason}, scanning read-only");
+                // SAFETY: The entire window is readable. No drivers can claim it.
+                for id in pci::scan(ecam.buses(), unsafe { ecam.reader() }) {
+                    id.report(|line| log::info!("{line}"));
+                }
+                return None;
             }
-            return None;
         };
         log::info!(
             "pci: GICv2m at {doorbell:#x}, SPIs {}-{}",

@@ -35,7 +35,7 @@ impl Interrupts {
         mut timer: El1VirtualTimer,
         timer_irq: IntId,
         window: Option<driver_pci_config::Ecam>,
-        frame: Option<crate::platform::MsiFrame>,
+        frame: Result<crate::platform::MsiFrame, crate::platform::ReadOnlyReason>,
     ) -> (Self, Option<PciRoot>) {
         gic.enable_all_interrupts(false);
         gic.setup();

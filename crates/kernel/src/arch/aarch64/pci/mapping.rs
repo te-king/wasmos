@@ -1,7 +1,7 @@
 //! Check every page, including the partial pages at either end of a BAR
 //! or DMA buffer. The caller probes with the required access permission.
 
-use crate::platform::SPIS;
+use crate::platform::{ReadOnlyReason, SPIS};
 use core::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -29,6 +29,35 @@ pub(super) fn mapped(
         };
         par & 1 == 0 && par & FRAME == page && correct_type
     })
+}
+
+/// Do not touch the interrupt controller until both firmware and the
+/// live ECAM mapping allow us to claim functions.
+pub(super) fn activate<F, T>(
+    frame: Result<F, ReadOnlyReason>,
+    writable: impl FnOnce() -> bool,
+    enable: impl FnOnce(F) -> Option<T>,
+) -> Result<T, ReadOnlyReason> {
+    let frame = frame?;
+    if !writable() {
+        return Err(ReadOnlyReason::Ecam);
+    }
+    enable(frame).ok_or(ReadOnlyReason::Controller)
+}
+
+#[test]
+fn read_only_hosts_never_program_msi() {
+    use ReadOnlyReason::*;
+    assert_eq!(
+        activate(Err::<(), _>(Dma), || unreachable!(), |_| unreachable!()),
+        Err::<(), _>(Dma)
+    );
+    assert_eq!(
+        activate(Ok(()), || false, |_| unreachable!()),
+        Err::<(), _>(Ecam)
+    );
+    assert_eq!(activate(Ok(()), || true, |_| None::<()>), Err(Controller));
+    assert_eq!(activate(Ok(42), || true, Some), Ok(42));
 }
 
 /// MSI_TYPER encodes the first absolute SPI ID and count in ten-bit

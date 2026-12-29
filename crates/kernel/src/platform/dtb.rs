@@ -8,7 +8,7 @@ use fdt::{
 
 use super::{
     Ecam,
-    virt::{Processors, SPIS, UartRoute, Virt},
+    virt::{Processors, ReadOnlyReason, SPIS, UartRoute, Virt},
 };
 
 fn cell(data: &[u8], offset: usize) -> Option<u32> {
@@ -47,7 +47,8 @@ pub(super) fn parse<'a>(
     let mut psci = false;
     let mut uart_irq = None;
     let mut controller = None;
-    let (mut frame, mut parent) = (None, None);
+    let mut frame = None;
+    let mut parent = Err(ReadOnlyReason::Routing);
     for child in root.as_node().children().ok()?.iter() {
         let node = child.ok()?;
         if let Some(status) = node.raw_property("status").ok()?
@@ -94,7 +95,11 @@ pub(super) fn parse<'a>(
                 }
                 "pci-host-ecam-generic" => {
                     window = ecam(node);
-                    parent = msi_parent(node);
+                    parent = if direct_dma(node).is_some() {
+                        msi_parent(node).ok_or(ReadOnlyReason::Routing)
+                    } else {
+                        Err(ReadOnlyReason::Dma)
+                    };
                 }
                 _ => {}
             }
@@ -110,11 +115,13 @@ pub(super) fn parse<'a>(
     if psci {
         board.processors = processors(root.as_node()).unwrap_or_default();
     }
-    if let Some((phandle, base)) = frame
-        && Some(phandle) == parent
-    {
-        board.msi = board.msi_frame(base, None);
-    }
+    board.pci_route = parent.and_then(|parent| {
+        let (phandle, base) = frame.ok_or(ReadOnlyReason::NoFrame)?;
+        if parent != phandle {
+            return Err(ReadOnlyReason::Routing);
+        }
+        board.msi_frame(base, None).ok_or(ReadOnlyReason::Routing)
+    });
     Some((board, window))
 }
 
@@ -183,14 +190,20 @@ fn msi_frame(gic: Node<'_>) -> Option<(u32, usize)> {
     None
 }
 
-// Only enable drivers for virt's coherent, untranslated PCI host with
-// one MSI parent covering all requester IDs.
-fn msi_parent(node: Node<'_>) -> Option<u32> {
+fn direct_dma(node: Node<'_>) -> Option<()> {
     node.raw_property("dma-coherent").ok()??;
-    for name in ["iommu-map", "iommus", "dma-ranges", "msi-map-mask"] {
+    for name in ["iommu-map", "iommus", "dma-ranges"] {
         if node.raw_property(name).ok()?.is_some() {
             return None;
         }
+    }
+    Some(())
+}
+
+// Only one MSI parent covering all requester IDs.
+fn msi_parent(node: Node<'_>) -> Option<u32> {
+    if node.raw_property("msi-map-mask").ok()?.is_some() {
+        return None;
     }
     if let Some(map) = node.raw_property("msi-map").ok()? {
         let data = map.value;

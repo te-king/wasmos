@@ -168,7 +168,7 @@ pub async fn start<T: Timer, P: Unpin + 'static>(
 ) -> Result<Devices<P>, Error> {
     let mut tasks = Vec::new();
     for found in devices {
-        log(format_args!("pci: {found}"));
+        found.identity.report(log);
         if let Some(driver) = drivers.iter().find(|d| (d.supports)(found.id())) {
             log(format_args!(
                 "pci: {} -> {}",
