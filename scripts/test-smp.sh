@@ -47,7 +47,11 @@ for input in 'aXa' 'a.a a.a' $'a.a\na.a' 'a.a.a'; do
 done
 
 target=x86_64
-boot() {
+boot() (
+    if [[ $target == aarch64 && ( -n ${WASMOS_ARM_OVMF_CODE:-} || -n ${WASMOS_ARM_OVMF_VARS:-} ) ]]; then
+        export WASMOS_OVMF_CODE=${WASMOS_ARM_OVMF_CODE:?supply both Arm firmware files}
+        export WASMOS_OVMF_VARS=${WASMOS_ARM_OVMF_VARS:?supply both Arm firmware files}
+    fi
     local cpus=$1
     shift
     local features=()
@@ -58,7 +62,7 @@ boot() {
     cargo run --locked -- --arch "$target" --cpus "$cpus" "$@" \
         --wasmos-kernel "$scratch/target/$target-unknown-uefi/debug/kernel.efi" \
         2>&1 | tr -d '\r' | tee "$log"
-}
+)
 
 expect_failure() {
     if boot "$1"; then
@@ -167,16 +171,29 @@ grep -E '^entropy: .* two 16-byte reads passed$' "$log"
 grep -E '^rng: .* post-start read passed$' "$log"
 cp "$rng" "$scratch/$rng"
 
+# Stall on either side of Arm worker admission. Each failed launch must
+# shut down before guest work, even when the debug job is already running.
+arm_smp=crates/kernel/src/arch/aarch64/smp.rs
+arm_failure() (
+    target=aarch64
+    expect_failure 2
+    grep -E "^kernel: cpu 1: $1" "$log"
+    test "$(grep -Ec 'Kernel panic|Hello, world!' "$log")" = 0
+)
+inject "$arm_smp" replace 'psci::cpu_on::<Hvc>(target,' 'psci::cpu_on::<Hvc>(0xff,'
+arm_failure 'PSCI CPU_ON\(0x1\):'
+inject "$arm_smp" before 'work::serve(cpu).await' 'core::future::pending::<()>().await;'
+arm_failure 'mailbox worker timed out \(MPIDR 0x1\)'
+inject "$arm_smp" after 'tick.await;' 'core::future::pending::<()>().await;'
+arm_failure 'mailbox and timer check timed out \(MPIDR 0x1\)'
+cp "$arm_smp" "$scratch/$arm_smp"
+
 # A guest splits an apparent result across writes and traps mid-line.
 # The kernel diagnostic must start on its own line.
 # Only the failure record should reach the wire with a literal separator.
 cp scripts/fixtures/trap.rs "$scratch/crates/wshell/src/main.rs"
 expect_guest_trap() (
     target=$1
-    if [[ $target == aarch64 && ( -n ${WASMOS_ARM_OVMF_CODE:-} || -n ${WASMOS_ARM_OVMF_VARS:-} ) ]]; then
-        export WASMOS_OVMF_CODE=${WASMOS_ARM_OVMF_CODE:?supply both Arm firmware files}
-        export WASMOS_OVMF_VARS=${WASMOS_ARM_OVMF_VARS:?supply both Arm firmware files}
-    fi
     expect_failure 1
     grep -Fx '\x1ewasmos/1 ready=0 guests=0 status=ok' "$log"
     grep -E '^kernel: cpu 0: guest:' "$log"
