@@ -29,7 +29,7 @@ can run independently from the repository root.
 | Command | Coverage |
 | --- | --- |
 | `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
-| `scripts/check x86_64` | Default and release kernels, multiple EDU cards, missing RNG, disabled drivers, one and 24 CPUs |
+| `scripts/check x86_64` | Default and release kernels, multiple EDU and RNG cards, missing RNG, disabled drivers, one and 24 CPUs |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
 | `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, x86 and Arm guest traps with output imitating success, stalled entropy retry, unavailable console, masked TX interrupt and log overflow |
 
