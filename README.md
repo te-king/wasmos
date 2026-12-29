@@ -28,7 +28,7 @@ can run independently from the repository root.
 
 | Command | Coverage |
 | --- | --- |
-| `scripts/check host` | Formatting, target-specific Clippy, grouped host tests and locked build |
+| `scripts/check host` | Formatting, target-specific Clippy, kernel-devices rustdoc, grouped host tests including doctests and locked build |
 | `scripts/check x86_64` | Default and release kernels, multiple EDU and RNG cards, missing RNG, disabled drivers, one and 24 CPUs |
 | `scripts/check aarch64` | ACPI, Device Tree, two RNGs, SMMU fallback, SMP and release |
 | `scripts/check faults` | x86 breakpoint return, invalid opcode, general protection, page and double faults, startup deadlines, sparse CPU IDs, single-slot entropy reads, x86 and Arm guest traps with output imitating success, stalled entropy retry, unavailable console, masked TX interrupt and log overflow |
@@ -97,6 +97,10 @@ skip output when the port is busy. A broken serial link can still
 prevent the runner from verifying the result. No log is saved to disk.
 
 ## PCI drivers
+
+The [kernel-devices guide](crates/kernel-devices/README.md) walks through
+writing a driver, registering it and keeping its hardware alive while clients
+use it.
 
 Both kernels list PCI functions at boot. A default Arm boot shows the QEMU
 host bridge, VirtIO boot disk and entropy device.

@@ -16,6 +16,8 @@ host() {
     cargo clippy --locked -p wlib -p wshell --target wasm32-unknown-unknown -- -D warnings
     cargo clippy --locked -p wasmos -p wasmos-abi --all-targets -- -D warnings
     cargo clippy --locked "${libs[@]}" --all-targets -- -D warnings
+    # Include dependencies for cross-crate links. The library tests run the examples.
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kernel-devices
 
     # Keep the runner's kernel artifacts separate from the host tests'
     # std critical-section implementation and its different restore type.
