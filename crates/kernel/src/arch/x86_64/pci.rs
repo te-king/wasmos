@@ -4,7 +4,7 @@
 use core::{
     ops::Range,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use driver_pci_config::ConfigPorts;
@@ -62,48 +62,63 @@ unsafe impl Platform for Pci {
         let apic_id = u8::try_from(self.target.apic_id())
             .ok()
             .filter(|&id| id != u8::MAX)?;
-        // Never taken back, so a late interrupt from a stopped device can't
-        // reach another device's driver.
-        let index = USED
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < VECTORS).then_some(used + 1)
-            })
-            .ok()?;
+        let vector = allocate(&NEXT)?;
         let message = Message {
             address: 0xFEE0_0000 | (u64::from(apic_id) << 12),
-            data: u32::from(FIRST_VECTOR) + index as u32,
+            data: u32::from(vector),
         };
-        Some((message, &SIGNALS[index]))
+        Some((message, signal(vector)))
     }
 }
 
-/// The first interrupt vector for devices.
-const FIRST_VECTOR: u8 = 48;
-/// How many vectors devices can have.
-const VECTORS: usize = 16;
+const VECTORS: Range<u8> = 48..64;
+const COUNT: usize = (VECTORS.end - VECTORS.start) as usize;
+const _: () = assert!(VECTORS.start >= 32 && COUNT > 0);
+static NEXT: AtomicU8 = AtomicU8::new(VECTORS.start);
+static SIGNALS: [IrqSignal; COUNT] = [const { IrqSignal::new() }; COUNT];
 
-/// Raised by each vector's handler.
-static SIGNALS: [IrqSignal; VECTORS] = [const { IrqSignal::new() }; VECTORS];
-/// How many vectors have been given out.
-static USED: AtomicUsize = AtomicUsize::new(0);
-
-extern "x86-interrupt" fn device_handler<const INDEX: usize>(_stack_frame: InterruptStackFrame) {
-    // SAFETY: This is a device vector's handler, and the local APIC delivers
-    // it.
-    unsafe { serve(|_| SIGNALS[INDEX].raise()) };
+/// Never reuse a vector. A late MSI must still reach its original signal.
+fn allocate(next: &AtomicU8) -> Option<u8> {
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        (v < VECTORS.end).then(|| v + 1)
+    })
+    .ok()
 }
 
-/// Adds the devices' handlers to an interrupt table.
+fn signal(vector: u8) -> &'static IrqSignal {
+    &SIGNALS[usize::from(vector - VECTORS.start)]
+}
+
+/// Install only the device gates. The crate supplies the interrupt ABI stubs.
 pub fn install_gates(idt: &mut InterruptDescriptorTable) {
-    macro_rules! handlers {
-        ($($index:literal)*) => {
-            [$(device_handler::<$index>),*]
-        };
+    fn dispatch(_: InterruptStackFrame, vector: u8, _: Option<u64>) {
+        // SAFETY: These gates only handle device interrupts from the local APIC.
+        unsafe { serve(|_| signal(vector).raise()) };
     }
-    // The array's length checks that every vector has a handler.
-    let handlers: [extern "x86-interrupt" fn(InterruptStackFrame); VECTORS] =
-        handlers!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
-    for (vector, handler) in (FIRST_VECTOR..).zip(handlers) {
-        idt[vector].set_handler_fn(handler);
+    x86_64::set_general_handler!(idt, dispatch, VECTORS);
+}
+
+#[test]
+fn gates_cover_only_device_vectors() {
+    let mut idt = InterruptDescriptorTable::new();
+    install_gates(&mut idt);
+    for vector in 32..=u8::MAX {
+        assert_eq!(
+            idt[vector].handler_addr().as_u64() != 0,
+            (48..64).contains(&vector),
+            "vector {vector}"
+        );
     }
+}
+
+#[test]
+fn each_vector_gets_a_distinct_signal_and_exhaustion_is_permanent() {
+    let next = AtomicU8::new(VECTORS.start);
+    for (index, expected) in (48..64).enumerate() {
+        let vector = allocate(&next).unwrap();
+        assert_eq!(vector, expected);
+        assert!(core::ptr::eq(signal(vector), &SIGNALS[index]));
+    }
+    assert_eq!(allocate(&next), None);
+    assert_eq!(allocate(&next), None);
 }

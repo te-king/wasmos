@@ -53,6 +53,11 @@ pc() {
         END {exit (bad || reads != 1)}
     ' "$log"
 
+    # Exercise two independent MSI-X vectors on the same local APIC.
+    boot "$log" -- --virtio-rng-count 2
+    test "$(grep -c '^entropy: .* two 16-byte reads passed$' "$log")" = 2
+    test "$(awk '/^entropy: / {print $2}' "$log" | sort -u | wc -l)" = 2
+
     boot "$log" -- --no-virtio-rng --edu
     grep -F 'liveness passed' "$log"
     test "$(grep -Ec '^(entropy|rng):' "$log")" = 0
