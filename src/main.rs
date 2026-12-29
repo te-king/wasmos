@@ -66,6 +66,11 @@ impl Architecture {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Iommu {
+    Smmuv3,
+}
+
 /// Boot wasmos or a supplied UEFI image in QEMU.
 #[derive(Debug, Parser)]
 #[command(version)]
@@ -109,6 +114,18 @@ struct Options {
     #[arg(long, value_name = "TYPE", value_parser = NonEmptyStringValueParser::new())]
     machine: Option<String>,
 
+    /// Use Device Tree instead of ACPI on the wasmos Arm virt board.
+    #[arg(long, conflicts_with = "kernel")]
+    no_acpi: bool,
+
+    /// Attach an IOMMU to the wasmos Arm virt board.
+    #[arg(long, value_enum, conflicts_with = "kernel")]
+    iommu: Option<Iommu>,
+
+    /// Number of VirtIO entropy devices.
+    #[arg(long, default_value_t = 1, conflicts_with = "no_virtio_rng")]
+    virtio_rng_count: u8,
+
     /// Add a QEMU EDU PCI card. Repeat for multiple cards.
     #[arg(long, action = clap::ArgAction::Count)]
     edu: u8,
@@ -131,21 +148,11 @@ struct Options {
     qemu: Option<PathBuf>,
 
     /// Local UEFI firmware code image. Supply both images to skip the download.
-    #[arg(
-        long,
-        env = "WASMOS_OVMF_CODE",
-        requires = "ovmf_vars",
-        value_name = "PATH"
-    )]
+    #[arg(long, requires = "ovmf_vars", value_name = "PATH")]
     ovmf_code: Option<PathBuf>,
 
     /// Local UEFI firmware variable store.
-    #[arg(
-        long,
-        env = "WASMOS_OVMF_VARS",
-        requires = "ovmf_code",
-        value_name = "PATH"
-    )]
+    #[arg(long, requires = "ovmf_code", value_name = "PATH")]
     ovmf_vars: Option<PathBuf>,
 }
 
@@ -216,7 +223,7 @@ fn check_completion(serial: impl BufRead, ready: &[u16]) -> Result<()> {
 struct Launch<'a> {
     options: &'a Options,
     image: &'a Path,
-    machine: &'a str,
+    machine: String,
     cpus: u16,
     disk_first: bool,
     expected_ready: Option<Vec<u16>>,
@@ -233,6 +240,9 @@ impl Options {
                 true,
             ),
         };
+        if matches!(self.arch, Architecture::X86_64) && (self.no_acpi || self.iommu.is_some()) {
+            bail!("--no-acpi and --iommu require --arch aarch64");
+        }
         let (machine, default_cpus) = match (self.arch, wasmos) {
             (Architecture::X86_64, _) => (self.machine.as_deref().unwrap_or("pc"), 4),
             (Architecture::Aarch64, false) => (self.machine.as_deref().unwrap_or("virt"), 4),
@@ -248,6 +258,13 @@ impl Options {
                 ("virt,gic-version=2", 1)
             }
         };
+        let mut machine = machine.to_owned();
+        if self.no_acpi {
+            machine.push_str(",acpi=off");
+        }
+        if let Some(Iommu::Smmuv3) = self.iommu {
+            machine.push_str(",iommu=smmuv3");
+        }
         let cpus = self.cpus.map_or(default_cpus, NonZeroU16::get);
         let expected_ready = match &self.expect_ready {
             Some(ids) => {
@@ -271,9 +288,32 @@ impl Options {
         })
     }
 
-    fn firmware(&self) -> Result<(PathBuf, PathBuf)> {
+    // Select one complete pair. Never fill a missing half from a different board.
+    fn local_firmware(
+        &self,
+        get: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
         if let (Some(code), Some(vars)) = (&self.ovmf_code, &self.ovmf_vars) {
-            return Ok((code.clone(), vars.clone()));
+            return Ok(Some((code.clone(), vars.clone())));
+        }
+        let pair = |code, vars| match (get(code), get(vars)) {
+            (None, None) => Ok(None),
+            (Some(c), Some(v)) if !c.as_os_str().is_empty() && !v.as_os_str().is_empty() => {
+                Ok(Some((c, v)))
+            }
+            _ => bail!("supply both {code} and {vars}"),
+        };
+        if matches!(self.arch, Architecture::Aarch64)
+            && let Some(arm) = pair("WASMOS_ARM_OVMF_CODE", "WASMOS_ARM_OVMF_VARS")?
+        {
+            return Ok(Some(arm));
+        }
+        pair("WASMOS_OVMF_CODE", "WASMOS_OVMF_VARS")
+    }
+
+    fn firmware(&self) -> Result<(PathBuf, PathBuf)> {
+        if let Some(pair) = self.local_firmware(|name| std::env::var_os(name).map(PathBuf::from))? {
+            return Ok(pair);
         }
         let ovmf = Prebuilt::fetch(
             Source::LATEST,
@@ -335,7 +375,7 @@ impl Launch<'_> {
             Architecture::Aarch64 => (Some("cortex-a72"), 512),
         };
         qemu.arg("-smp").arg(self.cpus.to_string());
-        qemu.arg("-machine").arg(self.machine);
+        qemu.arg("-machine").arg(&self.machine);
         if let Some(cpu) = options.cpu.as_deref().or(cpu) {
             qemu.arg("-cpu").arg(cpu);
         }
@@ -357,7 +397,9 @@ impl Launch<'_> {
         // existing device order for external kernels.
         let add_devices = |qemu: &mut Command| {
             if !options.no_virtio_rng {
-                qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
+                for _ in 0..options.virtio_rng_count {
+                    qemu.args(["-device", "virtio-rng-pci,disable-legacy=on"]);
+                }
             }
             for _ in 0..options.edu {
                 qemu.args(["-device", "edu"]);

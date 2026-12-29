@@ -71,11 +71,6 @@ pc() {
 }
 
 arm() (
-    # A combined run can use a different pair for each architecture.
-    if [[ -n ${WASMOS_ARM_OVMF_CODE:-} || -n ${WASMOS_ARM_OVMF_VARS:-} ]]; then
-        export WASMOS_OVMF_CODE=${WASMOS_ARM_OVMF_CODE:?supply both Arm firmware files}
-        export WASMOS_OVMF_VARS=${WASMOS_ARM_OVMF_VARS:?supply both Arm firmware files}
-    fi
     local acpi="$scratch/acpi.log" dtb="$scratch/dtb.log" smmu="$scratch/smmu.log"
     boot "$acpi" -- --arch aarch64 --cpus 4
     grep -F 'platform: UEFI acpi=2+' "$acpi"
@@ -98,33 +93,29 @@ arm() (
     grep -Fx 'timer: IRQ during a single poll' "$acpi"
     awk -F '[][ ,]+' '/^timer: ticks / && $3 > 0 && $4 > $3 && $5 > $4 {ok=1} END {exit !ok}' "$acpi"
 
-    cat > "$scratch/qemu-dtb" <<'QEMU'
-#!/bin/sh
-exec qemu-system-aarch64 "$@" -machine acpi=off -device virtio-rng-pci,disable-legacy=on -device edu
-QEMU
-    chmod +x "$scratch/qemu-dtb"
-    boot "$dtb" -- --arch aarch64 --cpus 2 --qemu "$scratch/qemu-dtb"
+    boot "$dtb" -- --arch aarch64 --cpus 2 --no-acpi --virtio-rng-count 2 --edu
     grep -Fx 'platform: UEFI acpi=none dtb=true' "$dtb"
     grep -Fx 'platform: devices=DTB' "$dtb"
     grep -Fx "uart: TX interrupt received" "$dtb"
     grep -Fx 'cpu 1: EL1 exception return passed' "$dtb"
     grep -Fx 'timer: IRQ during a single poll' "$dtb"
     test "$(grep '^platform: ECAM ' "$acpi")" = "$(grep '^platform: ECAM ' "$dtb")"
-    grep -Fx 'entropy: 0000:00:02.0 two 16-byte reads passed' "$dtb"
-    grep -Fx 'entropy: 0000:00:03.0 two 16-byte reads passed' "$dtb"
+    # Check diagnostics against the bound functions, regardless of slot placement.
+    local readers edu address
+    readers=$(awk '/^pci: .* -> virtio-rng$/ {print $2}' "$dtb" | sort -u)
+    test "$(grep -c . <<< "$readers")" = 2
+    for address in $readers; do
+        grep -Fx "entropy: $address two 16-byte reads passed" "$dtb"
+    done
     test "$(grep -c '^rng:' "$dtb")" = 1
-    grep -Fx 'rng: 0000:00:02.0 post-start read passed' "$dtb"
+    grep -Fx "rng: $(head -1 <<< "$readers") post-start read passed" "$dtb"
     grep -F 'pci: delivered MSI-X on SPI ' "$dtb"
-    grep -Fx 'pci: 0000:00:04.0 -> edu' "$dtb"
-    grep -F 'liveness passed' "$dtb"
+    edu=$(awk '/^pci: .* -> edu$/ {print $2}' "$dtb")
+    test "$(grep -c . <<< "$edu")" = 1
+    grep -F "edu: $edu version " "$dtb" | grep -F 'liveness passed'
     grep -Fx 'smp: mailbox and timer passed on cpu 1' "$dtb"
 
-    cat > "$scratch/qemu-smmu" <<'QEMU'
-#!/bin/sh
-exec qemu-system-aarch64 "$@" -machine iommu=smmuv3
-QEMU
-    chmod +x "$scratch/qemu-smmu"
-    boot "$smmu" -- --arch aarch64 --qemu "$scratch/qemu-smmu"
+    boot "$smmu" -- --arch aarch64 --iommu smmuv3
     grep -Fx 'timer: IRQ during a single poll' "$smmu"
     grep -F 'scanning read-only' "$smmu"
     grep -F '1af4:1044' "$smmu"

@@ -468,3 +468,100 @@ fn sparse_expectations_cannot_relax_bundled_or_external_boots() {
         assert!(options.resolve().is_err(), "{ids}");
     }
 }
+
+#[test]
+fn arm_scenarios_use_one_machine_and_keep_device_order() {
+    let options = parse(&[
+        "--arch",
+        "aarch64",
+        "--no-acpi",
+        "--virtio-rng-count",
+        "2",
+        "--edu",
+    ])
+    .unwrap();
+    let cmd = command(&options);
+    let args: Vec<_> = cmd.get_args().collect();
+    assert_eq!(args.iter().filter(|&&a| a == "-machine").count(), 1);
+    assert!(has_arg(&cmd, "-machine", "virt,gic-version=2,acpi=off"));
+    let devices: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-device")
+        .map(|pair| pair[1])
+        .collect();
+    assert_eq!(
+        devices,
+        [
+            "virtio-blk-pci,drive=boot",
+            "virtio-rng-pci,disable-legacy=on",
+            "virtio-rng-pci,disable-legacy=on",
+            "edu"
+        ]
+    );
+    let replacement = parse(&[
+        "--arch",
+        "aarch64",
+        "--wasmos-kernel",
+        "a.efi",
+        "--iommu",
+        "smmuv3",
+    ])
+    .unwrap();
+    assert!(has_arg(
+        &command(&replacement),
+        "-machine",
+        "virt,gic-version=2,iommu=smmuv3"
+    ));
+    assert!(parse(&["--no-virtio-rng", "--virtio-rng-count", "2"]).is_err());
+    assert!(parse(&["--no-acpi"]).unwrap().resolve().is_err());
+    assert!(parse(&["--iommu", "smmuv3"]).unwrap().resolve().is_err());
+    assert!(parse(&["--arch", "aarch64", "--kernel", "a.efi", "--no-acpi"]).is_err());
+    assert!(
+        parse(&[
+            "--arch", "aarch64", "--kernel", "a.efi", "--iommu", "smmuv3"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn select_complete_firmware_pairs_in_priority_order() {
+    let pc = parse(&[]).unwrap();
+    let arm = parse(&["--arch", "aarch64"]).unwrap();
+    let explicit = parse(&[
+        "--arch",
+        "aarch64",
+        "--ovmf-code",
+        "code",
+        "--ovmf-vars",
+        "vars",
+    ])
+    .unwrap();
+    let env = |name: &str| Some(PathBuf::from(name));
+    let generic = |name: &str| (!name.contains("ARM")).then(|| PathBuf::from(name));
+    assert_eq!(
+        explicit.local_firmware(env).unwrap().unwrap(),
+        ("code".into(), "vars".into())
+    );
+    assert_eq!(
+        arm.local_firmware(env).unwrap().unwrap(),
+        ("WASMOS_ARM_OVMF_CODE".into(), "WASMOS_ARM_OVMF_VARS".into())
+    );
+    assert_eq!(
+        pc.local_firmware(env).unwrap(),
+        arm.local_firmware(generic).unwrap()
+    );
+    assert_eq!(
+        pc.local_firmware(env).unwrap().unwrap(),
+        ("WASMOS_OVMF_CODE".into(), "WASMOS_OVMF_VARS".into())
+    );
+    assert!(
+        arm.local_firmware(|k| (k != "WASMOS_ARM_OVMF_CODE").then(|| k.into()))
+            .is_err()
+    );
+    assert!(
+        pc.local_firmware(|k| (k != "WASMOS_OVMF_VARS").then(|| k.into()))
+            .is_err()
+    );
+    assert!(arm.local_firmware(|_| None).unwrap().is_none());
+}
